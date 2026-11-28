@@ -534,7 +534,8 @@ def recipes_command(args: argparse.Namespace) -> None:
     client = FortressClient(config, passphrase=args.passphrase)
     auth_override = getattr(args, "auth_mode", None)
     if args.subcommand == "list":
-        result = client.request("GET", "/recipes", auth_override=auth_override)
+        params = {"container_name": args.container} if args.container is not None else None
+        result = client.request("GET", "/recipes", params=params, auth_override=auth_override)
         print(json.dumps(result, indent=2))
         return
     if args.subcommand == "create":
@@ -1450,6 +1451,7 @@ def build_parser() -> argparse.ArgumentParser:
     if hasattr(recipes_sub, "required"):
         recipes_sub.required = True
     recipes_list = recipes_sub.add_parser("list", help="List recipes")
+    recipes_list.add_argument("--container", help="Read the catalog for an allowed container")
     recipes_list.set_defaults(func=recipes_command)
     recipes_create = recipes_sub.add_parser("create", help="Create a new recipe")
     recipes_create.add_argument("--name", help="Recipe name (required unless using --json/--json-file)")

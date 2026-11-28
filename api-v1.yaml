@@ -2037,6 +2037,16 @@ paths:
     get:
       summary: List available automation recipes
       tags: [Recipes]
+      description: |
+        The global catalog requires `recipes_manage`. A catalog request with `container_name`
+        requires `recipes_catalog_read` or `recipes_manage`, plus scope for the named container.
+        Named-container responses include whether the credential can apply recipes there.
+      parameters:
+        - name: container_name
+          in: query
+          description: Scope this catalog request to a local LXD instance.
+          schema:
+            type: string
       responses:
         "200":
           description: Recipe summaries
@@ -2049,6 +2059,9 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/RecipeSummary"
+                  can_apply:
+                    type: boolean
+                    description: Included when a container is named.
     post:
       summary: Create a new automation recipe
       tags: [Recipes]
@@ -2203,6 +2216,7 @@ paths:
     post:
       summary: Apply a recipe (and optional dependencies) to host or container
       tags: [Recipes]
+      description: Requires `recipes_apply` and scope for a named container or unrestricted scope for a host operation.
       requestBody:
         required: true
         content:
@@ -2216,10 +2230,19 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RecipeApplyResponse"
+        "403":
+          description: Missing permission or insufficient container scope
+        "500":
+          description: An execution step failed. The error identifies the failed recipe step.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /recipes/plan:
     post:
       summary: Plan a recipe apply without executing
       tags: [Recipes]
+      description: Requires `recipes_apply` and scope for a named container or unrestricted scope for a host plan.
       requestBody:
         required: true
         content:
@@ -2233,6 +2256,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RecipePlanResponse"
+        "403":
+          description: Missing permission or insufficient container scope
   /recipes/health-history:
     get:
       summary: List persisted recipe health history and trend metrics
@@ -4082,6 +4107,10 @@ components:
         commands_count:
           type: integer
         parameter_keys:
+          type: array
+          items:
+            type: string
+        required_parameters:
           type: array
           items:
             type: string

@@ -260,7 +260,11 @@ export function startDemoApi(port, options = {}) {
     }
     if (p === "/containers/images/popular" && method === "GET") return jsonResponse(res, data.images);
     if (p === "/routing") return jsonResponse(res, { routes: data.routes });
-    if (p === "/recipes" && method === "GET") return jsonResponse(res, { recipes: data.recipes });
+    if (p === "/recipes" && method === "GET") {
+      const catalog = { recipes: data.recipes };
+      if (url.searchParams.has("container_name")) catalog.can_apply = true;
+      return jsonResponse(res, catalog);
+    }
     if (p === "/recipes/health-history") return jsonResponse(res, data.recipeHealthHistory);
     if (p === "/monitoring/resources") return jsonResponse(res, data.monitoring);
     if (p === "/firewall/status") return jsonResponse(res, {

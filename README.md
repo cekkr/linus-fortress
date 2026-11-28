@@ -16,6 +16,8 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **PHP sites**: runtime, TLS status, database binding, and backups with rollback. | **Recipes**: versioned install recipes and LAMP health-check trends. |
 | ![Stored LXD backups with Download, Verify, and Restore actions](docs/screenshots/backups.webp) | ![Installed package inventory with search and paging](docs/screenshots/packages.webp) |
 | **Container backups** with archive downloads, integrity checks, and guided restore. | **Host Packages** shows installed versions and architectures, with name search and paging. |
+| ![Container recipe catalog with scoped health history and review actions](docs/screenshots/container-recipes.webp) | |
+| **Container Recipes** shows the in-scope catalog and health history, with plan review before applying. | |
 
 <details>
 <summary>More screens: routing, firewall, VM labs, settings, card details, admin sign-in, mobile</summary>
@@ -59,7 +61,7 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 ## Authentication
 
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
-- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
+- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
 - Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire; a record with an unparseable `expires_at` is treated as expired.
 - Status codes: **401** (with `WWW-Authenticate`) = no credential, unknown credential, or expired token — re-authenticate; **403** = authenticated, but the token lacks the permission or the container is outside `allowed_containers`.
@@ -963,8 +965,11 @@ Package changes require `package_manage` and honor container scope when `contain
 
 Recipes are "nix-like" automation blueprints stored in `/var/lib/fortress/recipes.json`. Each recipe can install packages, run commands, and depend on other recipes. Command strings and package names support `{{param}}` placeholders resolved from the supplied parameters.
 
-#### `GET /recipes` (permission `recipes_manage`)
-- Lists available recipes with dependency counts and parameter keys, plus lifecycle metadata (`version`, `history_count`, `updated_at`).
+#### `GET /recipes`
+
+- The global catalog requires `recipes_manage`. Pass `container_name` to use `recipes_catalog_read` or `recipes_manage` for an allowed container. Named-container results include `can_apply` for the current credential.
+- Lists recipes with dependency and action counts, parameter names, required parameter names, and lifecycle metadata. Use `fortress-cli recipes list --container web01` from a delegated CLI session.
+- In a container's **Recipes** app, use **Review plan** to validate parameters and review steps in dependency order. Tokens with `recipes_apply` can see the container's health history and confirm an apply. The review shows a request ID. Lizard UI requires a fresh review after revisiting the inputs or resuming the wizard.
 
 #### `POST /recipes` (permission `recipes_manage`)
 Body:
@@ -1028,7 +1033,9 @@ Body:
 #### `DELETE /recipes/{name}` (permission `recipes_manage`)
 - Removes a recipe unless other recipes still depend on it.
 
-#### `POST /recipes/apply` (permission `recipes_apply`, scoped if `container_name` set)
+#### `POST /recipes/apply` (permission `recipes_apply`)
+
+- Name an allowed container or use an unrestricted credential for a host execution. An execution failure identifies the recipe step and carries the audit request ID.
 Body:
 ```json
 {
@@ -1059,7 +1066,7 @@ Example dependency recipe:
 ```
 
 #### `POST /recipes/plan` (permission `recipes_apply`)
-- Same body as `/recipes/apply`; returns the ordered plan without executing commands.
+- Uses the same body and scope checks as `/recipes/apply`. Returns an ordered summary with package and command counts.
 
 #### `GET /recipes/health-history` (permission `recipes_apply`)
 - Query params: `container_name` (optional), `recipe_name` (optional), `limit` (1-200, default `30`).

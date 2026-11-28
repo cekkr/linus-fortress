@@ -198,6 +198,17 @@ const SHOTS = [
     prepare: (page) => openApp(page, "container:lamp-shop"),
   },
   {
+    id: "container-recipes",
+    title: "Container Recipes",
+    caption: "Scoped recipe catalog, recent health history, and plan review actions.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "container:lamp-shop:container-recipes");
+      await page.waitForSelector('.app-home-item [data-action-id="recipes-apply"]', { visible: true });
+      await page.waitForSelector('[aria-label="Container recipe activity"] .sparkline');
+    },
+  },
+  {
     id: "backups",
     title: "Container backups",
     caption: "Stored archives with integrity checks, downloads, and guided restore.",

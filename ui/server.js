@@ -1990,7 +1990,13 @@ app.post(
 app.get(
   "/api/recipes",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "GET", "/recipes");
+    const target = req.query.container_name;
+    if (target !== undefined && typeof target !== "string") {
+      return res.status(400).json({ error: "Invalid container_name parameter" });
+    }
+    const query = target === undefined ? "" : `?container_name=${encodeURIComponent(target)}`;
+    if (target !== undefined) res.setHeader("Cache-Control", "no-store");
+    const payload = await fortressRequestFor(req, "GET", `/recipes${query}`);
     res.json(payload);
   })
 );
@@ -2031,7 +2037,7 @@ app.post(
 app.post(
   "/api/recipes/plan",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "POST", "/recipes/plan", req.body || {});
+    const payload = await fortressRequestFor(req, "POST", "/recipes/plan", req.body || {}, { clientResponse: res });
     res.json(payload);
   })
 );
@@ -2039,7 +2045,7 @@ app.post(
 app.post(
   "/api/recipes/apply",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "POST", "/recipes/apply", req.body || {});
+    const payload = await fortressRequestFor(req, "POST", "/recipes/apply", req.body || {}, { clientResponse: res });
     res.json(payload);
   })
 );

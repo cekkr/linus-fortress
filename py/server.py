@@ -2802,8 +2802,18 @@ def _build_recipe_health_trend(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 @app.get("/recipes")
-def list_recipes(x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
-    authorize("recipes_list", "recipes_manage", x_api_key, x_user_token)
+def list_recipes(
+    x_api_key: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+    container_name: Optional[str] = None,
+):
+    permission = "recipes_manage" if container_name is None else None
+    auth_context = authorize("recipes_list", permission, x_api_key, x_user_token, containers=container_name)
+    if container_name is not None:
+        if not has_permission(auth_context, "recipes_manage"):
+            require_permission(auth_context["permissions"], "recipes_catalog_read")
+        if not CONTAINER_NAME_PATTERN.fullmatch(container_name):
+            raise HTTPException(status_code=400, detail="Invalid container name")
     recipes = _load_recipe_store()
     response = []
     for name, recipe in sorted(recipes.items()):
@@ -2814,12 +2824,16 @@ def list_recipes(x_api_key: Optional[str] = Header(default=None), x_user_token: 
             "packages_count": len(recipe.get("packages", [])),
             "commands_count": len(recipe.get("commands", [])),
             "parameter_keys": sorted(recipe.get("parameters", {}).keys()),
+            "required_parameters": recipe.get("required_parameters", []),
             "version": recipe.get("version", "1.0.0"),
             "history_count": len(recipe.get("history", [])),
             "updated_at": recipe.get("updated_at"),
         })
-    audit_api("recipes_list", details={"count": len(response)})
-    return {"recipes": response}
+    audit_api("recipes_list", target=container_name, details={"count": len(response)})
+    result: Dict[str, Any] = {"recipes": response}
+    if container_name is not None:
+        result["can_apply"] = has_permission(auth_context, "recipes_apply")
+    return result
 
 @app.get("/recipes/health-history")
 def recipe_health_history(
@@ -3113,9 +3127,19 @@ def delete_recipe(name: str, x_api_key: Optional[str] = Header(default=None), x_
     audit_api("recipes_delete", target=name)
     return {"message": f"Recipe {name} removed"}
 
+def _authorize_recipe_target(
+    endpoint: str, container_name: Optional[str], x_api_key: Optional[str], x_user_token: Optional[str]
+) -> None:
+    auth_context = authorize(endpoint, "recipes_apply", x_api_key, x_user_token, containers=container_name)
+    if not container_name and auth_context.get("allowed_containers"):
+        raise HTTPException(status_code=403, detail="Host recipe operations require unrestricted container scope")
+    if container_name and not CONTAINER_NAME_PATTERN.fullmatch(container_name):
+        raise HTTPException(status_code=400, detail="Invalid container name")
+
+
 @app.post("/recipes/apply")
 def apply_recipe(payload: RecipeApplyRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
-    authorize("recipes_apply", "recipes_apply", x_api_key, x_user_token, containers=payload.container_name)
+    _authorize_recipe_target("recipes_apply", payload.container_name, x_api_key, x_user_token)
     recipes = _load_recipe_store()
     if payload.recipe_name not in recipes:
         audit_api("recipes_apply", target=payload.container_name or "host", details={"error": "recipe not found"}, status="error")
@@ -3137,7 +3161,7 @@ def apply_recipe(payload: RecipeApplyRequest, x_api_key: Optional[str] = Header(
         details={
             "recipe": payload.recipe_name,
             "plan": plan,
-            "parameters": sanitize_payload_fuzzy(overrides, SENSITIVE_KEYWORDS),
+            "parameters_count": len(overrides),
             "dry_run": payload.dry_run,
         },
     )
@@ -3154,29 +3178,36 @@ def apply_recipe(payload: RecipeApplyRequest, x_api_key: Optional[str] = Header(
     index_updated = False
     installed_packages: set[str] = set()
     applied: List[str] = []
-    for step in steps:
-        recipe_name = step["name"]
-        packages = [package for package in step["packages"] if package and package not in installed_packages]
-        if packages:
-            if manager is None:
-                manager = detect_package_manager(payload.container_name)
-            if payload.update_index and not index_updated:
-                update_package_index(manager, payload.container_name)
-                index_updated = True
-            if manager == "apt":
-                cmd = ["apt-get", "install", "-y"] + packages
-            elif manager == "dnf":
-                cmd = ["dnf", "install", "-y"] + packages
-            else:
-                cmd = ["yum", "install", "-y"] + packages
-            run_package_command(cmd, payload.container_name)
-            installed_packages.update(packages)
-        for command in step["commands"]:
-            if payload.container_name:
-                exec_in_container(payload.container_name, ["sh", "-c", command])
-            else:
-                run_command(["sh", "-c", command])
-        applied.append(recipe_name)
+    try:
+        for step in steps:
+            recipe_name = step["name"]
+            packages = [package for package in step["packages"] if package and package not in installed_packages]
+            if packages:
+                if manager is None:
+                    manager = detect_package_manager(payload.container_name)
+                if payload.update_index and not index_updated:
+                    update_package_index(manager, payload.container_name)
+                    index_updated = True
+                if manager == "apt":
+                    cmd = ["apt-get", "install", "-y"] + packages
+                elif manager == "dnf":
+                    cmd = ["dnf", "install", "-y"] + packages
+                else:
+                    cmd = ["yum", "install", "-y"] + packages
+                run_package_command(cmd, payload.container_name)
+                installed_packages.update(packages)
+            for command in step["commands"]:
+                if payload.container_name:
+                    exec_in_container(payload.container_name, ["sh", "-c", command], audit_arguments=False)
+                else:
+                    run_command(["sh", "-c", command])
+            applied.append(recipe_name)
+    except Exception as exc:
+        status_code = exc.status_code if isinstance(exc, HTTPException) else 500
+        audit_api("recipes_apply", target=payload.container_name or "host", details={
+            "recipe": payload.recipe_name, "failed_step": recipe_name, "applied": applied, "status_code": status_code,
+        }, status="error")
+        raise HTTPException(status_code=status_code, detail=f"Recipe step '{recipe_name}' failed") from exc
     probe = {}
     health_history_entry = None
     if payload.container_name and payload.probe_services:
@@ -3223,7 +3254,7 @@ def apply_recipe(payload: RecipeApplyRequest, x_api_key: Optional[str] = Header(
 
 @app.post("/recipes/plan")
 def plan_recipe(payload: RecipeApplyRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
-    authorize("recipes_plan", "recipes_apply", x_api_key, x_user_token, containers=payload.container_name)
+    _authorize_recipe_target("recipes_plan", payload.container_name, x_api_key, x_user_token)
     recipes = _load_recipe_store()
     if payload.recipe_name not in recipes:
         audit_api("recipes_plan", target=payload.container_name or "host", details={"error": "recipe not found"}, status="error")

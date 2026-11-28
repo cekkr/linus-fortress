@@ -26,10 +26,12 @@ const state = {
   routesLoading: false,
   recipes: [],
   recipesLoading: false,
+  containerRecipeCatalogs: new Map(),
   recipeReports: new Map(),
   recipeReportOrder: [],
   recipeHealthHistory: new Map(),
-  recipeHealthHistoryLoading: new Set(),
+  recipeHealthHistoryLoading: new Map(),
+  recipeHealthHistoryErrors: new Map(),
   hosts: [],
   hostsLoading: false,
   terminal: {
@@ -871,6 +873,14 @@ async function resumePendingWizard() {
   if (!snapshot) {
     return false;
   }
+  const scopedRecipe = snapshot.mode === "recipe-apply" && Boolean(snapshot.container);
+  if (scopedRecipe) {
+    const catalog = await loadContainerRecipes(snapshot.container);
+    if (!catalog?.canApply) {
+      logEvent("error", catalog?.error || "Recipe application is unavailable for this container.");
+      return true;
+    }
+  }
   state.ui.pendingWizardResume = null;
   if (snapshot.selectedId && state.nodesById.has(snapshot.selectedId) && state.selectedId !== snapshot.selectedId) {
     selectNode(snapshot.selectedId);
@@ -894,10 +904,11 @@ async function resumePendingWizard() {
   if (snapshot.container) {
     state.wizard.context.container = snapshot.container;
   }
+  if (scopedRecipe) state.wizard.recipe.target = snapshot.container;
   if (snapshot.mode !== "system-upgrade") {
-    state.wizard.maxStep = snapshot.maxStep;
-    state.wizard.step = snapshot.step;
-    state.wizard.prevStep = snapshot.step;
+    state.wizard.maxStep = scopedRecipe ? Math.min(snapshot.maxStep, 1) : snapshot.maxStep;
+    state.wizard.step = scopedRecipe ? Math.min(snapshot.step, 1) : snapshot.step;
+    state.wizard.prevStep = state.wizard.step;
   }
   renderWizard();
   renderFastActions();
@@ -1237,12 +1248,13 @@ function resetUpgradeWizard() {
 
 function resetRecipeWizard(targetContainer) {
   state.wizard.recipe = {
-    name: "",
+    name: state.containerRecipeCatalogs.get(targetContainer)?.recipes[0]?.name || "",
     target: targetContainer || "",
     parameters: "",
     dry_run: false,
     include_dependencies: true,
     update_index: true,
+    review: null,
   };
   state.wizard.context.container = targetContainer || null;
 }
@@ -1454,9 +1466,14 @@ function setWizardStep(nextStep) {
   state.wizard.step = bounded;
   state.wizard.maxStep =
     state.wizard.mode === "system-upgrade" && bounded === 0 ? 0 : Math.max(state.wizard.maxStep || 0, bounded);
+  if (state.wizard.mode === "recipe-apply" && state.wizard.context.container && bounded < 2) {
+    state.wizard.recipe.review = null;
+    state.wizard.maxStep = Math.min(state.wizard.maxStep, 1);
+  }
 }
 
 function closeWizardState() {
+  if (state.wizard.mode === "recipe-apply") resetRecipeWizard();
   state.wizard.active = false;
   state.wizard.error = null;
   state.wizard.mode = null;
@@ -2375,6 +2392,27 @@ function buildAppHomeModel(node) {
     return model;
   }
 
+  if (nodeId.endsWith(":container-recipes")) {
+    const target = defaultNode.context.container;
+    const catalog = state.containerRecipeCatalogs.get(target);
+    model.kicker = target;
+    model.itemsTitle = "Available recipes";
+    model.notice = catalog?.error ? { message: catalog.error, error: true } : null;
+    model.actions = model.actions.filter((action) => action.id !== "recipes-apply" || (catalog?.canApply && catalog.recipes.length));
+    model.items = (catalog?.recipes || []).map((recipe) => ({
+      title: recipe.name,
+      detail: recipe.description || "",
+      pills: [
+        recipe.version,
+        `${Number(recipe.packages_count) || 0} packages`,
+        `${Number(recipe.commands_count) || 0} commands`,
+      ],
+      actions: catalog.canApply ? [{ id: "recipes-apply", label: "Review plan", params: { recipe: recipe.name } }] : [],
+    }));
+    model.emptyText = catalog?.loading ? "Loading recipes…" : catalog?.error ? "Recipe catalog unavailable." : "No recipes are available.";
+    return model;
+  }
+
   if (defaultNode.context && defaultNode.context.container) {
     const containerName = String(defaultNode.context.container);
     const container = state.containerIndex.get(containerName);
@@ -2422,19 +2460,31 @@ function renderAppHome(node) {
       </header>
       ${metricsMarkup}
       ${actionsMarkup ? `<div class="app-home-actions">${actionsMarkup}</div>` : ""}
-      ${model.notice ? `<div class="event-item${model.notice.error ? " error" : ""}" role="${model.notice.error ? "alert" : "status"}" data-backup-notice>${escapeHtml(model.notice.message)}</div>` : ""}
+      ${model.notice ? `<div class="event-item${model.notice.error ? " error" : ""}" role="${model.notice.error ? "alert" : "status"}" ${isBackupNode(node) ? "data-backup-notice" : ""}>${escapeHtml(model.notice.message)}</div>` : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledTlsRenewal(state.monitoring?.scheduled_tls_renewal) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderMonitoringSignals(state.monitoring) : ""}
       ${node?.id === "settings" ? renderUpgradeHistory() : ""}
       ${node?.id === "settings" ? renderImagePresetSettings() : ""}
       ${node?.id === "settings" ? renderTokenSettings() : ""}
       ${renderPackageInventory(node)}
+      ${node?.id.endsWith(":container-recipes") ? renderContainerRecipeActivity(node.context.container) : ""}
       ${node?.id.endsWith(":container-packages") ? "" : `<section class="app-home-section">
         <div class="app-home-section-title">${escapeHtml(model.itemsTitle || "Latest Signals")}</div>
         ${itemsMarkup}
       </section>`}
     </section>
   `;
+}
+
+function renderContainerRecipeActivity(target) {
+  if (!state.containerRecipeCatalogs.get(target)?.canApply) return "";
+  const key = recipeHealthHistoryKey(target);
+  const error = state.recipeHealthHistoryErrors.get(key);
+  return `<section class="app-home-section" aria-label="Container recipe activity">
+    ${renderRecipeApplyReport(getLatestRecipeApplyReport(target), target)}
+    ${error ? `<div class="event-item error" role="alert">${escapeHtml(error)}</div>` :
+      renderRecipeHealthHistory(state.recipeHealthHistory.get(key), target, state.recipeHealthHistoryLoading.has(key))}
+  </section>`;
 }
 
 function packageInventoryTarget(node) {
@@ -3151,6 +3201,13 @@ function renderRoutingPreview(node) {
 function renderRecipesPreview(node) {
   const scopedContainer =
     node && node.context && node.context.container ? String(node.context.container) : "";
+  if (scopedContainer) {
+    elements.preview.innerHTML = `
+      <div class="preview-title">${escapeHtml(node.title)}</div>
+      <div>${escapeHtml(node.description || "")}</div>
+      <div class="card-meta"><span class="pill">${escapeHtml(scopedContainer)}</span></div>`;
+    return;
+  }
   const historyKey = recipeHealthHistoryKey(scopedContainer);
   const healthHistory = state.recipeHealthHistory.get(historyKey) || null;
   const healthHistoryLoading = state.recipeHealthHistoryLoading.has(historyKey);
@@ -3171,7 +3228,7 @@ function renderRecipesPreview(node) {
         const paramsCount = Array.isArray(recipe.parameter_keys) ? recipe.parameter_keys.length : 0;
         return `
           <div class="event-item">
-            <div><strong>${recipe.name}</strong> — ${recipe.description || "No description"}</div>
+            <div><strong>${escapeHtml(recipe.name)}</strong> — ${escapeHtml(recipe.description || "No description")}</div>
             <div class="card-meta">
               <span class="pill">${deps} deps</span>
               <span class="pill">${packagesCount} packages</span>
@@ -3179,7 +3236,7 @@ function renderRecipesPreview(node) {
               <span class="pill">${paramsCount} params</span>
             </div>
             <div class="card-actions">
-              <button class="action ghost" data-action-id="recipes-apply" data-recipe="${recipe.name}" data-node-id="${node.id}">Apply</button>
+              <button class="action ghost" data-action-id="recipes-apply" data-recipe="${escapeHtml(recipe.name)}" data-node-id="${escapeHtml(node.id)}">Apply</button>
             </div>
           </div>
         `;
@@ -3187,13 +3244,8 @@ function renderRecipesPreview(node) {
       .join("");
   }
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
-    <div>${node.description || ""}</div>
-    ${
-      scopedContainer
-        ? `<div class="card-meta"><span class="pill">${escapeHtml(scopedContainer)}</span></div>`
-        : ""
-    }
+    <div class="preview-title">${escapeHtml(node.title)}</div>
+    <div>${escapeHtml(node.description || "")}</div>
     ${reportMarkup}
     ${trendMarkup}
     ${body}
@@ -4948,16 +5000,20 @@ function renderWizard() {
     }
   } else if (wizard.mode === "recipe-apply") {
     const recipe = wizard.recipe;
-    const recipeOptions = state.recipes
+    const container = wizard.context.container;
+    const catalog = container ? state.containerRecipeCatalogs.get(container)?.recipes || [] : state.recipes;
+    const definition = catalog.find((item) => item.name === recipe.name);
+    const required = definition?.required_parameters || [];
+    const recipeOptions = catalog
       .map((item) => `<option value="${escapeHtml(item.name)}" ${item.name === recipe.name ? "selected" : ""}>${escapeHtml(item.name)}</option>`)
       .join("");
-    const targetOptions = [
+    const targetOptions = container ? `<option>${escapeHtml(container)}</option>` : [
       `<option value="" ${recipe.target ? "" : "selected"}>Host (this server)</option>`,
       ...state.containers.map(
         (container) => `<option value="${escapeHtml(container.name)}" ${recipe.target === container.name ? "selected" : ""}>${escapeHtml(container.name)}</option>`
       ),
     ].join("");
-    steps = ["Target", "Parameters", "Confirm"];
+    steps = ["Target", "Parameters", container ? "Review plan" : "Confirm"];
     if (wizard.step === 0) {
       bodyMarkup = `
         <div>Select a recipe and where to run it.</div>
@@ -4967,13 +5023,13 @@ function renderWizard() {
             ${
               recipeOptions
                 ? recipeOptions
-                : `<option value="">No recipes found (seed LAMP to get started)</option>`
+                : `<option value="">No recipes are available</option>`
             }
           </select>
         </div>
         <div class="wizard-field">
           <label for="wiz-recipe-target">Target</label>
-          <select id="wiz-recipe-target" name="target" data-wizard-group="recipe">
+          <select id="wiz-recipe-target" name="target" data-wizard-group="recipe" ${container ? "disabled" : ""}>
             ${targetOptions}
           </select>
         </div>
@@ -4997,18 +5053,20 @@ function renderWizard() {
         </div>
       `;
     } else if (wizard.step === 1) {
+      if (container) nextLabel = wizard.busy ? "Checking plan…" : "Preview plan";
       bodyMarkup = `
-        <div>Optional parameters (key=value per line or JSON object).</div>
+        <div>Enter parameters as key=value lines or a JSON object.</div>
         <div class="wizard-field">
           <label for="wiz-recipe-params">Parameters</label>
-          <textarea id="wiz-recipe-params" name="parameters" data-wizard-group="recipe" rows="4" placeholder="db_user=app_user&#10;db_password=secret">${escapeHtml(recipe.parameters)}</textarea>
+          ${required.length ? `<div>Required keys ${escapeHtml(required.join(", "))}</div>` : ""}
+          <textarea id="wiz-recipe-params" name="parameters" data-wizard-group="recipe" rows="4" placeholder="db_user=app_user" ${container && wizard.busy ? "disabled" : ""}>${escapeHtml(recipe.parameters)}</textarea>
         </div>
       `;
     } else {
-      const actionVerb = recipe.dry_run ? "Plan" : "Apply";
+      const actionVerb = recipe.dry_run ? (container ? "Done" : "Plan") : "Apply";
       nextLabel = wizard.busy ? `${actionVerb}...` : actionVerb;
       bodyMarkup = `
-        <div>Confirm recipe ${actionVerb.toLowerCase()}.</div>
+        ${container ? "<div>Review the steps in execution order.</div>" : `<div>Confirm recipe ${actionVerb.toLowerCase()}.</div>`}
         <div class="preview-meta">
           <div>
             <strong>Recipe</strong>
@@ -5031,6 +5089,8 @@ function renderWizard() {
             <span>${recipe.dry_run ? "yes" : "no"}</span>
           </div>
         </div>
+        ${recipe.review ? `<ol aria-label="Recipe plan" data-recipe-plan>${recipe.review.plan.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ol>
+          ${recipe.review.requestId ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(recipe.review.requestId)}</code></div>` : ""}` : ""}
       `;
     }
   } else if (wizard.mode === "network") {
@@ -5686,7 +5746,7 @@ function renderWizard() {
         </div>
       </div>
       <div class="wizard-actions">
-        <button class="action ghost" data-wizard-action="close" ${wizard.busy && wizard.mode === "container-restore" ? "disabled" : ""}>Close</button>
+        <button class="action ghost" data-wizard-action="close" ${wizard.busy && ["container-restore", "recipe-apply"].includes(wizard.mode) ? "disabled" : ""}>Close</button>
         <button class="action ghost" data-wizard-action="back" ${backDisabled}>Back</button>
         <button class="action" data-wizard-action="next" ${nextDisabled}>${nextLabel}</button>
       </div>
@@ -5809,8 +5869,7 @@ async function hydrateNode(id) {
     } else if (nodeId === "routing") {
       await loadRoutes();
     } else if (nodeId === "recipes" || nodeId.endsWith(":container-recipes")) {
-      await loadRecipes();
-      await loadRecipeHealthHistory(scopedRecipeContainer, { silent: true });
+      await loadRecipeViews(scopedRecipeContainer);
     } else if (nodeId === "hosts") {
       await loadHosts();
     } else if (nodeId === "monitoring") {
@@ -6541,6 +6600,7 @@ function normalizeRecipeApplyReport(response, recipeName, target, dryRun = false
     recipe: payload.recipe || recipeName || "unknown",
     target: target || "host",
     message: payload.message || "",
+    requestId: payload.requestId || null,
     dryRun: Boolean(dryRun),
     plan: Array.isArray(payload.plan) ? payload.plan : [],
     applied: Array.isArray(payload.applied) ? payload.applied : [],
@@ -6751,6 +6811,7 @@ function renderRecipeApplyReport(report, scopedTarget = "") {
   return `
     <div class="event-item">
       <div><strong>Last recipe run</strong> — ${escapeHtml(report.recipe)} on ${escapeHtml(scopeLabel)}</div>
+      ${report.requestId ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(report.requestId)}</code></div>` : ""}
       <div class="card-meta">
         <span class="pill">${report.dryRun ? "dry-run" : "applied"}</span>
         <span class="pill">${escapeHtml(new Date(report.at).toLocaleString())}</span>
@@ -6994,6 +7055,7 @@ function setAdminState(payload) {
   if (!state.admin.active) {
     clearUpgradeHistory();
     clearPackageInventories();
+    clearRecipeViews();
   }
   if (!state.admin.bootstrapRequired) {
     state.admin.bootstrapNotified = false;
@@ -7049,6 +7111,7 @@ function showAdminOverlay(message) {
   state.admin.active = false;
   clearUpgradeHistory();
   clearPackageInventories();
+  clearRecipeViews();
   clearMonitoringSnapshot();
   clearImagePresetState();
   const msg = (message || "").toLowerCase();
@@ -7072,6 +7135,7 @@ function setAuthState(payload) {
     clearMonitoringSnapshot();
     clearImagePresetState();
     state.tokenInventory = null;
+    clearRecipeViews();
     state.containerBackups.clear();
     stopImageCatalogRefreshLoop();
   }
@@ -7104,6 +7168,7 @@ function showAuthOverlay(message) {
   state.auth.credential = null;
   clearUpgradeHistory();
   clearPackageInventories();
+  clearRecipeViews();
   clearMonitoringSnapshot();
   clearImagePresetState();
   state.tokenInventory = null;
@@ -7284,6 +7349,7 @@ async function handleLogin(event) {
 async function handleLogout() {
   clearUpgradeHistory();
   clearPackageInventories();
+  clearRecipeViews();
   clearMonitoringSnapshot();
   clearImagePresetState();
   stopImageCatalogRefreshLoop();
@@ -7320,8 +7386,8 @@ async function ensureRecipe(recipe) {
   }
 }
 
-async function applyRecipe(recipeName, containerName, parameters, options = {}) {
-  const payload = {
+function buildRecipeRequest(recipeName, containerName, parameters, options = {}) {
+  return {
     recipe_name: recipeName,
     container_name: containerName || options.container_name || undefined,
     parameters: parameters || options.parameters || undefined,
@@ -7331,10 +7397,43 @@ async function applyRecipe(recipeName, containerName, parameters, options = {}) 
     dry_run: Boolean(options.dry_run),
     probe_services: options.probe_services !== undefined ? options.probe_services : true,
   };
+}
+
+async function applyRecipe(recipeName, containerName, parameters, options = {}) {
+  const payload = buildRecipeRequest(recipeName, containerName, parameters, options);
   return apiRequest("/api/recipes/apply", {
     method: "POST",
     body: JSON.stringify(payload),
+    withRequestId: true,
   });
+}
+
+async function reviewContainerRecipe(container) {
+  const recipe = state.wizard.recipe;
+  const ownsReview = () => state.wizard.mode === "recipe-apply" && state.wizard.recipe === recipe;
+  state.wizard.busy = true;
+  state.wizard.error = null;
+  renderWizard();
+  try {
+    if (!recipe.name) throw new Error("Select a recipe to preview its plan.");
+    const payload = buildRecipeRequest(recipe.name, container, parseParametersInput(recipe.parameters), {
+      ...recipe, dry_run: true, probe_services: false,
+    });
+    const response = await apiRequest("/api/recipes/plan", {
+      method: "POST", body: JSON.stringify(payload), withRequestId: true,
+    });
+    if (!ownsReview()) return;
+    if (!Array.isArray(response?.plan) || !response.plan.length) throw new Error("The recipe API returned an empty plan.");
+    recipe.review = { plan: response.plan, requestId: response.requestId };
+    setWizardStep(2);
+  } catch (err) {
+    if (ownsReview()) state.wizard.error = err.message || "Could not preview the recipe plan";
+  } finally {
+    if (ownsReview()) {
+      state.wizard.busy = false;
+      renderWizard();
+    }
+  }
 }
 
 async function installRecipe(recipeName, containerName, parameters) {
@@ -7657,29 +7756,86 @@ async function deleteRoute(domain) {
 }
 
 async function loadRecipes(options = {}) {
+  const session = state.containerRecipeCatalogs;
   state.recipesLoading = true;
   renderPreview();
   try {
     const payload = await apiRequest("/api/recipes");
+    if (state.containerRecipeCatalogs !== session) return [];
     state.recipes = payload && Array.isArray(payload.recipes) ? payload.recipes : [];
     if (options.log) {
       logEvent("success", "Recipes refreshed");
     }
     return state.recipes;
   } catch (err) {
+    if (state.containerRecipeCatalogs !== session) return [];
     logEvent("error", err.message || "Failed to load recipes");
     throw err;
   } finally {
-    state.recipesLoading = false;
-    renderPreview();
-    refreshSelectedLeafHome();
+    if (state.containerRecipeCatalogs === session) {
+      state.recipesLoading = false;
+      renderPreview();
+      refreshSelectedLeafHome();
+    }
   }
+}
+
+function clearRecipeViews() {
+  state.recipes = [];
+  state.recipesLoading = false;
+  state.containerRecipeCatalogs = new Map();
+  state.recipeHealthHistory.clear();
+  state.recipeHealthHistoryErrors.clear();
+  state.recipeHealthHistoryLoading.clear();
+  state.recipeReports.clear();
+  state.recipeReportOrder = [];
+  if (state.wizard.mode === "recipe-apply") {
+    closeWizardState();
+    renderWizard();
+  }
+  const selected = state.selectedId || "";
+  if (selected === "recipes" || selected.endsWith(":container-recipes")) {
+    renderGrid();
+    renderPreview();
+  }
+}
+
+async function loadContainerRecipes(container) {
+  const view = { recipes: [], canApply: false, loading: true, error: null };
+  state.containerRecipeCatalogs.set(container, view);
+  const isCurrent = () => state.containerRecipeCatalogs.get(container) === view;
+  refreshSelectedLeafHome();
+  try {
+    const payload = await apiRequest(`/api/recipes?container_name=${encodeURIComponent(container)}`);
+    if (!Array.isArray(payload?.recipes)) throw new Error("The recipe API returned an invalid catalog.");
+    view.recipes = payload.recipes;
+    view.canApply = payload.can_apply !== false;
+  } catch (err) {
+    view.error = err.message || "Failed to load recipes";
+  } finally {
+    view.loading = false;
+    if (isCurrent()) refreshSelectedLeafHome();
+  }
+  return isCurrent() ? view : null;
+}
+
+async function loadRecipeViews(container, options = {}) {
+  if (container) {
+    const catalog = await loadContainerRecipes(container);
+    if (!catalog?.canApply) return;
+  } else {
+    await loadRecipes(options);
+  }
+  await loadRecipeHealthHistory(container, { silent: true });
 }
 
 async function loadRecipeHealthHistory(containerName = "", options = {}) {
   const normalizedContainer = String(containerName || "").trim();
   const key = recipeHealthHistoryKey(normalizedContainer);
-  state.recipeHealthHistoryLoading.add(key);
+  const request = {};
+  state.recipeHealthHistoryLoading.set(key, request);
+  state.recipeHealthHistoryErrors.delete(key);
+  const isCurrent = () => state.recipeHealthHistoryLoading.get(key) === request;
   if (!options.silent) {
     renderPreview();
   }
@@ -7696,6 +7852,7 @@ async function loadRecipeHealthHistory(containerName = "", options = {}) {
     }
     const qs = params.toString();
     const payload = await apiRequest(`/api/recipes/health-history${qs ? `?${qs}` : ""}`);
+    if (!isCurrent()) return null;
     state.recipeHealthHistory.set(key, payload || {});
     if (options.log) {
       const runs = payload && payload.trend && payload.trend.runs ? payload.trend.runs : 0;
@@ -7703,14 +7860,18 @@ async function loadRecipeHealthHistory(containerName = "", options = {}) {
     }
     return payload || {};
   } catch (err) {
+    if (!isCurrent()) return null;
+    state.recipeHealthHistoryErrors.set(key, err.message || "Failed to load recipe health history");
     if (!options.silent) {
       logEvent("error", err.message || "Failed to load recipe health history");
     }
     return null;
   } finally {
-    state.recipeHealthHistoryLoading.delete(key);
-    renderPreview();
-    refreshSelectedLeafHome();
+    if (isCurrent()) {
+      state.recipeHealthHistoryLoading.delete(key);
+      renderPreview();
+      refreshSelectedLeafHome();
+    }
   }
 }
 
@@ -8517,9 +8678,8 @@ async function handleAction(actionId, node, params = {}) {
   }
 
   if (actionId === "recipes-refresh") {
-    await loadRecipes({ log: true });
     const scopedContainer = node && node.context && node.context.container ? String(node.context.container) : "";
-    await loadRecipeHealthHistory(scopedContainer, { silent: true });
+    await loadRecipeViews(scopedContainer, { log: true });
     return;
   }
 
@@ -8530,7 +8690,16 @@ async function handleAction(actionId, node, params = {}) {
 
   if (actionId === "recipes-apply") {
     const contextContainer = node && node.context ? node.context.container : null;
-    await loadRecipes();
+    if (contextContainer) {
+      const current = state.containerRecipeCatalogs.get(contextContainer);
+      const catalog = current && !current.loading && !current.error ? current : await loadContainerRecipes(contextContainer);
+      if (!catalog?.canApply) {
+        logEvent("error", catalog?.error || "Recipe application is unavailable for this container.");
+        return;
+      }
+    } else {
+      await loadRecipes();
+    }
     openWizard("recipe-apply", contextContainer);
     if (params.recipe) {
       state.wizard.recipe.name = params.recipe;
@@ -8755,7 +8924,7 @@ async function handleAction(actionId, node, params = {}) {
 }
 
 async function handleWizardAction(action, payload = {}) {
-  if (!state.wizard.active || (state.wizard.mode === "container-restore" && state.wizard.busy)) {
+  if (!state.wizard.active || (state.wizard.busy && ["container-restore", "recipe-apply"].includes(state.wizard.mode))) {
     return;
   }
   if (action === "add-image") {
@@ -8897,6 +9066,27 @@ async function handleWizardAction(action, payload = {}) {
       }
       return;
     }
+    const recipeContainer = state.wizard.mode === "recipe-apply" ? state.wizard.context.container : null;
+    if (recipeContainer && state.wizard.step === 1) {
+      await reviewContainerRecipe(recipeContainer);
+      return;
+    }
+    if (recipeContainer && state.wizard.step === 2) {
+      const recipe = state.wizard.recipe;
+      if (!recipe.review) {
+        setWizardStep(1);
+        renderWizard();
+        return;
+      }
+      if (recipe.dry_run) {
+        rememberRecipeApplyReport(normalizeRecipeApplyReport(recipe.review, recipe.name, recipeContainer, true));
+        logEvent("success", `Plan generated for ${recipe.name}`);
+        closeWizardState();
+        renderWizard();
+        refreshSelectedLeafHome();
+        return;
+      }
+    }
     const steps = wizardStepTotal(state.wizard.mode);
     if (state.wizard.step < steps - 1) {
       const validation = validateWizardStepForAdvance(state.wizard.mode, state.wizard.step);
@@ -8910,8 +9100,10 @@ async function handleWizardAction(action, payload = {}) {
       return;
     }
     const restoreAttempt = state.wizard.mode === "container-restore" ? state.wizard.containerRestore : null;
-    const ownsWizard = () => !restoreAttempt ||
-      (state.wizard.mode === "container-restore" && state.wizard.containerRestore === restoreAttempt);
+    const recipeAttempt = state.wizard.mode === "recipe-apply" ? state.wizard.recipe : null;
+    const ownsWizard = () =>
+      (!restoreAttempt || (state.wizard.mode === "container-restore" && state.wizard.containerRestore === restoreAttempt)) &&
+      (!recipeAttempt || (state.wizard.mode === "recipe-apply" && state.wizard.recipe === recipeAttempt));
     state.wizard.busy = true;
     state.wizard.error = null;
     renderWizard();
@@ -9036,7 +9228,7 @@ async function handleWizardAction(action, payload = {}) {
         if (!recipeName) {
           throw new Error("Recipe name is required");
         }
-        const target = recipe.target && recipe.target.trim() ? recipe.target.trim() : "";
+        const target = recipeContainer || recipe.target.trim();
         const parameters = parseParametersInput(recipe.parameters);
         const response = await applyRecipe(recipeName, target || null, parameters, {
           include_dependencies: Boolean(recipe.include_dependencies),
@@ -9044,6 +9236,7 @@ async function handleWizardAction(action, payload = {}) {
           dry_run: Boolean(recipe.dry_run),
           probe_services: true,
         });
+        if (!ownsWizard()) return;
         const report = normalizeRecipeApplyReport(
           response,
           recipeName,
@@ -9069,13 +9262,15 @@ async function handleWizardAction(action, payload = {}) {
         if (!recipe.dry_run) {
           await loadRecipeHealthHistory(target || "", { silent: true });
         }
-        renderPreview();
-        if (target) {
-          await probeContainerServices(target, { updateLabels: true, log: false });
-          await loadGraph({ skipProbe: true });
+        if (!ownsWizard()) return;
+        if (target && !recipeContainer && !recipe.dry_run) {
+          await probeContainerServices(target, { updateLabels: true, log: false }).catch(() => {});
+          if (ownsWizard()) await loadGraph({ skipProbe: true });
         }
-        state.wizard.active = false;
-        state.wizard.mode = null;
+        if (!ownsWizard()) return;
+        closeWizardState();
+        renderPreview();
+        refreshSelectedLeafHome();
       } else if (state.wizard.mode === "host-create") {
         const host = state.wizard.host;
         const payload = {

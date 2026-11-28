@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -370,6 +371,71 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
                 x_user_token="token-scoped",
             )
         )
+
+    def test_scoped_recipe_catalog_and_plan_permissions(self) -> None:
+        from fastapi.testclient import TestClient
+
+        self._write_users({
+            "operator": {"username": "operator", "permissions": ["recipes_catalog_read", "recipes_apply"], "allowed_containers": ["alpha"]},
+            "reader": {"username": "reader", "permissions": ["recipes_catalog_read"], "allowed_containers": ["alpha"]},
+            "author": {"username": "author", "permissions": ["recipes_manage"], "allowed_containers": []},
+        })
+        self._write_json(self.module.RECIPES_DB, {
+            "base": {"name": "base", "packages": ["curl"], "parameters": {"example": "private-default"}},
+            "app": {"name": "app", "dependencies": ["base"], "commands": ["true"], "required_parameters": ["label"]},
+        })
+        client = TestClient(self.module.app)
+        operator = {"X-User-Token": "operator"}
+        reader = {"X-User-Token": "reader"}
+        author = {"X-User-Token": "author"}
+        target = {"container_name": "alpha"}
+        self.assertEqual(client.get("/recipes", headers=operator).status_code, 403)
+        self.assertEqual(client.get("/recipes", params={"container_name": "beta"}, headers=operator).status_code, 403)
+        catalog = client.get("/recipes", params=target, headers=operator)
+        self.assertEqual(catalog.status_code, 200, catalog.text)
+        self.assertTrue(catalog.json()["can_apply"])
+        self.assertEqual(catalog.json()["recipes"][0]["required_parameters"], ["label"])
+        self.assertNotIn("private-default", catalog.text)
+        self.assertFalse(client.get("/recipes", params=target, headers=reader).json()["can_apply"])
+        self.assertFalse(client.get("/recipes", params=target, headers=author).json()["can_apply"])
+        self.assertNotIn("can_apply", client.get("/recipes", headers=author).json())
+
+        payload = {"recipe_name": "app", **target}
+        with mock.patch.object(self.module, "run_package_command") as packages, \
+                mock.patch.object(self.module, "exec_in_container") as commands:
+            for path in ("/recipes/plan", "/recipes/apply"):
+                for disallowed in ({}, {"container_name": ""}, {"container_name": "beta"}):
+                    self.assertEqual(client.post(path, json={"recipe_name": "app", **disallowed}, headers=operator).status_code, 403)
+                self.assertEqual(client.post(path, json=payload, headers=reader).status_code, 403)
+            self.assertEqual(client.post("/recipes/plan", json=payload, headers=operator).status_code, 400)
+            plan = client.post("/recipes/plan", json={**payload, "parameters": {"label": "private-value"}}, headers=operator)
+            self.assertEqual(plan.status_code, 200, plan.text)
+            self.assertEqual(plan.json()["plan"], ["base packages=1 commands=0", "app packages=0 commands=1"])
+            self.assertNotIn("private-value", plan.text)
+            packages.assert_not_called()
+            commands.assert_not_called()
+
+    def test_recipe_execution_failure_audits_step_and_omits_rendered_arguments(self) -> None:
+        from fastapi.testclient import TestClient
+
+        self._write_users({"operator": {"username": "operator", "permissions": ["recipes_apply"], "allowed_containers": ["alpha"]}})
+        self._write_json(self.module.RECIPES_DB, {"app": {"name": "app", "commands": ["true {{label}}"]}})
+        client = TestClient(self.module.app)
+        with mock.patch.object(self.module, "exec_in_container", side_effect=HTTPException(500, "private stderr")) as command:
+            response = client.post("/recipes/apply", headers={"X-User-Token": "operator"}, json={
+                "recipe_name": "app", "container_name": "alpha", "parameters": {"label": "private-value"},
+            })
+        command.assert_called_once_with("alpha", ["sh", "-c", "true private-value"], audit_arguments=False)
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {"detail": "Recipe step 'app' failed"})
+        with sqlite3.connect(self.module.COMMAND_LOG_DB) as register:
+            outcomes = register.execute(
+                "SELECT status, details FROM command_log WHERE request_id = ? AND action = 'recipes_apply' ORDER BY id",
+                (response.headers["x-fortress-request-id"],),
+            ).fetchall()
+        self.assertEqual([status for status, _ in outcomes], ["success", "error"])
+        self.assertEqual(json.loads(outcomes[-1][1])["failed_step"], "app")
+        self.assertNotIn("private-", str(outcomes))
 
     def test_installed_packages_requires_read_permission_and_scope(self) -> None:
         from fastapi.testclient import TestClient

@@ -12,8 +12,8 @@
       "variant": "primary"
     },
     {
-      "id": "recipes-seed",
-      "label": "Seed LAMP",
+      "id": "recipes-refresh",
+      "label": "Refresh Recipes",
       "variant": "ghost"
     }
   ]

@@ -40,11 +40,15 @@ function jsonResponse(res, payload, status = 200) {
   res.end(JSON.stringify(payload));
 }
 
-function startStubApi(port, { tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false } = {}) {
+function startStubApi(port, options = {}) {
+  const { tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false, containerRecipes = false } = options;
   const upgrades = [];
   const vmQueries = [];
   const vmSnapshotRequests = [];
   const snapshots = [];
+  const recipePlans = [];
+  const recipeApplies = [];
+  const recipeLabelUpdates = [];
   let failPreflight = false;
   let failFirewallStatus = false;
   let upgradeEntries = [];
@@ -61,8 +65,48 @@ function startStubApi(port, { tokenExpiry = false, imagePresets = false, upgrade
           package_inventory: packageInventory ? "containers" : "none",
         }
         : undefined;
-      const containers = packageInventory ? [{ name: "alpha", status: "Running" }] : [];
+      const containers = packageInventory || containerRecipes ? [{ name: "alpha", status: "Running" }] : [];
       jsonResponse(res, { status: "ok", containers, credential });
+      return;
+    }
+    if (containerRecipes && pathname === "/recipes") {
+      if (url.searchParams.get("container_name") !== "alpha") {
+        jsonResponse(res, { detail: "Container scope required" }, 403);
+        return;
+      }
+      jsonResponse(res, {
+        can_apply: req.headers["x-user-token"] === "test-session",
+        recipes: [
+          { name: "bootstrap", description: "Prepare the application runtime", version: "2.0.0", packages_count: 1, required_parameters: ["label"] },
+          { name: "base", version: "1.0.0", packages_count: 1 },
+        ],
+      });
+      return;
+    }
+    if (containerRecipes && pathname === "/recipes/health-history") {
+      jsonResponse(res, { entries: [], trend: { runs: 1, failed_runs: 0 }, container_name: "alpha" });
+      return;
+    }
+    if (containerRecipes && ["/recipes/plan", "/recipes/apply"].includes(pathname) && req.method === "POST") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const payload = JSON.parse(body);
+      const planning = pathname.endsWith("/plan");
+      const attempts = planning ? recipePlans : recipeApplies;
+      attempts.push(payload);
+      res.setHeader("X-Fortress-Request-ID", `${planning ? "plan" : "apply"}-${attempts.length}`);
+      if (payload.container_name !== "alpha" || req.headers["x-user-token"] !== "test-session") {
+        jsonResponse(res, { detail: "Container scope required" }, 403);
+      } else if (!payload.parameters?.label) {
+        jsonResponse(res, { detail: "Missing required parameter 'label'" }, 400);
+      } else {
+        jsonResponse(res, { recipe: payload.recipe_name, plan: ["base packages=1 commands=0", "bootstrap packages=1 commands=0"], probe: {} });
+      }
+      return;
+    }
+    if (containerRecipes && pathname === "/containers/probe") {
+      recipeLabelUpdates.push(req.method);
+      jsonResponse(res, { detail: "Container management permission required" }, 403);
       return;
     }
     if (pathname === "/packages/installed" && packageInventory) {
@@ -211,6 +255,9 @@ function startStubApi(port, { tokenExpiry = false, imagePresets = false, upgrade
     server.listen(port, "127.0.0.1", () => resolve({
       server,
       upgrades,
+      recipePlans,
+      recipeApplies,
+      recipeLabelUpdates,
       vmQueries,
       vmSnapshotRequests,
       setPreflightFailure: (enabled) => { failPreflight = enabled; },
@@ -284,6 +331,65 @@ test("Settings shows the delegated session expiry and flags expired tokens", asy
     assert.match(rows[0], /retired[\s\S]*Expired/);
     assert.match(rows[1], /current[\s\S]*Active/);
     assert.doesNotMatch(rows.join(""), /private-fixture-token/);
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("container Recipes validates and reviews the scoped plan before applying", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ containerRecipes: true });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    await page.setViewport({ width: 390, height: 844 });
+    await page.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "networkidle0" });
+    await login(page);
+    for (const id of ["containers", "container:alpha", "container:alpha:container-recipes"]) {
+      await page.locator(`.app-card[data-node-id="${id}"] .card-icon-button`).click();
+    }
+    await page.waitForSelector('[aria-label="Container recipe activity"]');
+    await page.locator('.app-home-shell [data-action-id="recipes-apply"][data-recipe="bootstrap"]').click();
+    const next = '#wizard [data-wizard-action="next"]';
+    const params = "#wiz-recipe-params";
+    const plan = "[data-recipe-plan]";
+    assert.deepEqual(await page.$eval("#wiz-recipe-target", (element) => [element.disabled, element.value]), [true, "alpha"]);
+    await page.locator(next).click();
+    await page.locator(next).click();
+    await page.waitForFunction(() => document.querySelector("#wizard .event-item.error")?.textContent.includes("Missing required parameter"));
+    assert.equal(await wizardStep(page), 2);
+    assert.equal(harness.api.recipeApplies.length, 0);
+    await page.locator(params).fill("label=sample-private-value");
+    await page.locator(next).click();
+    await page.waitForSelector(plan);
+    assert.deepEqual(await page.$$eval(`${plan} li`, (rows) => rows.map((row) => row.textContent)), [
+      "base packages=1 commands=0", "bootstrap packages=1 commands=0",
+    ]);
+    assert.equal(await page.$eval("#wizard .catalog-item-code code", (element) => element.textContent), "plan-2");
+    assert.doesNotMatch(await page.$eval("#wizard", (element) => element.textContent), /sample-private-value/);
+    assert.doesNotMatch(await page.evaluate(() => sessionStorage.getItem("lizard.wizard-progress.v1")), /sample-private-value|plan-2/);
+    assert.equal(harness.api.recipeApplies.length, 0);
+
+    await page.reload({ waitUntil: "networkidle0" });
+    await page.locator('#fast-actions [data-action-id="wizard-resume"]').click();
+    await page.waitForSelector(params, { visible: true });
+    assert.equal(await wizardStep(page), 2);
+    assert.equal(await page.$eval(params, (element) => element.value), "");
+    assert.equal(await page.$(plan), null);
+    await page.locator(params).fill("label=second-value");
+    await page.locator(next).click();
+    await page.waitForSelector(plan);
+    await page.locator(next).click();
+    await page.waitForFunction(() => document.querySelector('[aria-label="Container recipe activity"]')?.textContent.includes("apply-1"));
+    assert.equal(harness.api.recipeApplies.length, 1);
+    assert.equal(harness.api.recipeApplies[0].container_name, "alpha");
+    assert.equal(harness.api.recipeApplies[0].parameters.label, "second-value");
+    assert.equal(harness.api.recipeLabelUpdates.length, 0);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   } finally {
     await browser?.close();
     harness.proc.kill("SIGTERM");
