@@ -14,8 +14,8 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **Guided wizards**: full-stage slides with step breadcrumbs, validation, ← / → keys and swipe navigation, and resume after a page refresh. | **Monitoring** shows live host and container metrics, CPU history, threshold alerts, anomalies, and scheduled TLS renewal failures. |
 | ![Sites home with TLS renewal history, runtime, database, and backups](docs/screenshots/sites.webp) | ![Recipes home with LAMP health-check trend](docs/screenshots/recipes.webp) |
 | **PHP sites**: runtime, TLS status, database binding, and backups with rollback. | **Recipes**: versioned install recipes and LAMP health-check trends. |
-| ![Stored LXD backups with Download, Verify, and Restore actions](docs/screenshots/backups.webp) | |
-| **Container backups** with archive downloads, integrity checks, and guided restore. | |
+| ![Stored LXD backups with Download, Verify, and Restore actions](docs/screenshots/backups.webp) | ![Installed package inventory with search and paging](docs/screenshots/packages.webp) |
+| **Container backups** with archive downloads, integrity checks, and guided restore. | **Host Packages** shows installed versions and architectures, with name search and paging. |
 
 <details>
 <summary>More screens: routing, firewall, VM labs, settings, card details, admin sign-in, mobile</summary>
@@ -59,7 +59,7 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 ## Authentication
 
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
-- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_manage`, `recipes_manage`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
+- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
 - Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire; a record with an unparseable `expires_at` is treated as expired.
 - Status codes: **401** (with `WWW-Authenticate`) = no credential, unknown credential, or expired token — re-authenticate; **403** = authenticated, but the token lacks the permission or the container is outside `allowed_containers`.
@@ -268,7 +268,7 @@ All endpoints require either `X-API-Key` or `X-User-Token`. Typed tokens (`api-k
 #### `GET /status` (permission `read_status`)
 - No body or query params; returns `{status, ram, disk, containers}` strings from `free`, `df`, and `lxc list --format json`.
 - For tokens with a non-empty `allowed_containers`, `containers` only lists in-scope containers (unparseable `lxc` output becomes `"[]"` for scoped tokens).
-- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), ability to list API users, and ability to read system upgrade history. Lizard UI refreshes these fields when syncing the deck.
+- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), token and upgrade history access, and package inventory access. Lizard UI refreshes these fields when syncing the deck.
 - Example: `fortress-cli status`
 
 #### `GET /monitoring/resources` (permission `read_status`)
@@ -939,7 +939,16 @@ Body:
 #### `GET /firewall/ddos` and `PUT /firewall/ddos`
 - Manage anti-DDoS profiles (rate limits, connection caps, ban lists, allowlists) with safe rollback and observability. `conn_limit` uses `iptables` when present and falls back to `nftables` when `iptables` is unavailable, with allowlist bypass rules applied before conn-limit drops.
 
-### Package Management (permission `package_manage`, scoped if `container_name` set)
+### Package Management
+
+#### `GET /packages/installed` (permission `package_read`)
+
+- Use `container_name` to inspect an allowed container. Omit it to read host packages with unrestricted container scope.
+- Use `search` for a case-insensitive package-name substring. `offset` defaults to `0` and `limit` defaults to `20`, with a maximum of `100`.
+- Returns the detected manager, total matching packages, and one page of names, installed versions, and architectures. Each request reads the current dpkg or RPM database.
+- In Lizard UI, open **Host Packages** or a container's **Packages** app, then select **Load packages**. Search by name and page through the results. From the CLI, run `fortress-cli packages list` or `fortress-cli packages list --container web01 --search php`.
+
+Package changes require `package_manage` and honor container scope when `container_name` is set.
 
 #### `POST /packages/install`
 - Body contains `packages` (array of strings, **required**), optional `container_name`, and `update_index` (bool, default `true`).

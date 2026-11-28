@@ -218,6 +218,26 @@ def detect_package_manager(container_name: Optional[str] = None) -> str:
     raise HTTPException(status_code=500, detail="No supported package manager (apt, dnf, or yum) detected")
 
 
+def list_installed_packages(container_name: Optional[str] = None) -> Tuple[str, List[Dict[str, str]]]:
+    manager = detect_package_manager(container_name)
+    if manager == "apt":
+        command = ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\t${db:Status-Status}\n"]
+    else:
+        command = ["rpm", "-qa", "--queryformat", "%{NAME}\t%{EVR}\t%{ARCH}\n"]
+    output = exec_in_container(container_name, command) if container_name else run_command(command)
+    packages = []
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if manager == "apt":
+            if len(fields) != 4 or fields.pop() != "installed":
+                continue
+        if len(fields) == 3 and all(fields):
+            name, version, architecture = fields
+            packages.append({"name": name, "version": version, "architecture": architecture})
+    packages.sort(key=lambda package: (package["name"], package["architecture"], package["version"]))
+    return manager, packages
+
+
 def run_package_command(cmd: List[str], container_name: Optional[str]) -> None:
     if container_name:
         exec_in_container(container_name, cmd)

@@ -266,6 +266,18 @@ const SHOTS = [
     prepare: (page) => openApp(page, "vms"),
   },
   {
+    id: "packages",
+    title: "Host Packages",
+    caption: "Installed package inventory with name search, versions, and architectures.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "packages");
+      await page.locator('#package-inventory-form button[type="submit"]').click();
+      await page.waitForSelector("[data-package-row]");
+      await settle(page);
+    },
+  },
+  {
     id: "settings",
     title: "Settings",
     caption: "Upgrade history, image presets, delegated token expiry, and named fast-action profiles.",

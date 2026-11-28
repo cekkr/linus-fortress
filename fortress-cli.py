@@ -836,6 +836,15 @@ def sites_command(args: argparse.Namespace) -> None:
     raise FortressCLIError("Unsupported sites subcommand")
 
 
+def package_list_command(args: argparse.Namespace) -> None:
+    client = FortressClient(load_config(), passphrase=args.passphrase)
+    params = {"search": args.search, "offset": args.offset, "limit": args.limit}
+    if args.container is not None:
+        params["container_name"] = args.container
+    result = client.request("GET", "/packages/installed", params=params, auth_override=args.auth_mode)
+    print(json.dumps(result, indent=2))
+
+
 def migrations_command(args: argparse.Namespace) -> None:
     config = load_config()
     client = FortressClient(config, passphrase=args.passphrase)
@@ -1623,6 +1632,16 @@ def build_parser() -> argparse.ArgumentParser:
     sites_restart.add_argument("site_id")
     sites_restart.add_argument("--service", action="append")
     sites_restart.set_defaults(func=sites_command)
+
+    packages_parser = subparsers.add_parser("packages", help="Inspect installed packages")
+    packages_parser.add_argument("--auth-mode", choices=["api-key", "user-token"], help="Override stored auth preference")
+    packages_sub = packages_parser.add_subparsers(dest="subcommand", required=True)
+    packages_list = packages_sub.add_parser("list", help="List packages on the host or in a container")
+    packages_list.add_argument("--container", help="Read a container's packages")
+    packages_list.add_argument("--search", default="", help="Filter by package name")
+    packages_list.add_argument("--offset", type=int, default=0, help="Skip this many matching packages")
+    packages_list.add_argument("--limit", type=int, default=20, help="Maximum matches returned (1 to 100)")
+    packages_list.set_defaults(func=package_list_command)
 
     migrations_parser = subparsers.add_parser("migrations", help="Manage data migrations")
     migrations_parser.add_argument("--auth-mode", choices=["api-key", "user-token"], help="Override stored auth preference")

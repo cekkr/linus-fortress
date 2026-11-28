@@ -66,7 +66,9 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Add a live image catalog panel on the Containers page with remote filters and direct LXD availability refresh.
 - Done: Add a dedicated Settings app for global operations and a customizable fast-actions horizontal menu.
 - Done: Add a destination and confirmation wizard for stored container restores. The Backups app lists, verifies, downloads, and restores accessible archives even when the source container has been removed. The per-container view also queues exports and shows request IDs.
-- Flesh out container sub-apps (Access, Network, Packages, Recipes) with live API wiring.
+- Done: Add searchable and paginated dpkg/RPM inventories to the host and container Packages views and CLI. Require `package_read` and enforce host and container scope in the API.
+- Done: Verify host RPM package versions, search, and paging on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing. Check the delegated CLI and desktop Chromium against the live RPM database. Use a dpkg/LXD fixture for the scoped container flow in phone Chromium.
+- Next: Finish wiring the Access, Network, and Recipes container sub-apps.
 - Done: Manage saved LXD image presets in Settings, inspect availability, and refresh the latest Ubuntu LTS alias. Validate the browser controls and unrestricted-scope write requirement against the AlmaLinux 10.2 QEMU API with a fixture for LXD remotes.
 - Done: Render live host and container metrics, CPU history, threshold alerts, and anomaly details in Monitoring. Filter current and historical container telemetry by token scope, and clear the browser snapshot on sign-out. Validate the dashboard in desktop and phone Chromium against the AlmaLinux QEMU API with live host metrics and an LXD inventory fixture.
 - Define and document a stable module manifest schema + hot-reload for `ui/apps` modules.

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Optional, List, Dict, Literal, Union, Any, Tuple
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Response, UploadFile
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Query, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -56,6 +56,7 @@ from fortress.containers import (
     detect_package_manager,
     exec_in_container,
     get_container_ip,
+    list_installed_packages,
     run_package_command,
     update_package_index,
     validate_port,
@@ -990,6 +991,9 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
     })
     user = auth_context["user_record"]
     permissions = auth_context["permissions"]
+    package_inventory = "none"
+    if has_permission(auth_context, "package_read"):
+        package_inventory = "containers" if auth_context.get("allowed_containers") else "host_and_containers"
     return {
         "status": "operational", "ram": ram, "disk": disk, "containers": containers,
         "credential": {
@@ -998,6 +1002,7 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
             "can_list_tokens": "*" in permissions or "api_user_admin" in permissions,
             "can_read_upgrade_history": has_permission(auth_context, "upgrade_history_read")
             and not auth_context.get("allowed_containers"),
+            "package_inventory": package_inventory,
         },
     }
 
@@ -1929,6 +1934,37 @@ def firewall_ddos_update(
     return {"policy": policy, "effective_rules": effective_rules, "warnings": warnings}
 
 # --- PACKAGE MANAGEMENT ---
+
+@app.get("/packages/installed")
+def installed_packages(
+    response: Response,
+    container_name: Optional[str] = None,
+    search: str = Query(default="", max_length=128),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    x_api_key: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    auth_context = authorize("packages_installed", "package_read", x_api_key, x_user_token, containers=container_name)
+    if container_name is None:
+        if auth_context.get("allowed_containers"):
+            raise HTTPException(status_code=403, detail="Host package inventory requires unrestricted container scope")
+    elif not CONTAINER_NAME_PATTERN.fullmatch(container_name):
+        raise HTTPException(status_code=400, detail="Invalid container name")
+
+    manager, packages = list_installed_packages(container_name)
+    if search:
+        needle = search.casefold()
+        packages = [package for package in packages if needle in package["name"].casefold()]
+    audit_api("packages_installed", target=container_name or "host", details={"manager": manager, "matches": len(packages)})
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "container_name": container_name,
+        "manager": manager,
+        "total": len(packages),
+        "packages": packages[offset:offset + limit],
+    }
+
 
 @app.post("/packages/install")
 def install_packages(request: PackageInstallRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):

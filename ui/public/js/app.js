@@ -15,6 +15,7 @@ const state = {
   containerSnapshots: new Map(),
   containerSnapshotLoading: new Set(),
   containerBackups: new Map(),
+  packageInventories: new Map(),
   siteDetails: new Map(),
   siteDetailsLoading: new Set(),
   siteBackups: new Map(),
@@ -295,6 +296,7 @@ const FAST_ACTION_PROFILES_STORAGE_KEY = "lizard.fast-action-profiles.v1";
 const DEFAULT_FAST_ACTION_PROFILE = "Default";
 const FAST_ACTION_PROFILE_NAME_LIMIT = 48;
 const IMAGE_CATALOG_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+const PACKAGE_INVENTORY_PAGE_SIZE = 20;
 let imageCatalogRefreshTimer = null;
 let gridResizeTimer = null;
 const CARD_SWITCH_SEQUENCE_MS = 500;
@@ -2368,6 +2370,11 @@ function buildAppHomeModel(node) {
     return model;
   }
 
+  if (nodeId.endsWith(":container-packages")) {
+    model.kicker = defaultNode.context.container;
+    return model;
+  }
+
   if (defaultNode.context && defaultNode.context.container) {
     const containerName = String(defaultNode.context.container);
     const container = state.containerIndex.get(containerName);
@@ -2421,12 +2428,63 @@ function renderAppHome(node) {
       ${node?.id === "settings" ? renderUpgradeHistory() : ""}
       ${node?.id === "settings" ? renderImagePresetSettings() : ""}
       ${node?.id === "settings" ? renderTokenSettings() : ""}
-      <section class="app-home-section">
+      ${renderPackageInventory(node)}
+      ${node?.id.endsWith(":container-packages") ? "" : `<section class="app-home-section">
         <div class="app-home-section-title">${escapeHtml(model.itemsTitle || "Latest Signals")}</div>
         ${itemsMarkup}
-      </section>
+      </section>`}
     </section>
   `;
+}
+
+function packageInventoryTarget(node) {
+  if (node?.id === "packages") return "";
+  if (node?.id.endsWith(":container-packages")) return node.context?.container ?? null;
+  return null;
+}
+
+function packageInventoryView(target) {
+  if (!state.packageInventories.has(target)) {
+    state.packageInventories.set(target, { search: "", draft: "", offset: 0 });
+  }
+  return state.packageInventories.get(target);
+}
+
+function renderPackageInventory(node) {
+  const target = packageInventoryTarget(node);
+  const access = state.auth.credential?.package_inventory;
+  if (target === null || (access !== "host_and_containers" && !(target && access === "containers"))) return "";
+
+  const view = packageInventoryView(target);
+  const { data, loading, offset, error, draft } = view;
+  const end = offset + (data?.packages.length || 0);
+  const rows = data?.packages.map((item) => `
+    <div class="event-item" data-package-row>
+      <strong>${escapeHtml(item.name)}</strong>
+      <div class="catalog-item-code">${escapeHtml(item.version)} · ${escapeHtml(item.architecture)}</div>
+    </div>`).join("");
+  const range = data ? `${data.packages.length ? offset + 1 : 0}–${data.packages.length ? end : 0} of ${data.total}` : "";
+  return `<section class="app-home-section" aria-label="Installed packages" aria-busy="${Boolean(loading)}">
+    <div class="app-home-section-title">Installed packages</div>
+    <form id="package-inventory-form">
+      <label for="package-inventory-search">Search package names</label>
+      <div class="settings-fast-profile-controls">
+        <input id="package-inventory-search" name="search" type="search" maxlength="128" value="${escapeHtml(draft)}" ${loading ? "disabled" : ""} />
+        <button type="submit" class="action ghost" ${loading ? "disabled" : ""}>
+          ${loading ? "Loading…" : data ? "Search" : "Load packages"}
+        </button>
+      </div>
+    </form>
+    ${error ? `<div class="event-item error" role="alert">${escapeHtml(error)}</div>` : ""}
+    ${data ? `<div class="card-actions" data-package-pagination>
+      <span class="pill">${escapeHtml(data.manager)}</span>
+      <span role="status">${escapeHtml(range)}</span>
+      <button class="action ghost mini" data-action-id="packages-inventory-page" data-offset="${Math.max(0, offset - PACKAGE_INVENTORY_PAGE_SIZE)}" ${offset === 0 ? "disabled" : ""}>Previous</button>
+      <button class="action ghost mini" data-action-id="packages-inventory-page" data-offset="${end}" ${end >= data.total || !rows ? "disabled" : ""}>Next</button>
+      <button class="action ghost mini" data-action-id="packages-inventory-page" data-offset="${offset}">Refresh</button>
+    </div>
+    ${rows || '<div class="app-home-empty">No matching installed packages.</div>'}` : ""}
+  </section>`;
 }
 
 function renderUpgradeHistory() {
@@ -6933,7 +6991,10 @@ function setAdminState(payload) {
   state.admin.tokenSession = Boolean(payload && payload.token_session);
   state.admin.storePath = payload && payload.admin_db ? payload.admin_db : null;
   state.admin.error = payload && payload.error ? payload.error : null;
-  if (!state.admin.active) clearUpgradeHistory();
+  if (!state.admin.active) {
+    clearUpgradeHistory();
+    clearPackageInventories();
+  }
   if (!state.admin.bootstrapRequired) {
     state.admin.bootstrapNotified = false;
   }
@@ -6987,6 +7048,7 @@ function updateAdminUI() {
 function showAdminOverlay(message) {
   state.admin.active = false;
   clearUpgradeHistory();
+  clearPackageInventories();
   clearMonitoringSnapshot();
   clearImagePresetState();
   const msg = (message || "").toLowerCase();
@@ -6999,10 +7061,12 @@ function showAdminOverlay(message) {
 }
 
 function setAuthState(payload) {
+  const previousInventoryAccess = state.auth.credential?.package_inventory;
   state.auth.active = Boolean(payload && payload.active);
   state.auth.mode = payload && payload.mode ? payload.mode : "none";
   state.auth.session = Boolean(payload && payload.session);
   state.auth.credential = payload?.credential || null;
+  if (!state.auth.active || state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
   if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
   if (!state.auth.active) {
     clearMonitoringSnapshot();
@@ -7039,6 +7103,7 @@ function showAuthOverlay(message) {
   state.auth.session = false;
   state.auth.credential = null;
   clearUpgradeHistory();
+  clearPackageInventories();
   clearMonitoringSnapshot();
   clearImagePresetState();
   state.tokenInventory = null;
@@ -7218,6 +7283,7 @@ async function handleLogin(event) {
 
 async function handleLogout() {
   clearUpgradeHistory();
+  clearPackageInventories();
   clearMonitoringSnapshot();
   clearImagePresetState();
   stopImageCatalogRefreshLoop();
@@ -7363,6 +7429,40 @@ function clearUpgradeHistory() {
   if (!state.systemUpgrade.history) return;
   state.systemUpgrade.history = null;
   if (state.selectedId === "settings") renderGrid();
+}
+
+function clearPackageInventories() {
+  if (!state.packageInventories.size) return;
+  state.packageInventories.clear();
+  if (packageInventoryTarget(getNode(state.selectedId)) !== null) renderGrid();
+}
+
+async function loadPackageInventory(target, search, offset = 0) {
+  if (target === null) return;
+  const view = { search, draft: search, offset, loading: true };
+  state.packageInventories.set(target, view);
+  const isSelected = () => packageInventoryTarget(getNode(state.selectedId)) === target;
+  const query = new URLSearchParams({ search, offset, limit: PACKAGE_INVENTORY_PAGE_SIZE });
+  if (target) query.set("container_name", target);
+  if (isSelected()) renderGrid();
+  try {
+    view.data = await apiRequest(`/api/packages/installed?${query}`);
+  } catch (err) {
+    view.error = err.message || "Could not load installed packages";
+  } finally {
+    view.loading = false;
+    if (state.packageInventories.get(target) === view && isSelected()) renderGrid();
+  }
+}
+
+function refreshLoadedPackageInventory(target) {
+  const view = state.packageInventories.get(target);
+  if (!view?.data) return;
+  if (packageInventoryTarget(getNode(state.selectedId)) === target) {
+    void loadPackageInventory(target, view.search);
+  } else {
+    state.packageInventories.delete(target);
+  }
 }
 
 async function loadUpgradeHistory() {
@@ -8439,6 +8539,13 @@ async function handleAction(actionId, node, params = {}) {
     return;
   }
 
+  if (actionId === "packages-inventory-page") {
+    const target = packageInventoryTarget(node);
+    const view = state.packageInventories.get(target);
+    if (view?.data) await loadPackageInventory(target, view.search, Number(params.offset));
+    return;
+  }
+
   if (actionId === "packages-install" || actionId === "packages-remove" || actionId === "packages-update") {
     const mode = actionId === "packages-remove" ? "remove" : actionId === "packages-update" ? "update" : "install";
     const contextContainer = node && node.context ? node.context.container : null;
@@ -8767,6 +8874,7 @@ async function handleWizardAction(action, payload = {}) {
           options: payload,
           result: response,
         };
+        if (payload.update_packages) refreshLoadedPackageInventory("");
         const appliedMigrations =
           response &&
           response.migrations &&
@@ -8921,6 +9029,7 @@ async function handleWizardAction(action, payload = {}) {
         logEvent("success", response.message || `Packages ${mode} on ${target || "host"}`);
         state.wizard.active = false;
         state.wizard.mode = null;
+        refreshLoadedPackageInventory(target);
       } else if (state.wizard.mode === "recipe-apply") {
         const recipe = state.wizard.recipe;
         const recipeName = recipe.name ? recipe.name.trim() : "";
@@ -9335,7 +9444,13 @@ async function loadGraph(options = {}) {
   state.containers = response.containers || [];
   state.fortress = response.fortress || { status: "unknown" };
   if (state.fortress.status === "ok") {
+    const previousInventoryAccess = state.auth.credential?.package_inventory;
     state.auth.credential = response.credential || null;
+    if (state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
+    const visibleContainers = new Set(state.containers.map((container) => container.name));
+    for (const target of state.packageInventories.keys()) {
+      if (target && !visibleContainers.has(target)) state.packageInventories.delete(target);
+    }
     if (!state.auth.credential?.can_list_tokens) state.tokenInventory = null;
     if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
   }
@@ -9507,9 +9622,19 @@ function bindEvents() {
     if (form?.id === "image-preset-form" && (name === "name" || name === "label")) {
       state.images.presetEditor[name] = value;
     }
+    if (form?.id === "package-inventory-form" && name === "search") {
+      const target = packageInventoryTarget(getNode(state.selectedId));
+      if (target !== null) packageInventoryView(target).draft = value;
+    }
   });
   elements.grid?.addEventListener("submit", (event) => {
     const form = event.target;
+    if (form.id === "package-inventory-form") {
+      event.preventDefault();
+      const target = packageInventoryTarget(getNode(state.selectedId));
+      void loadPackageInventory(target, form.elements.search.value.trim());
+      return;
+    }
     if (form.id !== "image-preset-form") return;
     event.preventDefault();
     saveImagePreset(form.elements.name.value.trim(), form.elements.label.value.trim() || undefined);

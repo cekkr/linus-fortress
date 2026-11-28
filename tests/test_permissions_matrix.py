@@ -371,6 +371,48 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
             )
         )
 
+    def test_installed_packages_requires_read_permission_and_scope(self) -> None:
+        from fastapi.testclient import TestClient
+
+        self._write_users({
+            "reader": {"username": "host-viewer", "permissions": ["package_read", "read_status"], "allowed_containers": []},
+            "scoped": {"username": "container-viewer", "permissions": ["package_read", "read_status"], "allowed_containers": ["alpha"]},
+            "writer": {"username": "operator", "permissions": ["package_manage"]},
+        })
+        client = TestClient(self.module.app)
+        route = "/packages/installed"
+        reader = {"X-User-Token": "reader"}
+        scoped = {"X-User-Token": "scoped"}
+        writer = {"X-User-Token": "writer"}
+        packages = [
+            {"name": "libcurl", "version": "1", "architecture": "x86_64"},
+            {"name": "libcurl-doc", "version": "1", "architecture": "noarch"},
+            {"name": "zip", "version": "2", "architecture": "x86_64"},
+        ]
+        with mock.patch.object(self.module, "list_installed_packages", return_value=("dnf", packages)) as inventory:
+            self.assertEqual(client.get(route).status_code, 401)
+            self.assertEqual(client.get(route, headers=writer).status_code, 403)
+            self.assertEqual(client.get(route, headers=scoped).status_code, 403)
+            self.assertEqual(client.get(route, params={"container_name": "beta"}, headers=scoped).status_code, 403)
+            self.assertEqual(client.get(route, params={"container_name": ""}, headers=reader).status_code, 400)
+            self.assertEqual(client.get(route, params={"limit": 101}, headers=reader).status_code, 422)
+            inventory.assert_not_called()
+
+            response = client.get(route, params={"container_name": "alpha", "search": "CURL", "offset": 1, "limit": 1}, headers=scoped)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(response.json(), {
+                "container_name": "alpha", "manager": "dnf", "total": 2, "packages": [packages[1]],
+            })
+            host = client.get(route, params={"search": "missing"}, headers=reader)
+            self.assertEqual(host.json(), {"container_name": None, "manager": "dnf", "total": 0, "packages": []})
+            self.assertEqual(inventory.call_args_list, [mock.call("alpha"), mock.call(None)])
+
+        self.assertEqual(client.post("/packages/remove", json={"packages": ["curl"], "container_name": "alpha"}, headers=scoped).status_code, 403)
+        with mock.patch.object(self.module, "run_command", side_effect=["ram", "disk", "[]"] * 2):
+            self.assertEqual(client.get("/status", headers=reader).json()["credential"]["package_inventory"], "host_and_containers")
+            self.assertEqual(client.get("/status", headers=scoped).json()["credential"]["package_inventory"], "containers")
+
     def test_permission_matrix_system_upgrade_permissions(self) -> None:
         self._write_users(
             {

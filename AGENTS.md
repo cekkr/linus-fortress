@@ -79,6 +79,7 @@ Source-of-truth order (higher wins; report and fix mismatches in the same change
 - **Migrations:** every JSON store registered in `MIGRATION_ENGINE` (server.py) MUST have a matching `schemas/<store>.json`, and its `fields` MUST list every key the code writes — otherwise `migrate_record` parks it under `_legacy` (this silently revoked terminal policies and recipe history before schema v2; guarded by `SchemaFieldCoverageTests`). `_promote_legacy_fields` moves now-known fields back out of `_legacy` on the next apply. `apply` takes a file lock (`migrations.lock`), backs up each store, appends to `ledger.jsonl`, and updates `versions.json`. Unknown fields are preserved under `_legacy` unless `prune_unknown`. Tests: [`tests/test_migrations.py`](tests/test_migrations.py).
 - **Backups:** `perform_encrypted_backup` writes v2 archives using [`fortress.backups`](py/fortress/backups.py). API and CLI readers also support legacy SHA-256-derived Fernet. The complete archive must authenticate before LXD import or local output publication. Stored restores check scope for both source and destination. Uploaded restores require `restore_container`, `restore_external_backup`, and unrestricted container scope. Keep the backup directory writable only by trusted operators.
 - **Update-reload:** `/system/update-reload` runs `git pull --ff-only` in the repo root, auto-stashes local changes by default, applies pending migrations only when HEAD changed, then schedules `restart.sh --no-pull --mode <mode>` in a detached process. It refuses to restart if the stash could not be restored cleanly.
+- **Package inventory:** `GET /packages/installed` requires `package_read` and scope for a named container or unrestricted scope for the host. Read the local dpkg/RPM database, preserve multiple installed versions and architectures, and limit the response page. The CLI uses `packages list`. The UI uses `/status` metadata to show eligible inventory panels.
 - **Upgrade history:** `/system/upgrade/history` and `fortress-cli system upgrade-history` read up to ten preflight and execution outcomes with request IDs. Require `upgrade_history_read` and unrestricted container scope. Audit the authorized upgrade attempt with option booleans on success and failure. Settings uses `/status` credential metadata to show the history panel and the API independently checks access.
 - **Firewall anti-DDoS ordering:** allowlist ACCEPT rules MUST be inserted *before* conn-limit DROP rules. iptables is preferred; nftables fallback uses table `inet fortress`, chain `input`, and comment tags from `_build_nft_rule_tag`. Tests: [`tests/test_firewall.py`](tests/test_firewall.py).
 - **Container image canonicalization:** popular image lists merge discovered LXD images, saved presets (`/var/lib/fortress/container_images.json`, legacy bare-list and `alias` key supported), and fallbacks; stale aliases (`ubuntu:lts`, `debian:12`) are resolved via the public simplestream index (`FORTRESS_PUBLIC_IMAGE_INDEX_URL`). `_run_lxc_image_list_json` retries without `--limit` for old LXD CLIs. Tests: [`tests/test_container_images.py`](tests/test_container_images.py).
@@ -167,7 +168,7 @@ LXC/LXD operations and image discovery. Owns everything that shells out to `lxc`
   - Networking: `add_proxy_device`, `remove_device`, `open_external_access`, `connect_containers_network`, `expose_ports` (rolls back created devices), `_expand_port_inputs` (caps at `MAX_PROXY_DEVICES_PER_REQUEST`).
   - Shared mounts: `create_shared_mount`, `remove_shared_mount`, disk device helpers.
   - Services: `probe_container_services` (`CONTAINER_SERVICE_PROBES`), `set_container_services_label` (writes `user.lizard.services`).
-  - Packages: `detect_package_manager`, `run_package_command`, `update_package_index`.
+  - Packages: `detect_package_manager`, `list_installed_packages`, `run_package_command`, `update_package_index`.
   - Images: `discover_popular_images`, `ensure_image_available`, `resolve_image_alias`, `resolve_alias_via_public_catalog`, `find_latest_ubuntu_lts_alias`, codename maps (`UBUNTU_VERSION_TO_CODENAME`, `DEBIAN_VERSION_TO_CODENAME`).
 - **Called by / depends on:** [`py/fortress/api/containers.py`](py/fortress/api/containers.py), [`py/server.py`](py/server.py) (recipes, sites, packages, routing IP lookup via `get_container_ip`).
 - **Tests:** [`tests/test_container_images.py`](tests/test_container_images.py).
@@ -307,9 +308,9 @@ Package markers only.
 
 Standalone client. Stores credentials in `~/.fortress-cli/config.json` encrypted with a passphrase-protected 4096-bit RSA keypair; decrypts backups locally.
 
-- **Key functions and subparts:** `setup_command` (keys, server URL, TLS mode/CA bundle), `CredentialContext.get_secret`, `FortressClient.request` / `stream_download` (`FORTRESS_API_KEY` / `FORTRESS_USER_TOKEN` env override stored secrets), `build_parser` (subcommands: `setup`, `info`, `call`, `status`, `api-users list|create|expire|delete` (`--ttl 30d` / `--expires-at` / `--never`, via `parse_duration_seconds`), `backup list|trigger|download|verify|decrypt`, `recipes`, `firewall`, `sites`, `migrations`, `system upgrade|upgrade-history|update-reload`, `tls renew`, `terminal open|read|write|resize|close`, `vms`, `hosts`), per-group `*_command` handlers.
+- **Key functions and subparts:** `setup_command` (keys, server URL, TLS mode/CA bundle), `CredentialContext.get_secret`, `FortressClient.request` / `stream_download` (`FORTRESS_API_KEY` / `FORTRESS_USER_TOKEN` env override stored secrets), `build_parser` (subcommands: `setup`, `info`, `call`, `status`, `api-users list|create|expire|delete` (`--ttl 30d` / `--expires-at` / `--never`, via `parse_duration_seconds`), `backup list|trigger|download|verify|decrypt`, `recipes`, `firewall`, `sites`, `packages list`, `migrations`, `system upgrade|upgrade-history|update-reload`, `tls renew`, `terminal open|read|write|resize|close`, `vms`, `hosts`), per-group `*_command` handlers.
 - **Tests:** [`tests/test_cli_crypto.py`](tests/test_cli_crypto.py), [`tests/test_cli_terminal.py`](tests/test_cli_terminal.py), [`tests/test_cli_api_users.py`](tests/test_cli_api_users.py).
-- **Common mistakes:** a new API route needs a CLI handler *and* parser entry; container lifecycle, routing, packages, and monitoring are only reachable via `call`.
+- **Common mistakes:** a new API route needs a CLI handler and parser entry. Container lifecycle, routing, package mutations, and monitoring use `call`.
 - **Client VM recovery:** `vms create --json-file ... --use-existing-disk --disk-path ...` reads configuration on the client and registers an already staged server-side QCOW2 disk. `--disk-path` overrides the JSON path in this mode. The API requires `vm_manage` and `vm_import` and registers the VM stopped after checking its disk.
 
 ### [`ui/server.js`](ui/server.js)
@@ -522,7 +523,7 @@ Reference material only: `lizardim-main/` (legacy Lizardim PHP/jQuery UI, ~1.4k 
 
 - **Behavior:** admin login (password policy, lockout, audit, optional TOTP), token sessions, app deck with wizards (keyboard/swipe step navigation, per-tab resume after refresh), image catalog, Settings (upgrade/update-reload, reorderable fast actions), Debug panel copy/export, Terminal apps, LAMP sub-apps for tagged containers (`user.lizard.stack=lamp`). Screenshots of each screen live in `docs/screenshots/` (README "Screenshots").
 - **Owners:** [`ui/server.js`](ui/server.js), [`ui/public/js/app.js`](ui/public/js/app.js), [`ui/apps/`](ui/apps/).
-- **Tests and gaps:** [`ui/tests/`](ui/tests/); container sub-apps (Access, Network, Packages, Recipes) are not fully wired. The Backups app and sub-app support real archive operations. The manifest schema is undocumented.
+- **Tests and gaps:** [`ui/tests/`](ui/tests/); Access, Network, and Recipes have partial wiring. The Packages app and sub-app show live installed package inventories. The Backups app and sub-app support real archive operations. The manifest schema is undocumented.
 
 ### Pitfall: forgetting container scope on a new route
 
@@ -564,7 +565,7 @@ Reference material only: `lizardim-main/` (legacy Lizardim PHP/jQuery UI, ~1.4k 
 
 - **HTTP API (authoritative registry: `@app.*` decorators in [`py/server.py`](py/server.py) and `@router.*` in [`py/fortress/api/containers.py`](py/fortress/api/containers.py)):**
   - [`py/fortress/api/containers.py`](py/fortress/api/containers.py): `/container/create`, `DELETE /container/{name}`, `/containers/images/popular[/remove]`, `/access/external/{open,close}`, `/container/users/{create,password,groups}`, `DELETE /container/users`, `/container/groups`, `/containers/connect/tcp[/remove]`, `/containers/connect/share[/remove]`, `/containers/expose`, `/containers/probe`, `/containers/{start,stop,restart}`, `/containers/snapshot`, `/containers/snapshots/restore`, `GET /containers/{name}/snapshots`, `DELETE /containers/{name}/snapshots/{snapshot_name}`, `/containers/exec`, `GET /containers/{name}/logs`.
-  - [`py/server.py`](py/server.py): `/status`, `/monitoring/resources`, `/routing`, `/routing/add`, `/routing/refresh`, `DELETE /routing/{domain}`, `/tls/renew`, `/api-users[/{token}]`, `/terminal/sessions[/{id}[/output|/input|/resize]]`, `/firewall/{open,close,status,rules,rules/apply,rules/diff,rollback,ddos}`, `/packages/{install,remove,update}`, `/system/upgrade`, `/system/upgrade/history`, `/system/update-reload`, `/vms*`, `/hosts*`, `/recipes`, `/recipes/{name}`, `/recipes/{seed,export,import,apply,plan,health-history}`, `/sites`, `/sites/{site_id}[/tls/status|/backups|/deploy|/backup|/rollback|/logs|/health|/services/restart]`, `/migrations/{status,plan,apply,rollback,ledger}`, `/backup/{container_name}`, `/backup/list`, `/backup/download/{filename}`, `/backup/restore/{filename}`, `/restore`.
+  - [`py/server.py`](py/server.py): `/status`, `/monitoring/resources`, `/routing`, `/routing/add`, `/routing/refresh`, `DELETE /routing/{domain}`, `/tls/renew`, `/api-users[/{token}]`, `/terminal/sessions[/{id}[/output|/input|/resize]]`, `/firewall/{open,close,status,rules,rules/apply,rules/diff,rollback,ddos}`, `/packages/{installed,install,remove,update}`, `/system/upgrade`, `/system/upgrade/history`, `/system/update-reload`, `/vms*`, `/hosts*`, `/recipes`, `/recipes/{name}`, `/recipes/{seed,export,import,apply,plan,health-history}`, `/sites`, `/sites/{site_id}[/tls/status|/backups|/deploy|/backup|/rollback|/logs|/health|/services/restart]`, `/migrations/{status,plan,apply,rollback,ledger}`, `/backup/{container_name}`, `/backup/list`, `/backup/download/{filename}`, `/backup/restore/{filename}`, `/restore`.
   - Contract document: [`api-v1.yaml`](api-v1.yaml); request bodies and permissions: [README API Reference](README.md#api-reference).
 - **CLI:** `build_parser` in [`fortress-cli.py`](fortress-cli.py) is the command registry.
 - **Lizard UI HTTP (`/api/*`):** route registrations in [`ui/server.js`](ui/server.js) — `/api/admin/*` (UI-local admin), `/api/session`, `/api/health`, `/api/apps` (app graph), and proxies mirroring Fortress routes.
@@ -655,6 +656,7 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 - Recipes (resolution, templating, versioning, bundles, LAMP targets) → [`tests/test_recipes.py`](tests/test_recipes.py)
 - Routing configs and conflicts → [`tests/test_routing.py`](tests/test_routing.py)
 - Firewall parsing and conn-limit ordering → [`tests/test_firewall.py`](tests/test_firewall.py)
+- Package inventory parsing and permissions → [`tests/test_packages.py`](tests/test_packages.py), permission matrix
 - Migrations, schema field coverage, `_legacy` promotion → [`tests/test_migrations.py`](tests/test_migrations.py)
 - Container lifecycle, snapshots, exec, scope and connectivity → [`tests/test_container_routes.py`](tests/test_container_routes.py)
 - Site models and site mutation serialization → [`tests/test_sites.py`](tests/test_sites.py), [`tests/test_permissions_matrix.py`](tests/test_permissions_matrix.py)
@@ -688,7 +690,7 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 
 ### Experimental / Scaffold
 
-- Lizard UI container sub-apps (Access, Network, Packages, Recipes, Backups) — partially wired.
+- Lizard UI container sub-apps (Access, Network, Recipes) — partially wired.
 - `run-server.sh` SSH hardening and relocation prompts — interactive, untested.
 - [`tests/scripts/agent-viewport.js`](tests/scripts/agent-viewport.js) — helper library, not wired into any suite.
 

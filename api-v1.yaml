@@ -50,7 +50,7 @@ paths:
                   credential:
                     type: object
                     description: Metadata for the credential used on this request.
-                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history]
+                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, package_inventory]
                     properties:
                       type:
                         type: string
@@ -65,6 +65,10 @@ paths:
                       can_read_upgrade_history:
                         type: boolean
                         description: Whether the credential can read host-wide system upgrade history.
+                      package_inventory:
+                        type: string
+                        enum: [none, containers, host_and_containers]
+                        description: Package inventory access for this credential, with container scope still applied to each read.
   /monitoring/resources:
     get:
       summary: Capture host and container resource usage with alert flags
@@ -1819,6 +1823,81 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DdosPolicyResponse"
+  /packages/installed:
+    get:
+      summary: List installed host or container packages
+      tags: [Packages]
+      description: |
+        Requires `package_read`. Reading host packages requires unrestricted container scope.
+        Container reads require the named container to be in scope. Results are ordered by name,
+        architecture, and version. Each request reads the current package database.
+      parameters:
+        - name: container_name
+          in: query
+          description: Read a named container. Omit for the host.
+          schema:
+            type: string
+        - name: search
+          in: query
+          description: Case-insensitive substring match on package name.
+          schema:
+            type: string
+            maxLength: 128
+            default: ""
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: One page and the total number of matching packages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [container_name, manager, total, packages]
+                properties:
+                  container_name:
+                    type: string
+                    nullable: true
+                  manager:
+                    type: string
+                    enum: [apt, dnf, yum]
+                  total:
+                    type: integer
+                    minimum: 0
+                  packages:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      required: [name, version, architecture]
+                      properties:
+                        name:
+                          type: string
+                        version:
+                          type: string
+                        architecture:
+                          type: string
+        "400":
+          description: Invalid container name
+        "401":
+          description: Missing or invalid API credential
+        "403":
+          description: Missing permission or insufficient scope
+        "422":
+          description: Invalid search or pagination parameters
+        "500":
+          description: Package manager unavailable or inventory command failed
   /packages/install:
     post:
       summary: Install packages on host or container

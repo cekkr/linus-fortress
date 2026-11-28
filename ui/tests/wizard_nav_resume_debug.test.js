@@ -40,7 +40,7 @@ function jsonResponse(res, payload, status = 200) {
   res.end(JSON.stringify(payload));
 }
 
-function startStubApi(port, { tokenExpiry = false, imagePresets = false, upgradeHistory = false } = {}) {
+function startStubApi(port, { tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false } = {}) {
   const upgrades = [];
   const vmQueries = [];
   const vmSnapshotRequests = [];
@@ -54,13 +54,32 @@ function startStubApi(port, { tokenExpiry = false, imagePresets = false, upgrade
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
     const { pathname } = url;
     if (pathname === "/status") {
-      const credential = tokenExpiry || upgradeHistory
+      const credential = tokenExpiry || upgradeHistory || packageInventory
         ? {
           type: "delegated", expires_at: "2099-01-01T00:00:00Z", can_list_tokens: tokenExpiry,
           can_read_upgrade_history: upgradeHistory && req.headers["x-user-token"] === "test-session",
+          package_inventory: packageInventory ? "containers" : "none",
         }
         : undefined;
-      jsonResponse(res, { status: "ok", containers: [], credential });
+      const containers = packageInventory ? [{ name: "alpha", status: "Running" }] : [];
+      jsonResponse(res, { status: "ok", containers, credential });
+      return;
+    }
+    if (pathname === "/packages/installed" && packageInventory) {
+      const container = url.searchParams.get("container_name");
+      if (container !== "alpha") {
+        jsonResponse(res, { detail: "Container scope required" }, 403);
+        return;
+      }
+      const packages = Array.from({ length: 25 }, (_, index) => ({
+        name: `tool-${String(index + 1).padStart(2, "0")}`, version: "1.2", architecture: "amd64",
+      }));
+      packages.push({ name: "work&tool", version: "<version>", architecture: "amd64" });
+      const search = url.searchParams.get("search").toLowerCase();
+      const offset = Number(url.searchParams.get("offset"));
+      const limit = Number(url.searchParams.get("limit"));
+      const matching = packages.filter((entry) => entry.name.includes(search));
+      jsonResponse(res, { manager: "apt", total: matching.length, packages: matching.slice(offset, offset + limit) });
       return;
     }
     if (pathname === "/api-users" && tokenExpiry && url.searchParams.get("expiry_summary") === "true") {
@@ -265,6 +284,48 @@ test("Settings shows the delegated session expiry and flags expired tokens", asy
     assert.match(rows[0], /retired[\s\S]*Expired/);
     assert.match(rows[1], /current[\s\S]*Active/);
     assert.doesNotMatch(rows.join(""), /private-fixture-token/);
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("a scoped container Packages app searches and pages installed packages", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ packageInventory: true });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    await page.setViewport({ width: 390, height: 844 });
+    await page.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "networkidle0" });
+    await login(page);
+    for (const id of ["containers", "container:alpha", "container:alpha:container-packages"]) {
+      await page.locator(`.app-card[data-node-id="${id}"] .card-icon-button`).click();
+    }
+    const form = "#package-inventory-form";
+    const rows = "[data-package-row]";
+    await page.locator(`${form} button`).click();
+    await page.waitForSelector(rows);
+    assert.equal(await page.$$eval(rows, (items) => items.length), 20);
+    assert.match(await page.$eval(rows, (item) => item.textContent), /tool-01[\s\S]*1.2 · amd64/);
+    await page.locator('[data-package-pagination] button[data-offset="20"]').click();
+    await page.waitForFunction(() => document.querySelector("[data-package-row]")?.textContent.includes("tool-21"));
+    assert.equal(await page.$$eval(rows, (items) => items.length), 6);
+
+    await page.locator(`${form} input`).fill("WORK&tool");
+    await page.locator(`${form} button`).click();
+    await page.waitForFunction(() => document.querySelector("[data-package-row]")?.textContent.includes("work&tool"));
+    assert.equal(await page.$$eval(rows, (items) => items.length), 1);
+    assert.match(await page.$eval(rows, (item) => item.textContent), /<version> · amd64/);
+    assert.equal(await page.$(`${rows} version`), null);
+    assert.equal(await page.$eval('[data-package-pagination] [role="status"]', (item) => item.textContent), "1–1 of 1");
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    const denial = await page.evaluate(async () => (await fetch("/api/packages/installed")).status);
+    assert.equal(denial, 403);
   } finally {
     await browser?.close();
     harness.proc.kill("SIGTERM");

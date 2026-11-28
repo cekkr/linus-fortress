@@ -230,8 +230,22 @@ export function startDemoApi(port, options = {}) {
       status: "ok", containers: data.containers,
       credential: {
         type: "delegated", expires_at: "2026-12-11T09:30:00Z", can_list_tokens: true, can_read_upgrade_history: true,
+        package_inventory: "host_and_containers",
       },
     });
+    if (p === "/packages/installed" && method === "GET") {
+      const packages = [
+        { name: "bash", version: "5.2.15-2", architecture: "amd64" },
+        { name: "ca-certificates", version: "20250419", architecture: "all" },
+        { name: "curl", version: "8.14.1-2", architecture: "amd64" },
+        { name: "nginx", version: "1.26.3-3", architecture: "amd64" },
+      ];
+      const search = (url.searchParams.get("search") || "").toLowerCase();
+      const offset = Number(url.searchParams.get("offset") || "0");
+      const limit = Number(url.searchParams.get("limit") || "20");
+      const matching = packages.filter((item) => item.name.includes(search));
+      return jsonResponse(res, { manager: "apt", total: matching.length, packages: matching.slice(offset, offset + limit) });
+    }
     if (p === "/system/upgrade/history" && method === "GET") {
       return jsonResponse(res, { entries: [
         { timestamp: "2026-11-11T09:20:00Z", status: "error", dry_run: false, packages: true, migrations: true, request_id: "demo-upgrade-02" },

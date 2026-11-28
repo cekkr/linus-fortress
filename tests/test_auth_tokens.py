@@ -225,9 +225,11 @@ class TokenLifecycleRouteTests(unittest.TestCase):
         self.assertEqual(response.json()["credential"], {
             "type": "delegated", "expires_at": "2099-01-01T00:00:00Z", "can_list_tokens": False,
             "can_read_upgrade_history": False,
+            "package_inventory": "none",
         })
         self.assertEqual(master.json()["credential"], {
             "type": "master", "expires_at": None, "can_list_tokens": True, "can_read_upgrade_history": True,
+            "package_inventory": "host_and_containers",
         })
 
     def test_update_extends_and_clears_expiry(self):

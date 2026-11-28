@@ -771,6 +771,8 @@ function readCredential(payload) {
     expires_at: readExpiry(credential.expires_at),
     can_list_tokens: credential.can_list_tokens === true,
     can_read_upgrade_history: credential.can_read_upgrade_history === true,
+    package_inventory: ["containers", "host_and_containers"].includes(credential.package_inventory)
+      ? credential.package_inventory : "none",
   };
 }
 
@@ -1856,6 +1858,23 @@ app.get(
   "/api/sites/:site_id/health",
   asyncHandler(async (req, res) => {
     const payload = await fortressRequestFor(req, "GET", `/sites/${encodeURIComponent(req.params.site_id)}/health`);
+    res.json(payload);
+  })
+);
+
+app.get(
+  "/api/packages/installed",
+  asyncHandler(async (req, res) => {
+    const query = new URLSearchParams();
+    for (const key of ["container_name", "search", "offset", "limit"]) {
+      if (req.query[key] === undefined) continue;
+      if (typeof req.query[key] !== "string") {
+        return res.status(400).json({ error: `Invalid ${key} parameter` });
+      }
+      query.set(key, req.query[key]);
+    }
+    res.setHeader("Cache-Control", "no-store");
+    const payload = await fortressRequestFor(req, "GET", `/packages/installed?${query}`, undefined, { clientResponse: res });
     res.json(payload);
   })
 );
