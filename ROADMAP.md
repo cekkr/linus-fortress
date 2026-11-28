@@ -209,10 +209,11 @@ Done: Auto-stash/restore local changes in `/system/update-reload` (default enabl
 Done:
 - Extend schema coverage to monitoring history.
 - Extend schema coverage to container image presets (`/var/lib/fortress/container_images.json`).
+- Show the ten latest System Upgrade preflight and execution outcomes in Lizard UI Settings and the CLI. Use the SQLite audit register, include request IDs, and limit access to unrestricted credentials with `upgrade_history_read`.
+- On AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing, verify DNF preflight, migration execution and lock failure, matching SQLite request IDs in the CLI and desktop and phone Chromium, and scoped access denial. The UI lab uses an empty LXD inventory fixture.
 Next:
 - Extend schema coverage to any new JSON stores (firewall state, UI admin store if adopted server-side).
 - Add migration tests for future object-style JSON stores beyond `container_images`.
-- Add upgrade execution history/audit cards in WebUI (past preflights + run outcomes).
 - Add optional branch/channel pinning and signed-update verification for update-reload workflows.
 
 Design: migration engine (schema registry + patch tracking)

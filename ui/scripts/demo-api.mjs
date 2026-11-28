@@ -228,8 +228,16 @@ export function startDemoApi(port, options = {}) {
 
     if (p === "/status") return jsonResponse(res, {
       status: "ok", containers: data.containers,
-      credential: { type: "delegated", expires_at: "2026-12-11T09:30:00Z", can_list_tokens: true },
+      credential: {
+        type: "delegated", expires_at: "2026-12-11T09:30:00Z", can_list_tokens: true, can_read_upgrade_history: true,
+      },
     });
+    if (p === "/system/upgrade/history" && method === "GET") {
+      return jsonResponse(res, { entries: [
+        { timestamp: "2026-11-11T09:20:00Z", status: "error", dry_run: false, packages: true, migrations: true, request_id: "demo-upgrade-02" },
+        { timestamp: "2026-11-11T09:10:00Z", status: "success", dry_run: true, packages: true, migrations: true, request_id: "demo-upgrade-01" },
+      ] });
+    }
     if (p === "/api-users" && url.searchParams.get("expiry_summary") === "true") {
       return jsonResponse(res, { users: [
         { username: "ops", token_hint: "demo...0001", expires_at: "2026-12-11T09:30:00Z", expired: false },

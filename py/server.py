@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Optional, List, Dict, Literal, Union, Any, Tuple
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, UploadFile
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -996,6 +996,8 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
             "type": "delegated" if user is not None else "master",
             "expires_at": format_expiry(parse_expiry(user.get("expires_at"))) if user is not None else None,
             "can_list_tokens": "*" in permissions or "api_user_admin" in permissions,
+            "can_read_upgrade_history": has_permission(auth_context, "upgrade_history_read")
+            and not auth_context.get("allowed_containers"),
         },
     }
 
@@ -1992,48 +1994,66 @@ def system_upgrade(payload: SystemUpgradeRequest, x_api_key: Optional[str] = Hea
     auth_context = authorize("system_upgrade", "migration_admin", x_api_key, x_user_token)
     if payload.update_packages and not has_permission(auth_context, "package_manage"):
         raise HTTPException(status_code=403, detail="package_manage permission required for package updates")
+    audit_options = {
+        "dry_run": payload.dry_run,
+        "packages": payload.update_packages,
+        "migrations": payload.apply_migrations,
+    }
     response: Dict[str, Any] = {
         "dry_run": payload.dry_run,
         "update_packages": payload.update_packages,
         "apply_migrations": payload.apply_migrations,
     }
-    package_result = None
-    if payload.update_packages:
-        manager = detect_package_manager(None)
-        command = None
-        if manager == "apt":
-            command = ["apt-get", "dist-upgrade" if payload.full_upgrade else "upgrade", "-y"]
-        elif manager == "dnf":
-            command = ["dnf", "upgrade" if payload.full_upgrade else "update", "-y"]
-        else:
-            command = ["yum", "upgrade" if payload.full_upgrade else "update", "-y"]
-        if payload.dry_run:
+    try:
+        package_result = None
+        if payload.update_packages:
+            manager = detect_package_manager(None)
+            if manager == "apt":
+                command = ["apt-get", "dist-upgrade" if payload.full_upgrade else "upgrade", "-y"]
+            elif manager == "dnf":
+                command = ["dnf", "upgrade" if payload.full_upgrade else "update", "-y"]
+            else:
+                command = ["yum", "upgrade" if payload.full_upgrade else "update", "-y"]
+            if not payload.dry_run:
+                update_package_index(manager, None)
+                run_package_command(command, None)
             package_result = {"manager": manager, "command": command, "full_upgrade": payload.full_upgrade}
+        response["packages"] = package_result
+        if payload.apply_migrations:
+            if payload.dry_run:
+                plan = MIGRATION_ENGINE.plan()
+                response["migrations"] = [
+                    {"store": entry.store, "from_schema": entry.from_schema, "to_schema": entry.to_schema, "actions": entry.actions}
+                    for entry in plan
+                ]
+            else:
+                response["migrations"] = MIGRATION_ENGINE.apply()
         else:
-            update_package_index(manager, None)
-            run_package_command(command, None)
-            package_result = {"manager": manager, "command": command, "full_upgrade": payload.full_upgrade}
-    response["packages"] = package_result
-    if payload.apply_migrations:
-        if payload.dry_run:
-            plan = MIGRATION_ENGINE.plan()
-            response["migrations"] = [
-                {"store": entry.store, "from_schema": entry.from_schema, "to_schema": entry.to_schema, "actions": entry.actions}
-                for entry in plan
-            ]
-        else:
-            response["migrations"] = MIGRATION_ENGINE.apply()
-    else:
-        response["migrations"] = {"skipped": True}
-    audit_api(
-        "system_upgrade",
-        details={
-            "dry_run": payload.dry_run,
-            "packages": bool(payload.update_packages),
-            "migrations": bool(payload.apply_migrations),
-        },
-    )
+            response["migrations"] = {"skipped": True}
+    except Exception as exc:
+        audit_api("system_upgrade", details=audit_options, status="error")
+        if isinstance(exc, HTTPException):
+            raise
+        logging.error("System upgrade failed with %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="System upgrade failed") from exc
+    audit_api("system_upgrade", details=audit_options)
     return response
+
+
+@app.get("/system/upgrade/history")
+def system_upgrade_history(
+    response: Response,
+    x_api_key: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    auth_context = authorize("system_upgrade_history", "upgrade_history_read", x_api_key, x_user_token)
+    if auth_context.get("allowed_containers"):
+        raise HTTPException(status_code=403, detail="System upgrade history requires unrestricted container scope")
+    entries = command_logger.system_upgrade_history()
+    if entries is None:
+        raise HTTPException(status_code=503, detail="System upgrade history is unavailable")
+    response.headers["Cache-Control"] = "no-store"
+    return {"entries": entries}
 
 
 @app.post("/system/update-reload")

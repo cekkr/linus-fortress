@@ -25,7 +25,7 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | ![Domain routing](docs/screenshots/routing.webp) | ![Firewall rules](docs/screenshots/firewall.webp) |
 | **Domain routing**: nginx routes, TLS modes, wildcard domains. | **Firewall**: backend status and rule inventory. |
 | ![VM labs](docs/screenshots/vms.webp) | ![Settings](docs/screenshots/settings.webp) |
-| **VM labs**: QEMU/VirtualBox VMs with start/stop/snapshot and configuration checks. | **Settings** includes image presets, delegated-token expiry, and update controls. |
+| **VM labs**: QEMU/VirtualBox VMs with start/stop/snapshot and configuration checks. | **Settings** includes upgrade history, image presets, and delegated-token expiry. |
 | ![App card details panel](docs/screenshots/app-card-details.webp) | ![Admin sign-in overlay](docs/screenshots/admin-login.webp) |
 | **App card details**: the more-info panel opened from a card title. | **Admin sign-in**: UI admin gate (password policy, lockout, optional TOTP). |
 | ![Containers home with image catalog](docs/screenshots/containers.webp) | <img src="docs/screenshots/mobile-deck.webp" alt="Mobile layout" width="260"> |
@@ -59,7 +59,7 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 ## Authentication
 
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
-- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_manage`, `recipes_manage`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
+- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_manage`, `recipes_manage`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
 - Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire; a record with an unparseable `expires_at` is treated as expired.
 - Status codes: **401** (with `WWW-Authenticate`) = no credential, unknown credential, or expired token — re-authenticate; **403** = authenticated, but the token lacks the permission or the container is outside `allowed_containers`.
@@ -125,6 +125,7 @@ The Containers page also includes a live image catalog panel with remote filters
 Global maintenance actions now live in a dedicated **Settings** app card (System Upgrade + Check Update/Reload) rather than being split across unrelated feature cards.
 The stage now includes a configurable fast-actions horizontal menu; action selection is editable from Settings and persisted in browser local storage.
 The Settings app includes a guided System Upgrade wizard that runs `/system/upgrade` preflight (`dry_run=true`) and requires backup confirmation before execution.
+Under **System upgrade history**, select **Load history** to review recent preflight and execution outcomes and their audit request IDs. The panel requires `upgrade_history_read` and unrestricted container scope in addition to the UI session's `read_status` permission.
 The Settings app also includes **Check Update + Reload**, which runs `/system/update-reload` to `git pull --ff-only`, auto-stashes/restores local changes by default, applies pending migrations when new commits arrive, then restarts API/UI using auto mode detection.
 Wizards support keyboard and touch navigation: ← / → (when focus is not in a form field) and horizontal swipes on the wizard viewport move between steps. Gestures only advance through validated intermediate steps; the final submit always needs an explicit click.
 Wizard progress is saved per browser tab for 12 hours in `sessionStorage` (`lizard.wizard-progress.v1`). After a refresh, choose **Resume** or **Discard** in the fast-actions bar. Passwords, secrets, tokens, environment fields, and recipe parameter blocks are excluded from saved progress. Resuming a System Upgrade that passed Scope automatically reruns the dry-run preflight. A saved Execute step resumes at Backups and requires fresh confirmation. If preflight fails, the wizard returns to Scope with the saved options available for retry.
@@ -267,7 +268,7 @@ All endpoints require either `X-API-Key` or `X-User-Token`. Typed tokens (`api-k
 #### `GET /status` (permission `read_status`)
 - No body or query params; returns `{status, ram, disk, containers}` strings from `free`, `df`, and `lxc list --format json`.
 - For tokens with a non-empty `allowed_containers`, `containers` only lists in-scope containers (unparseable `lxc` output becomes `"[]"` for scoped tokens).
-- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), and ability to list API users. Lizard UI shows delegated token expiry in Settings and refreshes it when syncing the deck.
+- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), ability to list API users, and ability to read system upgrade history. Lizard UI refreshes these fields when syncing the deck.
 - Example: `fortress-cli status`
 
 #### `GET /monitoring/resources` (permission `read_status`)
@@ -1102,7 +1103,7 @@ Body (optional):
 #### `GET /migrations/ledger`
 - Lists applied patches with timestamps and backup references.
 
-#### `POST /system/upgrade` (permission `migration_admin` + `package_manage`)
+#### `POST /system/upgrade` (permission `migration_admin` and `package_manage` for package updates)
 Body:
 ```json
 {
@@ -1114,6 +1115,12 @@ Body:
 ```
 - Performs a host package update and then applies pending migrations in one call.
 - Set `dry_run=true` to preview the package command and migration plan without changes.
+
+#### `GET /system/upgrade/history` (permission `upgrade_history_read` and unrestricted container scope)
+
+- Returns `entries` with the ten latest recorded System Upgrade outcomes, newest first. Each entry includes a UTC `timestamp`, `status`, the requested `dry_run`, `packages`, and `migrations` flags, and the audit `request_id`. Missing metadata in older entries is `null`.
+- The register records successful and failed upgrade operations after authorization. The response is limited to receipt metadata. An unavailable register returns `503`.
+- Run `python fortress-cli.py system upgrade-history` to read the same entries from the CLI.
 
 #### `POST /system/update-reload` (permission `migration_admin`)
 Body:

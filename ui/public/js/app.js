@@ -50,6 +50,7 @@ const state = {
     lastPreflight: null,
     lastExecution: null,
     lastUpdateReload: null,
+    history: null,
   },
   fortress: { status: "unknown" },
   auth: {
@@ -2417,6 +2418,7 @@ function renderAppHome(node) {
       ${model.notice ? `<div class="event-item${model.notice.error ? " error" : ""}" role="${model.notice.error ? "alert" : "status"}" data-backup-notice>${escapeHtml(model.notice.message)}</div>` : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledTlsRenewal(state.monitoring?.scheduled_tls_renewal) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderMonitoringSignals(state.monitoring) : ""}
+      ${node?.id === "settings" ? renderUpgradeHistory() : ""}
       ${node?.id === "settings" ? renderImagePresetSettings() : ""}
       ${node?.id === "settings" ? renderTokenSettings() : ""}
       <section class="app-home-section">
@@ -2425,6 +2427,36 @@ function renderAppHome(node) {
       </section>
     </section>
   `;
+}
+
+function renderUpgradeHistory() {
+  if (!state.auth.credential?.can_read_upgrade_history) return "";
+  const history = state.systemUpgrade.history;
+  const rows = history?.entries?.map((entry) => {
+    const operation = entry.dry_run === true ? "Preflight" : entry.dry_run === false ? "Execution" : "Upgrade attempt";
+    const failed = entry.status === "error";
+    return `<div class="event-item" data-upgrade-entry>
+      <div><strong>${operation}</strong>
+        ${entry.timestamp ? `<time datetime="${escapeHtml(entry.timestamp)}">${escapeHtml(new Date(entry.timestamp).toLocaleString())}</time>` : ""}
+      </div>
+      <div class="card-meta">
+        <span class="pill ${failed ? "danger" : "running"}">${failed ? "Failed" : "Succeeded"}</span>
+        ${entry.packages === true ? '<span class="pill">Packages requested</span>' : ""}
+        ${entry.migrations === true ? '<span class="pill">Migrations requested</span>' : ""}
+      </div>
+      ${entry.request_id ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(entry.request_id)}</code></div>` : ""}
+    </div>`;
+  }).join("");
+  return `<section class="app-home-section" aria-label="System upgrade history">
+    <div class="app-home-section-title">System upgrade history</div>
+    <div class="card-actions">
+      <button type="button" class="action ghost" data-action-id="settings-upgrade-history" ${history?.loading ? "disabled" : ""}>
+        ${history?.loading ? "Loading…" : history?.entries ? "Refresh history" : "Load history"}
+      </button>
+    </div>
+    ${history?.error ? `<div class="event-item error" role="alert">${escapeHtml(history.error)}</div>` : ""}
+    ${history?.entries ? rows || '<div class="app-home-empty">No system upgrade attempts recorded.</div>' : ""}
+  </section>`;
 }
 
 function renderImagePresetSettings() {
@@ -6901,6 +6933,7 @@ function setAdminState(payload) {
   state.admin.tokenSession = Boolean(payload && payload.token_session);
   state.admin.storePath = payload && payload.admin_db ? payload.admin_db : null;
   state.admin.error = payload && payload.error ? payload.error : null;
+  if (!state.admin.active) clearUpgradeHistory();
   if (!state.admin.bootstrapRequired) {
     state.admin.bootstrapNotified = false;
   }
@@ -6953,6 +6986,7 @@ function updateAdminUI() {
 
 function showAdminOverlay(message) {
   state.admin.active = false;
+  clearUpgradeHistory();
   clearMonitoringSnapshot();
   clearImagePresetState();
   const msg = (message || "").toLowerCase();
@@ -6969,6 +7003,7 @@ function setAuthState(payload) {
   state.auth.mode = payload && payload.mode ? payload.mode : "none";
   state.auth.session = Boolean(payload && payload.session);
   state.auth.credential = payload?.credential || null;
+  if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
   if (!state.auth.active) {
     clearMonitoringSnapshot();
     clearImagePresetState();
@@ -7003,6 +7038,7 @@ function showAuthOverlay(message) {
   state.auth.mode = "none";
   state.auth.session = false;
   state.auth.credential = null;
+  clearUpgradeHistory();
   clearMonitoringSnapshot();
   clearImagePresetState();
   state.tokenInventory = null;
@@ -7181,6 +7217,7 @@ async function handleLogin(event) {
 }
 
 async function handleLogout() {
+  clearUpgradeHistory();
   clearMonitoringSnapshot();
   clearImagePresetState();
   stopImageCatalogRefreshLoop();
@@ -7314,10 +7351,33 @@ async function runSystemUpgradePreflight(nextStep = 1) {
       state.wizard.error = err.message || "Upgrade preflight failed";
     }
   } finally {
+    if (state.systemUpgrade.history && state.selectedId === "settings") void loadUpgradeHistory();
     if (isCurrentUpgrade()) {
       state.wizard.busy = false;
       renderWizard();
     }
+  }
+}
+
+function clearUpgradeHistory() {
+  if (!state.systemUpgrade.history) return;
+  state.systemUpgrade.history = null;
+  if (state.selectedId === "settings") renderGrid();
+}
+
+async function loadUpgradeHistory() {
+  if (!state.auth.credential?.can_read_upgrade_history) return;
+  const history = { loading: true, entries: null, error: null };
+  state.systemUpgrade.history = history;
+  if (state.selectedId === "settings") renderGrid();
+  try {
+    const payload = await apiRequest("/api/system/upgrade/history");
+    history.entries = payload.entries;
+  } catch (err) {
+    history.error = err.message || "System upgrade history is unavailable";
+  } finally {
+    history.loading = false;
+    if (state.systemUpgrade.history === history && state.selectedId === "settings") renderGrid();
   }
 }
 
@@ -7986,6 +8046,11 @@ async function handleAction(actionId, node, params = {}) {
     } else {
       logEvent("error", "Settings app is not available");
     }
+    return;
+  }
+
+  if (actionId === "settings-upgrade-history") {
+    await loadUpgradeHistory();
     return;
   }
 
@@ -8718,6 +8783,7 @@ async function handleWizardAction(action, payload = {}) {
       } catch (err) {
         state.wizard.error = err.message || "System upgrade failed";
       } finally {
+        if (state.systemUpgrade.history && state.selectedId === "settings") void loadUpgradeHistory();
         state.wizard.busy = false;
         renderWizard();
       }
@@ -9271,6 +9337,7 @@ async function loadGraph(options = {}) {
   if (state.fortress.status === "ok") {
     state.auth.credential = response.credential || null;
     if (!state.auth.credential?.can_list_tokens) state.tokenInventory = null;
+    if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
   }
   syncFortressStatusDebug();
   buildNodeIndex(state.nodes);

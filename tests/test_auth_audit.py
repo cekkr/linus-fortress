@@ -83,6 +83,27 @@ class AuditLoggingTests(unittest.TestCase):
                 self.assertIsNone(logger.tls_renewal_history("example.com"))
             self.assertFalse(path.exists())
 
+    def test_upgrade_history_is_bounded_and_projects_only_known_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            logger = CommandLogger(str(Path(directory) / "command log.db"))
+            for i in range(12):
+                logger.log("operator", "system_upgrade", "api", "system_upgrade",
+                           details={"dry_run": True, "packages": False, "migrations": True},
+                           request_id=f"attempt-{i}")
+            logger.log("operator", "system_upgrade", "command", "system_upgrade", request_id="other-category")
+            logger.log("operator", "system_update_reload", "api", "system_update_reload", request_id="other-action")
+            logger.log("operator", "system_upgrade", "api", "system_upgrade", details={
+                "dry_run": False, "packages": "unexpected detail", "migrations": True, "error": "private error",
+            }, status="error")
+
+            history = logger.system_upgrade_history()
+            newest = history[0]
+            self.assertIsNotNone(newest.pop("timestamp"))
+            self.assertEqual(newest, {
+                "status": "error", "dry_run": False, "packages": None, "migrations": True, "request_id": None,
+            })
+            self.assertEqual([entry["request_id"] for entry in history[1:]], [f"attempt-{i}" for i in range(11, 2, -1)])
+
     def test_exec_in_container_audits_success(self) -> None:
         events = []
 

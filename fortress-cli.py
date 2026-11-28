@@ -870,6 +870,10 @@ def system_command(args: argparse.Namespace) -> None:
     config = load_config()
     client = FortressClient(config, passphrase=args.passphrase)
     auth_override = args.auth_mode
+    if args.subcommand == "upgrade-history":
+        result = client.request("GET", "/system/upgrade/history", auth_override=auth_override)
+        print(json.dumps(result, indent=2))
+        return
     if args.subcommand == "upgrade":
         payload = {
             "update_packages": not args.skip_packages,
@@ -1653,6 +1657,8 @@ def build_parser() -> argparse.ArgumentParser:
     system_upgrade.add_argument("--skip-migrations", action="store_true", help="Skip migrations apply")
     system_upgrade.add_argument("--dry-run", action="store_true", help="Preview commands without changes")
     system_upgrade.set_defaults(func=system_command)
+    system_upgrade_history = system_sub.add_parser("upgrade-history", help="List recent system upgrade outcomes")
+    system_upgrade_history.set_defaults(func=system_command)
     system_update_reload = system_sub.add_parser(
         "update-reload",
         help="Pull repository updates, apply migrations when needed, then reload API/UI",

@@ -40,21 +40,25 @@ function jsonResponse(res, payload, status = 200) {
   res.end(JSON.stringify(payload));
 }
 
-function startStubApi(port, { tokenExpiry = false, imagePresets = false } = {}) {
+function startStubApi(port, { tokenExpiry = false, imagePresets = false, upgradeHistory = false } = {}) {
   const upgrades = [];
   const vmQueries = [];
   const vmSnapshotRequests = [];
   const snapshots = [];
   let failPreflight = false;
   let failFirewallStatus = false;
+  let upgradeEntries = [];
   let latestLts = "ubuntu:24.04";
   const presets = new Map([["ubuntu:lts", "Rolling Ubuntu"]]);
   const server = createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
     const { pathname } = url;
     if (pathname === "/status") {
-      const credential = tokenExpiry
-        ? { type: "delegated", expires_at: "2099-01-01T00:00:00Z", can_list_tokens: true }
+      const credential = tokenExpiry || upgradeHistory
+        ? {
+          type: "delegated", expires_at: "2099-01-01T00:00:00Z", can_list_tokens: tokenExpiry,
+          can_read_upgrade_history: upgradeHistory && req.headers["x-user-token"] === "test-session",
+        }
         : undefined;
       jsonResponse(res, { status: "ok", containers: [], credential });
       return;
@@ -104,6 +108,16 @@ function startStubApi(port, { tokenExpiry = false, imagePresets = false } = {}) 
         jsonResponse(res, { detail: "Upgrade preflight unavailable" }, 503);
       } else {
         jsonResponse(res, { migrations: [] });
+      }
+      return;
+    }
+    if (pathname === "/system/upgrade/history" && upgradeHistory) {
+      if (req.headers["x-user-token"] !== "test-session") {
+        jsonResponse(res, { detail: "History permission required" }, 403);
+      } else if (upgradeEntries === null) {
+        jsonResponse(res, { detail: "System upgrade history is unavailable" }, 503);
+      } else {
+        jsonResponse(res, { entries: upgradeEntries });
       }
       return;
     }
@@ -181,6 +195,7 @@ function startStubApi(port, { tokenExpiry = false, imagePresets = false } = {}) 
       vmQueries,
       vmSnapshotRequests,
       setPreflightFailure: (enabled) => { failPreflight = enabled; },
+      setUpgradeEntries: (entries) => { upgradeEntries = entries; },
       setFirewallStatusFailure: () => { failFirewallStatus = true; },
       setLatestLts: (alias) => { latestLts = alias; },
     }));
@@ -209,9 +224,9 @@ async function launchHarness(options) {
   return { uiPort, proc, api };
 }
 
-async function login(page) {
+async function login(page, token = "test-session") {
   await page.waitForSelector("#auth-overlay", { visible: true });
-  await page.type("#auth-token", "user-token:test-session");
+  await page.type("#auth-token", `user-token:${token}`);
   await page.click('#auth-form button[type="submit"]');
   await page.waitForSelector("#auth-overlay", { hidden: true });
   await page.waitForSelector('.app-card[data-node-id="containers"] .card-summary', { visible: true });
@@ -250,6 +265,54 @@ test("Settings shows the delegated session expiry and flags expired tokens", asy
     assert.match(rows[0], /retired[\s\S]*Expired/);
     assert.match(rows[1], /current[\s\S]*Active/);
     assert.doesNotMatch(rows.join(""), /private-fixture-token/);
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("Settings loads upgrade history, refreshes outcomes, and respects delegated credentials", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ upgradeHistory: true });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    await page.setViewport({ width: 390, height: 844 });
+    await page.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "networkidle0" });
+    await login(page);
+    await page.locator('.app-card[data-node-id="settings"] .card-icon-button').click();
+    const history = '[aria-label="System upgrade history"]';
+    const load = `${history} [data-action-id="settings-upgrade-history"]`;
+    await page.locator(load).click();
+    await page.waitForSelector(`${history} .app-home-empty`);
+
+    const time = "2026-11-28T10:01:00Z";
+    harness.api.setUpgradeEntries([
+      { timestamp: time, status: "error", dry_run: false, packages: false, migrations: true, request_id: "failed-run" },
+      { timestamp: time, status: "success", dry_run: true, packages: true, migrations: false, request_id: "passed-check" },
+    ]);
+    await page.locator(load).click();
+    await page.waitForSelector(`${history} [data-upgrade-entry] .danger`);
+    const rows = await page.$$eval(`${history} [data-upgrade-entry]`, (entries) => entries.map((entry) => entry.textContent));
+    assert.match(rows[0], /Execution[\s\S]*Failed[\s\S]*Migrations requested[\s\S]*failed-run/);
+    assert.match(rows[1], /Preflight[\s\S]*Succeeded[\s\S]*Packages requested[\s\S]*passed-check/);
+    assert.equal(await page.$eval(`${history} time`, (element) => element.dateTime), time);
+
+    harness.api.setUpgradeEntries(null);
+    await page.locator(load).click();
+    await page.waitForSelector(`${history} [role="alert"]`);
+    assert.equal(await page.$eval(`${history} [role="alert"]`, (element) => element.textContent), "System upgrade history is unavailable");
+
+    const limited = await (await browser.createBrowserContext()).newPage();
+    await limited.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "networkidle0" });
+    await login(limited, "limited-session");
+    await limited.locator('.app-card[data-node-id="settings"] .card-icon-button').click();
+    await limited.waitForSelector('[aria-label="API credentials"]');
+    assert.equal(await limited.$(history), null);
+    assert.equal(await limited.evaluate(async () => (await fetch("/api/system/upgrade/history")).status), 403);
   } finally {
     await browser?.close();
     harness.proc.kill("SIGTERM");

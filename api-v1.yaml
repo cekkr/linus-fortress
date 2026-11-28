@@ -50,7 +50,7 @@ paths:
                   credential:
                     type: object
                     description: Metadata for the credential used on this request.
-                    required: [type, expires_at, can_list_tokens]
+                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history]
                     properties:
                       type:
                         type: string
@@ -62,6 +62,9 @@ paths:
                       can_list_tokens:
                         type: boolean
                         description: Whether the credential has the API user administration permission.
+                      can_read_upgrade_history:
+                        type: boolean
+                        description: Whether the credential can read host-wide system upgrade history.
   /monitoring/resources:
     get:
       summary: Capture host and container resource usage with alert flags
@@ -1876,6 +1879,7 @@ paths:
     post:
       summary: Update host packages and apply migrations
       tags: [System]
+      description: Requires `migration_admin` and also `package_manage` if package updates are requested.
       requestBody:
         required: true
         content:
@@ -1889,6 +1893,44 @@ paths:
             application/json:
               schema:
                 type: object
+        "500":
+          description: Upgrade or preflight failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /system/upgrade/history:
+    get:
+      summary: List recent system upgrade outcomes
+      tags: [System]
+      description: |
+        Requires `upgrade_history_read` and unrestricted container scope. Returns the ten
+        latest recorded preflight and execution outcomes together, newest first. Option
+        flags report what was requested. Unavailable metadata in older entries is null.
+      responses:
+        "200":
+          description: Recent outcomes from the audit register
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries:
+                    type: array
+                    maxItems: 10
+                    items:
+                      $ref: "#/components/schemas/SystemUpgradeHistoryEntry"
+        "401":
+          description: Missing or invalid API credential
+        "403":
+          description: Missing history permission or restricted container scope
+        "503":
+          description: The audit register is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /system/update-reload:
     post:
       summary: Pull repository updates, migrate if needed, and reload API/UI processes
@@ -3778,6 +3820,29 @@ components:
         dry_run:
           type: boolean
           default: false
+    SystemUpgradeHistoryEntry:
+      type: object
+      required: [timestamp, status, dry_run, packages, migrations, request_id]
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          nullable: true
+        status:
+          type: string
+          enum: [success, error]
+        dry_run:
+          type: boolean
+          nullable: true
+        packages:
+          type: boolean
+          nullable: true
+        migrations:
+          type: boolean
+          nullable: true
+        request_id:
+          type: string
+          nullable: true
     SystemUpdateReloadRequest:
       type: object
       properties:

@@ -63,6 +63,12 @@ class CommandLogger:
                     WHERE category = 'internal' AND action = 'tls_renew_scheduled'
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS command_log_system_upgrade ON command_log (id DESC)
+                    WHERE category = 'api' AND action = 'system_upgrade'
+                    """
+                )
         except (OSError, sqlite3.Error) as exc:
             logging.error("Unable to initialize command log database: %s", exc)
 
@@ -132,6 +138,43 @@ class CommandLogger:
                 if isinstance(steps, list) and step in steps
             ],
         }
+
+    def system_upgrade_history(self) -> Optional[List[Dict[str, Any]]]:
+        """Read recent upgrade outcomes, including preflights, from the existing audit register."""
+        try:
+            uri = Path(self.db_path).absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT strftime('%Y-%m-%dT%H:%M:%SZ', timestamp), status, details, request_id
+                    FROM command_log
+                    WHERE category = 'api' AND action = 'system_upgrade' AND status IN ('success', 'error')
+                    ORDER BY id DESC LIMIT 10
+                    """
+                ).fetchall()
+        except sqlite3.Error as exc:
+            logging.error("Unable to read system upgrade history: %s", exc)
+            return None
+
+        history = []
+        for timestamp, status, details, request_id in rows:
+            try:
+                metadata = json.loads(details or "{}")
+            except ValueError:
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            options = {
+                key: metadata[key] if isinstance(metadata.get(key), bool) else None
+                for key in ("dry_run", "packages", "migrations")
+            }
+            history.append({
+                "timestamp": timestamp,
+                "status": status,
+                **options,
+                "request_id": request_id,
+            })
+        return history
 
     def log(
         self,

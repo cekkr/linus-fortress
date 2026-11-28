@@ -394,6 +394,56 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
         self.assertIsInstance(full_ok, dict)
         self.assertIn("packages", full_ok)
 
+    def test_system_upgrade_history_is_host_only_and_correlates_outcomes(self) -> None:
+        from fastapi.testclient import TestClient
+
+        self._write_users({
+            "writer": {"username": "operator", "permissions": ["migration_admin", "package_manage", "read_status"]},
+            "reader": {"username": "viewer", "permissions": ["upgrade_history_read", "read_status"], "allowed_containers": []},
+            "scoped": {"username": "scoped", "permissions": ["*"], "allowed_containers": ["alpha"]},
+        })
+        client = TestClient(self.module.app)
+        history_url = "/system/upgrade/history"
+        writer = {"X-User-Token": "writer"}
+        reader = {"X-User-Token": "reader"}
+        scoped = {"X-User-Token": "scoped"}
+        self.assertEqual(client.get(history_url).status_code, 401)
+        self.assertEqual(client.get(history_url, headers=writer).status_code, 403)
+        self.assertEqual(client.get(history_url, headers=scoped).status_code, 403)
+        self.assertEqual(client.get(history_url, headers=reader).json(), {"entries": []})
+        self.assertEqual(client.post("/system/upgrade", json={}, headers=reader).status_code, 403)
+        with mock.patch.object(self.module, "run_command", side_effect=["ram", "disk", "[]"] * 2):
+            self.assertTrue(client.get("/status", headers=reader).json()["credential"]["can_read_upgrade_history"])
+            self.assertFalse(client.get("/status", headers=scoped).json()["credential"]["can_read_upgrade_history"])
+
+        with mock.patch.object(self.module, "detect_package_manager", return_value="dnf"), \
+                mock.patch.object(self.module, "update_package_index", side_effect=RuntimeError("private failure")):
+            options = {"apply_migrations": False, "update_packages": True}
+            preflight = client.post("/system/upgrade", json={**options, "dry_run": True}, headers=writer)
+            failure = client.post("/system/upgrade", json=options, headers=writer)
+        with mock.patch.object(self.module, "detect_package_manager", side_effect=HTTPException(500, "private stderr")):
+            failed_preflight = client.post("/system/upgrade", json={**options, "dry_run": True}, headers=writer)
+        self.assertEqual(preflight.status_code, 200, preflight.text)
+        self.assertEqual(failure.status_code, 500)
+        self.assertEqual(failure.json(), {"detail": "System upgrade failed"})
+        self.assertEqual(failed_preflight.status_code, 500)
+        self.assertEqual(failed_preflight.json(), {"detail": "private stderr"})
+        response = client.get(history_url, headers=reader)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertNotIn("private stderr", response.text)
+        entries = response.json()["entries"]
+        self.assertEqual(len(entries), 3)
+        expected = [(failed_preflight, "error", True), (failure, "error", False), (preflight, "success", True)]
+        for entry, (outcome, status, dry_run) in zip(entries, expected):
+            self.assertRegex(entry.pop("timestamp"), r"^\d{4}-\d{2}-\d{2}T.*Z$")
+            self.assertEqual(entry, {
+                "status": status, "dry_run": dry_run, "packages": True, "migrations": False,
+                "request_id": outcome.headers["x-fortress-request-id"],
+            })
+        with mock.patch.object(self.module.command_logger, "system_upgrade_history", return_value=None):
+            self.assertEqual(client.get(history_url, headers=reader).status_code, 503)
+
     def test_permission_matrix_system_update_reload_permissions(self) -> None:
         self._write_users(
             {

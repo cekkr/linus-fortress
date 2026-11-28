@@ -268,7 +268,7 @@ const SHOTS = [
   {
     id: "settings",
     title: "Settings",
-    caption: "Image presets, delegated token expiry, update controls, and named fast-action profiles.",
+    caption: "Upgrade history, image presets, delegated token expiry, and named fast-action profiles.",
     viewport: DESKTOP,
     prepare: async (page) => {
       await openApp(page, "settings");
@@ -278,6 +278,8 @@ const SHOTS = [
       await page.waitForFunction(() => document.getElementById("fast-action-profile")?.value === "Maintenance");
       await page.locator('[data-action-id="settings-token-expiry"]').click();
       await page.waitForSelector('[aria-label="API credentials"] .pill.danger');
+      await page.locator('[data-action-id="settings-upgrade-history"]').click();
+      await page.waitForSelector('[data-upgrade-entry] .pill.danger');
       await page.evaluate(() => window.scrollTo(0, 0));
       await settle(page);
     },

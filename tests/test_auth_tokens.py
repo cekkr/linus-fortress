@@ -224,8 +224,11 @@ class TokenLifecycleRouteTests(unittest.TestCase):
         self.assertNotIn("tok-reader", response.text)
         self.assertEqual(response.json()["credential"], {
             "type": "delegated", "expires_at": "2099-01-01T00:00:00Z", "can_list_tokens": False,
+            "can_read_upgrade_history": False,
         })
-        self.assertEqual(master.json()["credential"], {"type": "master", "expires_at": None, "can_list_tokens": True})
+        self.assertEqual(master.json()["credential"], {
+            "type": "master", "expires_at": None, "can_list_tokens": True, "can_read_upgrade_history": True,
+        })
 
     def test_update_extends_and_clears_expiry(self):
         resp = self.client.put("/api-users/tok-expired", json={"ttl_seconds": 600}, headers=self.master)

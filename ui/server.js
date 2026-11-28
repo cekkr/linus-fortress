@@ -770,6 +770,7 @@ function readCredential(payload) {
     type: credential.type,
     expires_at: readExpiry(credential.expires_at),
     can_list_tokens: credential.can_list_tokens === true,
+    can_read_upgrade_history: credential.can_read_upgrade_history === true,
   };
 }
 
@@ -1937,7 +1938,16 @@ app.get(
 app.post(
   "/api/system/upgrade",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "POST", "/system/upgrade", req.body || {});
+    const payload = await fortressRequestFor(req, "POST", "/system/upgrade", req.body || {}, { clientResponse: res });
+    res.json(payload);
+  })
+);
+
+app.get(
+  "/api/system/upgrade/history",
+  asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const payload = await fortressRequestFor(req, "GET", "/system/upgrade/history", undefined, { clientResponse: res });
     res.json(payload);
   })
 );
