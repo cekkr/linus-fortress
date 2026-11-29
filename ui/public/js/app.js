@@ -15,6 +15,7 @@ const state = {
   containerSnapshots: new Map(),
   containerSnapshotLoading: new Set(),
   containerBackups: new Map(),
+  networkReceipts: new Map(),
   packageInventories: new Map(),
   siteDetails: new Map(),
   siteDetailsLoading: new Set(),
@@ -165,16 +166,7 @@ const state = {
       include_dependencies: true,
       update_index: true,
     },
-    network: {
-      container_name: "",
-      protocol: "tcp",
-      bind_address: "0.0.0.0",
-      host_port: "",
-      container_port: "",
-      target_interface: "eth0",
-      target_address: "",
-      open_firewall: true,
-    },
+    network: null,
     firewall: {
       mode: "open",
       port: "",
@@ -430,7 +422,7 @@ const WIZARD_MODE_LABELS = {
   "system-upgrade": "System Upgrade",
   "recipe-apply": "Apply Recipe",
   "host-create": "Add Host",
-  network: "Expose Network Port",
+  network: "Container Network",
   firewall: "Firewall Rule",
   "vm-snapshot": "VM Snapshot",
   "container-snapshot": "Container Snapshot",
@@ -441,6 +433,14 @@ const WIZARD_MODE_LABELS = {
   "site-backup": "Site Backup",
   "site-rollback": "Site Rollback",
   "site-services": "Site Runtime & Services",
+};
+
+const CONTAINER_NETWORK_ACTIONS = {
+  "access-open": { label: "Open Gate", path: "/access/external/open" },
+  "access-close": { label: "Close Gate", path: "/access/external/close" },
+  "network-expose": { label: "Expose Port", path: "/containers/expose" },
+  "network-link-create": { label: "Create Link", path: "/containers/connect/tcp" },
+  "network-link-remove": { label: "Remove Link", path: "/containers/connect/tcp/remove" },
 };
 
 const CREATE_WIZARD_FALLBACK_IMAGES = [
@@ -834,14 +834,21 @@ function normalizeWizardProgressSnapshot(raw, now = Date.now()) {
   };
   const step = clamp(raw.step);
   const maxStep = Math.max(step, clamp(raw.maxStep));
+  const fields = pickPersistableWizardFields(mode, raw.fields);
+  let container = typeof raw.container === "string" && raw.container ? raw.container : null;
+  let selectedId = typeof raw.selectedId === "string" && raw.selectedId ? raw.selectedId : null;
+  if (mode === "network" && !fields.action && typeof fields.container_name === "string" && fields.container_name) {
+    container = fields.container_name;
+    selectedId = `container:${container}:container-network`;
+  }
   return {
     mode,
     step,
     maxStep,
-    container: typeof raw.container === "string" && raw.container ? raw.container : null,
+    container,
     vm: typeof raw.vm === "string" && raw.vm ? raw.vm : null,
-    selectedId: typeof raw.selectedId === "string" && raw.selectedId ? raw.selectedId : null,
-    fields: pickPersistableWizardFields(mode, raw.fields),
+    selectedId,
+    fields,
     savedAt,
   };
 }
@@ -873,6 +880,11 @@ async function resumePendingWizard() {
   if (!snapshot) {
     return false;
   }
+  if (snapshot.mode === "network" && !state.containerIndex.has(snapshot.container)) {
+    discardPendingWizard();
+    logEvent("error", "The saved container is unavailable.");
+    return true;
+  }
   const scopedRecipe = snapshot.mode === "recipe-apply" && Boolean(snapshot.container);
   if (scopedRecipe) {
     const catalog = await loadContainerRecipes(snapshot.container);
@@ -891,12 +903,16 @@ async function resumePendingWizard() {
     firewallMode: fields.mode,
     vmName: snapshot.vm,
     siteId: fields.site_id,
+    networkAction: fields.action,
   });
   const groupKey = WIZARD_MODE_GROUPS[snapshot.mode];
   const group = state.wizard[groupKey];
   if (group && typeof group === "object") {
     for (const [key, value] of Object.entries(fields)) {
-      if (Object.prototype.hasOwnProperty.call(group, key) && typeof group[key] === typeof value) {
+      if (
+        !(snapshot.mode === "network" && key === "action") &&
+        Object.prototype.hasOwnProperty.call(group, key) && typeof group[key] === typeof value
+      ) {
         group[key] = value;
       }
     }
@@ -906,8 +922,9 @@ async function resumePendingWizard() {
   }
   if (scopedRecipe) state.wizard.recipe.target = snapshot.container;
   if (snapshot.mode !== "system-upgrade") {
-    state.wizard.maxStep = scopedRecipe ? Math.min(snapshot.maxStep, 1) : snapshot.maxStep;
-    state.wizard.step = scopedRecipe ? Math.min(snapshot.step, 1) : snapshot.step;
+    const maxRestoredStep = snapshot.mode === "network" ? 0 : scopedRecipe ? 1 : snapshot.maxStep;
+    state.wizard.maxStep = Math.min(snapshot.maxStep, maxRestoredStep);
+    state.wizard.step = Math.min(snapshot.step, maxRestoredStep);
     state.wizard.prevStep = state.wizard.step;
   }
   renderWizard();
@@ -916,7 +933,7 @@ async function resumePendingWizard() {
     // Execute always requires a fresh backup confirmation after resume.
     await runSystemUpgradePreflight(Math.min(snapshot.step, 2));
   } else {
-    logEvent("success", `Resumed ${wizardModeLabel(snapshot.mode)} at step ${snapshot.step + 1}`);
+    logEvent("success", `Resumed ${wizardModeLabel(snapshot.mode)} at step ${state.wizard.step + 1}`);
   }
   return true;
 }
@@ -1273,16 +1290,19 @@ function resetHostWizard() {
   state.wizard.context.container = null;
 }
 
-function resetNetworkWizard(containerName) {
+function resetNetworkWizard(containerName, { networkAction, networkService = "ssh" }) {
   state.wizard.network = {
-    container_name: containerName || "",
+    action: Object.hasOwn(CONTAINER_NETWORK_ACTIONS, networkAction) ? networkAction : "network-expose",
+    service: networkService,
     protocol: "tcp",
-    bind_address: "0.0.0.0",
+    bind_address: "127.0.0.1",
     host_port: "",
     container_port: "",
     target_interface: "eth0",
     target_address: "",
-    open_firewall: true,
+    target_container: "",
+    device_name: "",
+    open_firewall: false,
   };
   state.wizard.context.container = containerName || null;
 }
@@ -1427,7 +1447,7 @@ function openWizard(mode, contextContainer, options = {}) {
   } else if (mode === "host-create") {
     resetHostWizard();
   } else if (mode === "network") {
-    resetNetworkWizard(contextContainer || null);
+    resetNetworkWizard(contextContainer || null, options);
   } else if (mode === "firewall") {
     resetFirewallWizard(options.firewallMode || "open");
   } else if (mode === "vm-snapshot") {
@@ -1470,10 +1490,12 @@ function setWizardStep(nextStep) {
     state.wizard.recipe.review = null;
     state.wizard.maxStep = Math.min(state.wizard.maxStep, 1);
   }
+  if (state.wizard.mode === "network" && bounded === 0) state.wizard.maxStep = 0;
 }
 
 function closeWizardState() {
   if (state.wizard.mode === "recipe-apply") resetRecipeWizard();
+  if (state.wizard.mode === "network") state.wizard.network = null;
   state.wizard.active = false;
   state.wizard.error = null;
   state.wizard.mode = null;
@@ -2413,6 +2435,11 @@ function buildAppHomeModel(node) {
     return model;
   }
 
+  if (isContainerNetworkNode(defaultNode)) {
+    model.kicker = defaultNode.context.container;
+    return model;
+  }
+
   if (defaultNode.context && defaultNode.context.container) {
     const containerName = String(defaultNode.context.container);
     const container = state.containerIndex.get(containerName);
@@ -2468,12 +2495,28 @@ function renderAppHome(node) {
       ${node?.id === "settings" ? renderTokenSettings() : ""}
       ${renderPackageInventory(node)}
       ${node?.id.endsWith(":container-recipes") ? renderContainerRecipeActivity(node.context.container) : ""}
-      ${node?.id.endsWith(":container-packages") ? "" : `<section class="app-home-section">
+      ${isContainerNetworkNode(node) ? renderContainerNetworkReceipt(state.networkReceipts.get(node.id)) : ""}
+      ${node?.id.endsWith(":container-packages") || isContainerNetworkNode(node) ? "" : `<section class="app-home-section">
         <div class="app-home-section-title">${escapeHtml(model.itemsTitle || "Latest Signals")}</div>
         ${itemsMarkup}
       </section>`}
     </section>
   `;
+}
+
+function isContainerNetworkNode(node) {
+  return node?.id.endsWith(":container-access") || node?.id.endsWith(":container-network");
+}
+
+function renderContainerNetworkReceipt(receipt) {
+  if (!receipt) return "";
+  return `<section class="app-home-section" aria-label="Latest network operation">
+    <div class="event-item" role="status" data-network-receipt>
+      <strong>${escapeHtml(receipt.message)}</strong>
+      ${receipt.devices.length ? `<div class="catalog-item-code">Device <code>${escapeHtml(receipt.devices.join(", "))}</code></div>` : ""}
+      ${receipt.requestId ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(receipt.requestId)}</code></div>` : ""}
+    </div>
+  </section>`;
 }
 
 function renderContainerRecipeActivity(target) {
@@ -4234,6 +4277,9 @@ function renderDebugPanel() {
 }
 
 function wizardModeLabel(mode) {
+  if (mode === "network" && state.wizard.network) {
+    return CONTAINER_NETWORK_ACTIONS[state.wizard.network.action].label;
+  }
   return WIZARD_MODE_LABELS[mode] || "Wizard";
 }
 
@@ -4313,6 +4359,13 @@ function validateWizardStepForAdvance(mode, stepIndex) {
   if (mode === "container-restore") {
     return validateContainerRestore();
   }
+  if (mode === "network") {
+    try {
+      buildContainerNetworkRequest();
+    } catch (err) {
+      return { valid: false, message: err.message };
+    }
+  }
   return { valid: true, message: "" };
 }
 
@@ -4353,8 +4406,7 @@ function buildOperationFacts() {
     facts.push(["Host", wizard.host.name || "(pending)"]);
     facts.push(["SSH", wizard.host.host || "(pending)"]);
   } else if (wizard.mode === "network") {
-    facts.push(["Container", wizard.network.container_name || wizard.context.container || "(pending)"]);
-    facts.push(["Port", wizard.network.container_port || "(pending)"]);
+    facts.push(["Container", wizard.context.container || "(pending)"]);
   } else if (wizard.mode === "firewall") {
     facts.push(["Action", wizard.firewall.mode || "open"]);
     facts.push(["Port", wizard.firewall.port || "(pending)"]);
@@ -4431,6 +4483,144 @@ function renderOperationPanel() {
       ${facts}
     </div>
     ${errorMarkup}
+  `;
+}
+
+function networkPort(value, label) {
+  const port = Number(value);
+  if (!/^\d+$/.test(value) || port < 1 || port > 65535) {
+    throw new Error(`${label} must be a whole number from 1 to 65535.`);
+  }
+  return port;
+}
+
+function buildContainerNetworkRequest() {
+  const { network: net, context: { container } } = state.wizard;
+  if (!state.containerIndex.has(container)) throw new Error("The selected container is unavailable.");
+  const { path } = CONTAINER_NETWORK_ACTIONS[net.action];
+  const facts = [["Container", container]];
+  const body = { container_name: container };
+
+  if (net.action === "network-link-remove") {
+    const deviceName = net.device_name.trim();
+    if (!/^link-[a-z0-9-]+-\d+$/i.test(deviceName)) {
+      throw new Error("Enter a link device name such as link-db01-15432.");
+    }
+    facts.push(["Device", deviceName]);
+    return { path, body: { ...body, device_name: deviceName }, facts };
+  }
+
+  if (net.action.startsWith("access-")) {
+    const service = net.service === "ftp" ? "ftp" : "ssh";
+    const defaultPort = service === "ftp" ? "21" : "22";
+    const hostPort = networkPort(net.host_port.trim() || defaultPort, "Host port");
+    facts.push(["Service", service.toUpperCase()], ["Device", `${service}-${hostPort}`]);
+    Object.assign(body, { service, host_port: hostPort });
+    if (net.action === "access-open") {
+      const bindAddress = net.bind_address.trim();
+      if (!bindAddress) throw new Error("Host bind address is required.");
+      const connectPort = networkPort(net.container_port.trim() || defaultPort, "Container port");
+      facts.push(["Host listener", `${bindAddress}:${hostPort}`], ["Container service", `127.0.0.1:${connectPort}`]);
+      Object.assign(body, { bind_address: bindAddress, connect_port: connectPort });
+    }
+    return { path, body, facts };
+  }
+
+  const bindAddress = net.bind_address.trim();
+  if (!bindAddress) throw new Error("Host bind address is required.");
+  const protocol = net.protocol === "udp" ? "udp" : "tcp";
+  const containerPort = networkPort(net.container_port.trim(), "Container port");
+  const targetInterface = net.target_interface.trim() || "eth0";
+  if (net.action === "network-link-create") {
+    const target = net.target_container;
+    if (!state.containerIndex.has(target) || target === container) {
+      throw new Error("Select another container as the target.");
+    }
+    const listenPort = networkPort(net.host_port.trim(), "Host port");
+    facts.push(
+      ["Host listener", `${protocol.toUpperCase()} ${bindAddress}:${listenPort}`],
+      ["Destination", `${target} · ${targetInterface}:${containerPort}`]
+    );
+    return {
+      path,
+      body: {
+        source_container: container, target_container: target, listen_port: listenPort, target_port: containerPort,
+        bind_address: bindAddress, protocol, target_interface: targetInterface,
+      },
+      facts,
+    };
+  }
+
+  const hostPort = networkPort(net.host_port.trim() || net.container_port.trim(), "Host port");
+  const targetAddress = net.target_address.trim();
+  facts.push(
+    ["Host listener", `${protocol.toUpperCase()} ${bindAddress}:${hostPort}`],
+    ["Destination", `${targetAddress || targetInterface}:${containerPort}`],
+    ["Open host firewall", net.open_firewall ? "Yes" : "No"]
+  );
+  body.exposures = [{
+    protocol, bind_address: bindAddress, host_ports: [hostPort], container_port: containerPort,
+    target_interface: targetInterface, target_address: targetAddress || undefined, open_firewall: net.open_firewall,
+  }];
+  return { path, body, facts };
+}
+
+function renderContainerNetworkFields(net, container) {
+  const field = (name, label, placeholder = "", numeric = false) => `
+    <div class="wizard-field">
+      <label for="wiz-net-${name}">${label}</label>
+      <input id="wiz-net-${name}" name="${name}" data-wizard-group="network"
+        ${numeric ? 'inputmode="numeric"' : ""} value="${escapeHtml(net[name])}" placeholder="${placeholder}" />
+    </div>
+  `;
+  if (net.action === "network-link-remove") {
+    return field("device_name", "Link device name", "link-db01-15432");
+  }
+  if (net.action.startsWith("access-")) {
+    const isOpen = net.action === "access-open";
+    return `
+      <div class="wizard-field">
+        <label for="wiz-net-service">Service</label>
+        <select id="wiz-net-service" name="service" data-wizard-group="network">
+          <option value="ssh" ${net.service === "ssh" ? "selected" : ""}>SSH</option>
+          <option value="ftp" ${net.service === "ftp" ? "selected" : ""}>FTP</option>
+        </select>
+      </div>
+      ${field("host_port", "Host port (optional)", "SSH 22 or FTP 21", true)}
+      ${isOpen ? field("container_port", "Container port (optional)", "SSH 22 or FTP 21", true) : ""}
+      ${isOpen ? field("bind_address", "Host bind address") : ""}
+    `;
+  }
+  const isLink = net.action === "network-link-create";
+  const targets = state.containers.filter((item) => item.name !== container);
+  return `
+    ${isLink ? `
+      <div class="wizard-field">
+        <label for="wiz-net-target_container">Target container</label>
+        <select id="wiz-net-target_container" name="target_container" data-wizard-group="network">
+          <option value="">${targets.length ? "Select a container" : "No other containers are available"}</option>
+          ${targets.map(({ name }) => `<option value="${escapeHtml(name)}" ${name === net.target_container ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
+        </select>
+      </div>
+    ` : ""}
+    <div class="wizard-field">
+      <label for="wiz-net-protocol">Protocol</label>
+      <select id="wiz-net-protocol" name="protocol" data-wizard-group="network">
+        <option value="tcp" ${net.protocol === "tcp" ? "selected" : ""}>TCP</option>
+        <option value="udp" ${net.protocol === "udp" ? "selected" : ""}>UDP</option>
+      </select>
+    </div>
+    ${field("container_port", isLink ? "Target port" : "Container port", "80", true)}
+    ${field("host_port", isLink ? "Host port" : "Host port (optional)", "8080", true)}
+    ${field("bind_address", "Host bind address")}
+    ${field("target_interface", "Target interface", "eth0")}
+    ${isLink ? "" : `
+      ${field("target_address", "Target address (optional)")}
+      <div class="wizard-field">
+        <label for="wiz-net-fw">Open host firewall</label>
+        <input id="wiz-net-fw" type="checkbox" name="open_firewall" data-wizard-group="network" ${net.open_firewall ? "checked" : ""} />
+      </div>
+    `}
   `;
 }
 
@@ -5094,80 +5284,21 @@ function renderWizard() {
       `;
     }
   } else if (wizard.mode === "network") {
-    const net = wizard.network;
-    const containerName = net.container_name || wizard.context.container || "";
-    steps = ["Mapping", "Confirm"];
+    const { network, context: { container } } = wizard;
+    steps = ["Settings", "Review"];
     if (wizard.step === 0) {
-      const containerOptions = state.containers
-        .map(
-          (container) =>
-          `<option value="${escapeHtml(container.name)}" ${container.name === containerName ? "selected" : ""}>${escapeHtml(container.name)}</option>`
-        )
-        .join("");
-      bodyMarkup = `
-        <div>Expose a host port to ${escapeHtml(containerName || "a container")}.</div>
-        <div class="wizard-field">
-          <label for="wiz-net-container">Container</label>
-          <select id="wiz-net-container" name="container_name" data-wizard-group="network">
-            ${containerOptions}
-          </select>
-        </div>
-        <div class="wizard-field">
-          <label for="wiz-net-protocol">Protocol</label>
-          <select id="wiz-net-protocol" name="protocol" data-wizard-group="network">
-            <option value="tcp" ${net.protocol === "tcp" ? "selected" : ""}>TCP</option>
-            <option value="udp" ${net.protocol === "udp" ? "selected" : ""}>UDP</option>
-          </select>
-        </div>
-        <div class="wizard-field">
-          <label for="wiz-net-container-port">Container port</label>
-          <input id="wiz-net-container-port" name="container_port" data-wizard-group="network" value="${escapeHtml(net.container_port)}" placeholder="80" />
-        </div>
-        <div class="wizard-field">
-          <label for="wiz-net-host-port">Host port</label>
-          <input id="wiz-net-host-port" name="host_port" data-wizard-group="network" value="${escapeHtml(net.host_port)}" placeholder="8080" />
-        </div>
-        <div class="wizard-field">
-          <label for="wiz-net-bind">Bind address</label>
-          <input id="wiz-net-bind" name="bind_address" data-wizard-group="network" value="${escapeHtml(net.bind_address)}" placeholder="0.0.0.0" />
-        </div>
-        <div class="wizard-field">
-          <label for="wiz-net-target-iface">Container interface</label>
-          <input id="wiz-net-target-iface" name="target_interface" data-wizard-group="network" value="${escapeHtml(net.target_interface)}" placeholder="eth0" />
-        </div>
-        <div class="wizard-field">
-          <label for="wiz-net-target-addr">Container address (optional)</label>
-          <input id="wiz-net-target-addr" name="target_address" data-wizard-group="network" value="${escapeHtml(net.target_address)}" placeholder="" />
-        </div>
-        <div class="wizard-field">
-          <label for="wiz-net-fw">Open firewall</label>
-          <input id="wiz-net-fw" type="checkbox" name="open_firewall" data-wizard-group="network" ${net.open_firewall ? "checked" : ""} />
-        </div>
-      `;
+      bodyMarkup = `<div><strong>Container</strong> ${escapeHtml(container || "")}</div>
+        ${renderContainerNetworkFields(network, container)}`;
     } else {
-      nextLabel = wizard.busy ? "Exposing..." : "Expose";
-      const hostPort = net.host_port || net.container_port;
-      bodyMarkup = `
-        <div>Confirm port exposure.</div>
-        <div class="preview-meta">
-          <div>
-            <strong>Container</strong>
-            <span>${escapeHtml(containerName || "(missing)")}</span>
-          </div>
-          <div>
-            <strong>Mapping</strong>
-            <span>${escapeHtml(net.bind_address)}:${escapeHtml(hostPort || "(host port)")} → ${escapeHtml(net.target_interface || "eth0")}:${escapeHtml(net.container_port || "(container port)")}</span>
-          </div>
-          <div>
-            <strong>Protocol</strong>
-            <span>${escapeHtml(net.protocol)}</span>
-          </div>
-          <div>
-            <strong>Open firewall</strong>
-            <span>${net.open_firewall ? "yes" : "no"}</span>
-          </div>
-        </div>
-      `;
+      nextLabel = wizard.busy ? "Submitting…" : CONTAINER_NETWORK_ACTIONS[network.action].label;
+      try {
+        const { facts } = buildContainerNetworkRequest();
+        bodyMarkup = `<div class="preview-meta">${facts.map(([label, value]) =>
+          `<div><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`
+        ).join("")}</div>`;
+      } catch (err) {
+        bodyMarkup = `<div class="event-item error" role="alert">${escapeHtml(err.message)}</div>`;
+      }
     }
   } else if (wizard.mode === "firewall") {
     const fw = wizard.firewall;
@@ -5713,7 +5844,7 @@ function renderWizard() {
     })
     .join("");
 
-  const errorMarkup = wizard.error ? `<div class="event-item error">${escapeHtml(wizard.error)}</div>` : "";
+  const errorMarkup = wizard.error ? `<div class="event-item error" role="alert">${escapeHtml(wizard.error)}</div>` : "";
   const backDisabled = wizard.step === 0 || wizard.busy ? "disabled" : "";
   const nextDisabled = wizard.busy ? "disabled" : "";
   const pagesMarkup = steps
@@ -5746,7 +5877,7 @@ function renderWizard() {
         </div>
       </div>
       <div class="wizard-actions">
-        <button class="action ghost" data-wizard-action="close" ${wizard.busy && ["container-restore", "recipe-apply"].includes(wizard.mode) ? "disabled" : ""}>Close</button>
+        <button class="action ghost" data-wizard-action="close" ${wizard.busy && ["container-restore", "recipe-apply", "network"].includes(wizard.mode) ? "disabled" : ""}>Close</button>
         <button class="action ghost" data-wizard-action="back" ${backDisabled}>Back</button>
         <button class="action" data-wizard-action="next" ${nextDisabled}>${nextLabel}</button>
       </div>
@@ -7056,6 +7187,7 @@ function setAdminState(payload) {
     clearUpgradeHistory();
     clearPackageInventories();
     clearRecipeViews();
+    clearContainerNetwork();
   }
   if (!state.admin.bootstrapRequired) {
     state.admin.bootstrapNotified = false;
@@ -7112,6 +7244,7 @@ function showAdminOverlay(message) {
   clearUpgradeHistory();
   clearPackageInventories();
   clearRecipeViews();
+  clearContainerNetwork();
   clearMonitoringSnapshot();
   clearImagePresetState();
   const msg = (message || "").toLowerCase();
@@ -7136,6 +7269,7 @@ function setAuthState(payload) {
     clearImagePresetState();
     state.tokenInventory = null;
     clearRecipeViews();
+    clearContainerNetwork();
     state.containerBackups.clear();
     stopImageCatalogRefreshLoop();
   }
@@ -7169,6 +7303,7 @@ function showAuthOverlay(message) {
   clearUpgradeHistory();
   clearPackageInventories();
   clearRecipeViews();
+  clearContainerNetwork();
   clearMonitoringSnapshot();
   clearImagePresetState();
   state.tokenInventory = null;
@@ -7350,6 +7485,7 @@ async function handleLogout() {
   clearUpgradeHistory();
   clearPackageInventories();
   clearRecipeViews();
+  clearContainerNetwork();
   clearMonitoringSnapshot();
   clearImagePresetState();
   stopImageCatalogRefreshLoop();
@@ -7365,6 +7501,15 @@ async function handleLogout() {
   if (state.auth.mode === "none") {
     showAuthOverlay("Session cleared. Enter a delegated token.");
   }
+}
+
+function clearContainerNetwork() {
+  state.networkReceipts.clear();
+  if (state.wizard.mode === "network") {
+    closeWizardState();
+    renderWizard();
+  }
+  if (isContainerNetworkNode(getNode(state.selectedId))) refreshSelectedLeafHome();
 }
 
 async function ensureRecipe(recipe) {
@@ -8843,8 +8988,13 @@ async function handleAction(actionId, node, params = {}) {
     return;
   }
 
-  if (actionId === "network-expose") {
-    openWizard("network", contextContainer);
+  const gateService = actionId === "open-ftp" ? "ftp" : actionId === "open-ssh" ? "ssh" : undefined;
+  const networkAction = gateService ? "access-open" : actionId;
+  if (Object.hasOwn(CONTAINER_NETWORK_ACTIONS, networkAction)) {
+    if (state.wizard.mode === "network" && state.wizard.busy) return;
+    const nodeId = gateService ? `container:${contextContainer}:container-access` : node.id;
+    if (state.selectedId !== nodeId) selectNode(nodeId);
+    openWizard("network", contextContainer, { networkAction, networkService: gateService });
     return;
   }
 
@@ -8873,16 +9023,6 @@ async function handleAction(actionId, node, params = {}) {
     logEvent("success", response.message || `${serviceRecipe} applied to ${contextContainer}`);
     await probeContainerServices(contextContainer, { updateLabels: true, log: false });
     await loadGraph({ skipProbe: true });
-    return;
-  }
-
-  if (actionId === "open-ssh" || actionId === "open-ftp") {
-    const service = actionId === "open-ftp" ? "ftp" : "ssh";
-    const response = await apiRequest(`/api/containers/${contextContainer}/access`, {
-      method: "POST",
-      body: JSON.stringify({ service }),
-    });
-    logEvent("success", response.message || `Access opened for ${contextContainer}`);
     return;
   }
 
@@ -8924,7 +9064,7 @@ async function handleAction(actionId, node, params = {}) {
 }
 
 async function handleWizardAction(action, payload = {}) {
-  if (!state.wizard.active || (state.wizard.busy && ["container-restore", "recipe-apply"].includes(state.wizard.mode))) {
+  if (!state.wizard.active || (state.wizard.busy && ["container-restore", "recipe-apply", "network"].includes(state.wizard.mode))) {
     return;
   }
   if (action === "add-image") {
@@ -9095,15 +9235,18 @@ async function handleWizardAction(action, payload = {}) {
         renderWizard();
         return;
       }
+      state.wizard.error = null;
       setWizardStep(state.wizard.step + 1);
       renderWizard();
       return;
     }
     const restoreAttempt = state.wizard.mode === "container-restore" ? state.wizard.containerRestore : null;
     const recipeAttempt = state.wizard.mode === "recipe-apply" ? state.wizard.recipe : null;
+    const networkAttempt = state.wizard.mode === "network" ? state.wizard.network : null;
     const ownsWizard = () =>
       (!restoreAttempt || (state.wizard.mode === "container-restore" && state.wizard.containerRestore === restoreAttempt)) &&
-      (!recipeAttempt || (state.wizard.mode === "recipe-apply" && state.wizard.recipe === recipeAttempt));
+      (!recipeAttempt || (state.wizard.mode === "recipe-apply" && state.wizard.recipe === recipeAttempt)) &&
+      (!networkAttempt || (state.wizard.mode === "network" && state.wizard.network === networkAttempt));
     state.wizard.busy = true;
     state.wizard.error = null;
     renderWizard();
@@ -9301,33 +9444,23 @@ async function handleWizardAction(action, payload = {}) {
         state.wizard.active = false;
         state.wizard.mode = null;
         await loadHosts();
-      } else if (state.wizard.mode === "network") {
-        const net = state.wizard.network;
-        const containerName = net.container_name || state.wizard.context.container;
-        if (!containerName) {
-          throw new Error("Container is required");
-        }
-        const containerPort = Number.parseInt(net.container_port, 10) || null;
-        const hostPort = Number.parseInt(net.host_port || net.container_port, 10) || null;
-        if (!containerPort || !hostPort) {
-          throw new Error("Container and host ports are required");
-        }
-        const exposure = {
-          protocol: net.protocol || "tcp",
-          bind_address: net.bind_address || "0.0.0.0",
-          host_ports: [hostPort],
-          container_port: containerPort,
-          target_interface: net.target_interface || "eth0",
-          target_address: net.target_address || undefined,
-          open_firewall: Boolean(net.open_firewall),
-        };
-        await apiRequest("/api/containers/expose", {
+      } else if (networkAttempt) {
+        const subApp = networkAttempt.action.startsWith("access-") ? "container-access" : "container-network";
+        const nodeId = `container:${state.wizard.context.container}:${subApp}`;
+        const { path, body } = buildContainerNetworkRequest();
+        const response = await apiRequest(`/api${path}`, {
           method: "POST",
-          body: JSON.stringify({ container_name: containerName, exposures: [exposure] }),
+          body: JSON.stringify(body),
+          withRequestId: true,
         });
-        logEvent("success", `Port ${hostPort} exposed to ${containerName}:${containerPort}`);
-        state.wizard.active = false;
-        state.wizard.mode = null;
+        if (!ownsWizard()) return;
+        const message = response.message || "Network change applied.";
+        const devices = response.device_name ? [response.device_name] :
+          (response.devices || []).map((device) => device.device_name).filter(Boolean);
+        state.networkReceipts.set(nodeId, { message, devices, requestId: response.requestId });
+        logEvent("success", message);
+        closeWizardState();
+        refreshSelectedLeafHome();
       } else if (state.wizard.mode === "firewall") {
         const fw = state.wizard.firewall;
         const port = Number.parseInt(fw.port, 10);
@@ -9615,7 +9748,7 @@ async function handleWizardAction(action, payload = {}) {
     } catch (err) {
       const message = err.message || "Wizard action failed";
       if (ownsWizard()) {
-        state.wizard.error = message;
+        state.wizard.error = networkAttempt && err.requestId ? `${message} (Request ID ${err.requestId})` : message;
       } else {
         logEvent("error", message);
       }

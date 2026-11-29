@@ -35,6 +35,7 @@ class ContainerRouteTests(unittest.TestCase):
             "token-operator": {"permissions": ["manage_containers"], "allowed_containers": ["web"]},
             "token-links": {"permissions": ["connectivity"], "allowed_containers": ["web", "db"]},
             "token-links-scoped": {"permissions": ["connectivity"], "allowed_containers": ["web"]},
+            "token-access": {"permissions": ["access_control"], "allowed_containers": ["web"]},
         })
         self.client = stack.enter_context(TestClient(server.app))
         self.run_command = stack.enter_context(mock.patch.object(container_ops, "run_command", return_value=""))
@@ -121,6 +122,46 @@ class ContainerRouteTests(unittest.TestCase):
             "lxc", "config", "device", "add", "web", "link-db-15432", "proxy", "listen=tcp:0.0.0.0:15432",
             "connect=tcp:192.0.2.15:5432",
         ])
+        removal = {"container_name": "web", "device_name": "link-db-15432"}
+        response = self.request("POST", "/containers/connect/tcp/remove", "token-access", json=removal)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.run_command.call_count, 2)
+
+        self.run_command.side_effect = None
+        response = self.request("POST", "/containers/connect/tcp/remove", "token-links", json=removal)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.run_command.assert_called_with(["lxc", "config", "device", "remove", "web", "link-db-15432"])
+
+    def test_access_gate_uses_scoped_permission_and_same_device_to_close(self):
+        payload = {"container_name": "web", "service": "ftp", "host_port": 2121}
+        for action in ("open", "close"):
+            path = f"/access/external/{action}"
+            self.assertEqual(self.request("POST", path, json=payload).status_code, 403)
+            self.assertEqual(
+                self.request("POST", path, "token-access", json={**payload, "container_name": "db"}).status_code,
+                403,
+            )
+        self.run_command.assert_not_called()
+
+        opened = self.request(
+            "POST", "/access/external/open", "token-access", json={**payload, "bind_address": "127.0.0.1"},
+        )
+        self.assertEqual(opened.status_code, 200, opened.text)
+        self.assertEqual(opened.json()["device_name"], "ftp-2121")
+        self.run_command.assert_called_with([
+            "lxc", "config", "device", "add", "web", "ftp-2121", "proxy",
+            "listen=tcp:127.0.0.1:2121", "connect=tcp:127.0.0.1:21",
+        ])
+        closed = self.request("POST", "/access/external/close", "token-access", json=payload)
+        self.assertEqual(closed.status_code, 200, closed.text)
+        self.run_command.assert_called_with(["lxc", "config", "device", "remove", "web", "ftp-2121"])
+        with sqlite3.connect(self.audit_db) as db:
+            for action, response in (("open", opened), ("close", closed)):
+                rows = db.execute(
+                    "SELECT status FROM command_log WHERE action = ? AND request_id = ?",
+                    (f"external_access_{action}", response.headers["X-Fortress-Request-ID"]),
+                ).fetchall()
+                self.assertEqual(rows, [("success",)])
 
     def test_exposure_rolls_back_devices_and_applied_firewall_rules(self):
         def apply_rule(port, protocol, source, allow):

@@ -41,7 +41,10 @@ function jsonResponse(res, payload, status = 200) {
 }
 
 function startStubApi(port, options = {}) {
-  const { tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false, containerRecipes = false } = options;
+  const {
+    tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false,
+    containerRecipes = false, containerNetwork = false,
+  } = options;
   const upgrades = [];
   const vmQueries = [];
   const vmSnapshotRequests = [];
@@ -49,6 +52,7 @@ function startStubApi(port, options = {}) {
   const recipePlans = [];
   const recipeApplies = [];
   const recipeLabelUpdates = [];
+  const networkRequests = [];
   let failPreflight = false;
   let failFirewallStatus = false;
   let upgradeEntries = [];
@@ -65,8 +69,28 @@ function startStubApi(port, options = {}) {
           package_inventory: packageInventory ? "containers" : "none",
         }
         : undefined;
-      const containers = packageInventory || containerRecipes ? [{ name: "alpha", status: "Running" }] : [];
+      const names = containerNetwork ? ["alpha", "db"] : packageInventory || containerRecipes ? ["alpha"] : [];
+      const containers = names.map((name) => ({ name, status: "Running" }));
       jsonResponse(res, { status: "ok", containers, credential });
+      return;
+    }
+    if (containerNetwork && req.method === "POST" && [
+      "/access/external/open", "/access/external/close",
+      "/containers/connect/tcp", "/containers/connect/tcp/remove", "/containers/expose",
+    ].includes(pathname)) {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const payload = JSON.parse(body);
+      const token = req.headers["x-user-token"];
+      networkRequests.push({ pathname, payload, token });
+      res.setHeader("X-Fortress-Request-ID", `network-${networkRequests.length}`);
+      if (token !== "test-session") {
+        jsonResponse(res, { detail: "Connectivity permission required" }, 403);
+      } else {
+        const deviceName = pathname === "/access/external/open" ? "ftp-2121" :
+          pathname === "/containers/connect/tcp" ? "link-db-15432" : undefined;
+        jsonResponse(res, { message: "Network change applied", device_name: deviceName });
+      }
       return;
     }
     if (containerRecipes && pathname === "/recipes") {
@@ -258,6 +282,7 @@ function startStubApi(port, options = {}) {
       recipePlans,
       recipeApplies,
       recipeLabelUpdates,
+      networkRequests,
       vmQueries,
       vmSnapshotRequests,
       setPreflightFailure: (enabled) => { failPreflight = enabled; },
@@ -390,6 +415,139 @@ test("container Recipes validates and reviews the scoped plan before applying", 
     assert.equal(harness.api.recipeApplies[0].parameters.label, "second-value");
     assert.equal(harness.api.recipeLabelUpdates.length, 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("Access Gates and Network review scoped changes and show request IDs", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ containerNetwork: true });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    const baseUrl = `http://127.0.0.1:${harness.uiPort}`;
+    const next = () => page.locator('#wizard [data-wizard-action="next"]').click();
+    const action = (id) => page.locator(`.app-home-actions [data-action-id="${id}"]`).click();
+    const field = (name) => `#wizard [name="${name}"]`;
+    const receipt = async (id, device) => {
+      await page.waitForFunction(
+        (requestId) => document.querySelector("[data-network-receipt]")?.textContent.includes(requestId),
+        {}, `network-${id}`
+      );
+      if (device) {
+        assert.ok((await page.$eval("[data-network-receipt]", (el) => el.textContent)).includes(device));
+      }
+    };
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await login(page);
+    await page.evaluate(() => sessionStorage.setItem("lizard.wizard-progress.v1", JSON.stringify({
+      version: 1, mode: "network", step: 1, maxStep: 1, container: "alpha",
+      selectedId: "container:alpha:container-network", fields: { container_name: "db", container_port: "8080" },
+      savedAt: Date.now(),
+    })));
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator('#fast-actions [data-action-id="wizard-resume"]').click();
+    assert.equal(await wizardStep(page), 1);
+    assert.match(await page.$eval("#wizard .wizard-page", (el) => el.textContent), /Container db/);
+    assert.equal(await page.$eval(field("container_port"), (el) => el.value), "8080");
+    await page.locator('#wizard [data-wizard-action="close"]').click();
+    assert.equal(harness.api.networkRequests.length, 0);
+    await page.evaluate(() => window.selectNode("container:alpha"));
+    await page.locator('#preview [data-action-id="open-ftp"]').click();
+    assert.equal(await page.$eval(field("service"), (el) => el.value), "ftp");
+    assert.equal(harness.api.networkRequests.length, 0);
+    await page.locator('#wizard [data-wizard-action="close"]').click();
+    await action("access-open");
+    await page.select(field("service"), "ftp");
+    await page.type(field("host_port"), "2121");
+    await next();
+    assert.equal(await wizardStep(page), 2);
+    assert.equal(harness.api.networkRequests.length, 0);
+    await next();
+    await receipt(1, "ftp-2121");
+
+    await page.setViewport({ width: 390, height: 844 });
+    await action("access-close");
+    await page.select(field("service"), "ftp");
+    await page.type(field("host_port"), "2121");
+    await next();
+    await next();
+    await receipt(2);
+
+    await page.evaluate(() => window.selectNode("container:alpha:container-network"));
+    await action("network-link-create");
+    assert.deepEqual(await page.$$eval(`${field("target_container")} option`, (items) => items.map(({ value }) => value)), ["", "db"]);
+    await page.select(field("target_container"), "db");
+    await page.type(field("container_port"), "5432");
+    await page.type(field("host_port"), "65536");
+    await next();
+    assert.equal(await wizardStep(page), 1);
+    assert.equal(harness.api.networkRequests.length, 2);
+    await page.locator(field("host_port")).fill("15432");
+    await next();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator('#fast-actions [data-action-id="wizard-resume"]').click();
+    assert.equal(await wizardStep(page), 1);
+    assert.equal(await page.$eval(field("target_container"), (el) => el.value), "db");
+    assert.equal(await page.$eval(field("host_port"), (el) => el.value), "15432");
+    assert.equal(harness.api.networkRequests.length, 2);
+    await next();
+    await next();
+    await receipt(3, "link-db-15432");
+    await action("network-link-remove");
+    await page.type(field("device_name"), "link-db-15432");
+    await next();
+    await next();
+    await receipt(4);
+
+    await action("network-expose");
+    assert.equal(await page.$(field("container_name")), null);
+    assert.equal(await page.$eval(field("open_firewall"), (el) => el.checked), false);
+    await page.type(field("container_port"), "8080");
+    await next();
+    await next();
+    await receipt(5);
+    assert.deepEqual(harness.api.networkRequests, [
+      { pathname: "/access/external/open", token: "test-session", payload: {
+        container_name: "alpha", service: "ftp", host_port: 2121, bind_address: "127.0.0.1", connect_port: 21,
+      } },
+      { pathname: "/access/external/close", token: "test-session", payload: {
+        container_name: "alpha", service: "ftp", host_port: 2121,
+      } },
+      { pathname: "/containers/connect/tcp", token: "test-session", payload: {
+        source_container: "alpha", target_container: "db", listen_port: 15432, target_port: 5432,
+        bind_address: "127.0.0.1", protocol: "tcp", target_interface: "eth0",
+      } },
+      { pathname: "/containers/connect/tcp/remove", token: "test-session", payload: {
+        container_name: "alpha", device_name: "link-db-15432",
+      } },
+      { pathname: "/containers/expose", token: "test-session", payload: {
+        container_name: "alpha", exposures: [{
+          protocol: "tcp", bind_address: "127.0.0.1", host_ports: [8080], container_port: 8080,
+          target_interface: "eth0", open_firewall: false,
+        }],
+      } },
+    ]);
+
+    await page.locator("#logout").click();
+    await page.waitForSelector("#auth-overlay", { visible: true });
+    assert.equal(await page.$("[data-network-receipt]"), null);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await login(page, "read-only");
+    await page.evaluate(() => window.selectNode("container:alpha:container-access"));
+    assert.equal(await page.$("[data-network-receipt]"), null);
+    await action("access-open");
+    await next();
+    await next();
+    await page.waitForFunction(() => document.querySelector("#wizard .event-item.error")?.textContent.includes("network-6"));
+    assert.equal(await wizardStep(page), 2);
+    assert.equal(await page.$eval("#auth-overlay", (el) => el.hidden), true);
   } finally {
     await browser?.close();
     harness.proc.kill("SIGTERM");

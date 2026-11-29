@@ -7,6 +7,16 @@
   "order": 3,
   "actions": [
     {
+      "id": "network-link-create",
+      "label": "Create Link",
+      "variant": "ghost"
+    },
+    {
+      "id": "network-link-remove",
+      "label": "Remove Link",
+      "variant": "ghost"
+    },
+    {
       "id": "network-expose",
       "label": "Expose Ports",
       "variant": "primary"

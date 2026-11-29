@@ -16,8 +16,8 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **PHP sites**: runtime, TLS status, database binding, and backups with rollback. | **Recipes**: versioned install recipes and LAMP health-check trends. |
 | ![Stored LXD backups with Download, Verify, and Restore actions](docs/screenshots/backups.webp) | ![Installed package inventory with search and paging](docs/screenshots/packages.webp) |
 | **Container backups** with archive downloads, integrity checks, and guided restore. | **Host Packages** shows installed versions and architectures, with name search and paging. |
-| ![Container recipe catalog with scoped health history and review actions](docs/screenshots/container-recipes.webp) | |
-| **Container Recipes** shows the in-scope catalog and health history, with plan review before applying. | |
+| ![Container recipe catalog with scoped health history and review actions](docs/screenshots/container-recipes.webp) | ![Review of a host listener and its container destination](docs/screenshots/container-network.webp) |
+| **Container Recipes** shows the in-scope catalog and health history, with plan review before applying. | **Container Network** shows the listener and destination before creating a link. |
 
 <details>
 <summary>More screens: routing, firewall, VM labs, settings, card details, admin sign-in, mobile</summary>
@@ -32,6 +32,8 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **App card details**: the more-info panel opened from a card title. | **Admin sign-in**: UI admin gate (password policy, lockout, optional TOTP). |
 | ![Containers home with image catalog](docs/screenshots/containers.webp) | <img src="docs/screenshots/mobile-deck.webp" alt="Mobile layout" width="260"> |
 | **Containers**: container handles and the live LXD image catalog. | **Mobile**: the deck at phone width. |
+| ![Review of an SSH access gate before opening it](docs/screenshots/container-access.webp) | |
+| **Access Gates**: open and close SSH or FTP proxy devices for a selected container. | |
 
 </details>
 
@@ -745,6 +747,8 @@ The UI runs its own admin session cookie (see `FORTRESS_UI_ADMIN_SESSION_COOKIE`
 
 ### External Access
 
+In Lizard UI, open a container's **Access Gates** app to review and open or close SSH and FTP gates. The container's **Open SSH** and **Open FTP** shortcuts start the same wizard with the service selected. The wizard fixes the container and starts with a loopback host listener. To close a gate created here, choose the same service and host port. The app shows the latest outcome and its Fortress request ID for the current session.
+
 #### `POST /access/external/open` (permission `access_control`, scoped to container)
 Body:
 ```json
@@ -788,6 +792,8 @@ Body requires `container_name` plus either:
 
 ### Container Connectivity (permission `connectivity`)
 
+Use a container's **Network** app to expose a port, create or remove a link, or open the HTTPS routing wizard. The port and link wizards start with a loopback host listener, and firewall opening is opt-in for port exposure. The link wizard lists other containers visible to the current token. To remove a link created here, enter the device name shown in the creation result. Keep the request ID to locate the operation in the Fortress audit register.
+
 #### `POST /containers/connect/tcp`
 - Body:
 ```json
@@ -804,10 +810,10 @@ Body requires `container_name` plus either:
 }
 ```
 - Either `target_address` (explicit IP) or `target_interface` (default `eth0`) is used to pick the upstream IP when connecting to the target container.
-- Automatically resolves `target_container` IP and adds an LXD proxy device; returns `device_name`.
+- The proxy device belongs to `source_container` and listens on the host. The API checks scope for both containers and returns `device_name`.
 
 #### `POST /containers/connect/tcp/remove`
-- Body requires `container_name` (proxy lives here) and `device_name`.
+- Body requires `container_name` (the container that owns the proxy device) and `device_name`.
 
 #### `POST /containers/expose`
 - Body:

@@ -1,19 +1,19 @@
 {
   "id": "container-access",
   "title": "Access Gates",
-  "description": "Open or close SSH/FTP access for this container.",
+  "description": "Open or close host proxy ports for SSH or FTP.",
   "icon": "link",
   "scope": "container",
   "order": 2,
   "actions": [
     {
-      "id": "open-ssh",
-      "label": "Open SSH",
-      "variant": "ghost"
+      "id": "access-open",
+      "label": "Open Gate",
+      "variant": "primary"
     },
     {
-      "id": "open-ftp",
-      "label": "Open FTP",
+      "id": "access-close",
+      "label": "Close Gate",
       "variant": "ghost"
     }
   ]

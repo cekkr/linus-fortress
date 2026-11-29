@@ -1234,6 +1234,7 @@ paths:
   /access/external/open:
     post:
       summary: Expose SSH/FTP via LXD proxy on the host
+      description: Requires access_control for the named container. Returns the generated or supplied device name.
       tags: [Access Control]
       requestBody:
         required: true
@@ -1256,6 +1257,7 @@ paths:
   /access/external/close:
     post:
       summary: Remove proxy device for external access
+      description: Requires access_control for the named container. Supply a device name or a service and optional host port to identify the generated name.
       tags: [Access Control]
       requestBody:
         required: true
@@ -1393,7 +1395,8 @@ paths:
                     type: string
   /containers/connect/tcp:
     post:
-      summary: Create LXD proxy tunnel between containers
+      summary: Create a host listener backed by an LXD proxy device
+      description: Requires connectivity and scope for both containers. The device belongs to the source container and forwards TCP or UDP traffic to the target address or its resolved interface address.
       tags: [Connectivity]
       requestBody:
         required: true
@@ -1416,6 +1419,7 @@ paths:
   /containers/expose:
     post:
       summary: Expose host ports/interfaces to a container (with optional firewall allowlist)
+      description: Requires connectivity for the named container.
       tags: [Connectivity]
       requestBody:
         required: true
@@ -1463,7 +1467,8 @@ paths:
                           type: string
   /containers/connect/tcp/remove:
     post:
-      summary: Remove proxy device between containers
+      summary: Remove a proxy device by name
+      description: Requires connectivity for the container that owns the device.
       tags: [Connectivity]
       requestBody:
         required: true

@@ -1979,13 +1979,18 @@ app.post(
   })
 );
 
-app.post(
-  "/api/containers/expose",
-  asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "POST", "/containers/expose", req.body || {});
+for (const path of [
+  "/access/external/open",
+  "/access/external/close",
+  "/containers/connect/tcp",
+  "/containers/connect/tcp/remove",
+  "/containers/expose",
+]) {
+  app.post(`/api${path}`, asyncHandler(async (req, res) => {
+    const payload = await fortressRequestFor(req, "POST", path, req.body || {}, { clientResponse: res });
     res.json(payload);
-  })
-);
+  }));
+}
 
 app.get(
   "/api/recipes",

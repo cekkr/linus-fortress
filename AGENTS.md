@@ -76,6 +76,7 @@ Source-of-truth order (higher wins; report and fix mismatches in the same change
 - **Recipe bundles:** export/import use format `fortress.recipe-bundle.v1` with SHA-256 checksum and optional HMAC-SHA256 signature. Verification tries the active key `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY` then every key in `FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS`. Unsigned import requires explicit `require_signature=false` (CLI `--allow-unsigned`). Tests: [`tests/test_recipes.py`](tests/test_recipes.py), permission matrix.
 - **Recipe key identifiers:** `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY_IDS` supplies public labels in normalized signing-key order. The export's optional `key_id` is advisory and excluded from the v1 digest. Import results and audits use the local identifier for the key that matched the signature.
 - **Container recipes:** `GET /recipes?container_name=…` requires `recipes_catalog_read` or `recipes_manage` and scope for the named container. Plan and apply require `recipes_apply`; host operations require unrestricted scope. The container Recipes wizard keeps the target fixed, reviews an ordered plan, and discards that review when inputs change or the wizard resumes. Audit recipe step failures without rendered commands or parameter values.
+- **Container access and links:** SSH/FTP gates require `access_control`. Port exposure and links require `connectivity`. Link creation checks both containers and opens a host listener through a proxy device owned by the source container. The Lizard UI network wizard fixes the source container, defaults to loopback with firewall opening off, and requires review before submitting. Show request IDs from the API on receipts and retryable errors.
 - **Recipe templating:** `{{param}}` placeholders (`PLACEHOLDER_PATTERN`) are rendered by `render_template`; a missing parameter is a `ValueError` → HTTP 400. Recipe dependency cycles are rejected by `resolve_recipe_plan`.
 - **Migrations:** every JSON store registered in `MIGRATION_ENGINE` (server.py) MUST have a matching `schemas/<store>.json`, and its `fields` MUST list every key the code writes — otherwise `migrate_record` parks it under `_legacy` (this silently revoked terminal policies and recipe history before schema v2; guarded by `SchemaFieldCoverageTests`). `_promote_legacy_fields` moves now-known fields back out of `_legacy` on the next apply. `apply` takes a file lock (`migrations.lock`), backs up each store, appends to `ledger.jsonl`, and updates `versions.json`. Unknown fields are preserved under `_legacy` unless `prune_unknown`. Tests: [`tests/test_migrations.py`](tests/test_migrations.py).
 - **Backups:** `perform_encrypted_backup` writes v2 archives using [`fortress.backups`](py/fortress/backups.py). API and CLI readers also support legacy SHA-256-derived Fernet. The complete archive must authenticate before LXD import or local output publication. Stored restores check scope for both source and destination. Uploaded restores require `restore_container`, `restore_external_backup`, and unrestricted container scope. Keep the backup directory writable only by trusted operators.
@@ -322,6 +323,7 @@ Lizard UI Express server: static assets, admin auth (PBKDF2-SHA256 passwords, lo
 - **Tests:** [`ui/tests/`](ui/tests/) (spawns this server).
 - **Common mistakes:** every `req.params.*` interpolated into an upstream path MUST be wrapped in `encodeURIComponent` (guarded by [`ui/tests/proxy_path_encoding.test.js`](ui/tests/proxy_path_encoding.test.js)). Sessions are in-memory `Map`s; restart logs everyone out.
 - **Container backups:** `GET /api/backup/list` forwards an optional container filter. `GET /api/backup/download/:filename` streams an authenticated attachment. `POST /api/backup/restore/:filename` forwards verification (`dry_run`) or restore (`container_name`) to Fortress. The API remains responsible for permission and scope checks.
+- **Container network operations:** The UI proxies external access open and close, link creation and removal, and port exposure through the session and forwards the API's request ID on success and error.
 
 ### [`ui/public/js/app.js`](ui/public/js/app.js)
 
@@ -520,11 +522,11 @@ Reference material only: `lizardim-main/` (legacy Lizardim PHP/jQuery UI, ~1.4k 
 - **Recovery:** `POST /vms` with `use_existing_disk` requires `vm_manage` and `vm_import`. The explicit path must be a standalone, unencrypted QCOW2 disk under `FORTRESS_VM_ROOT`. Check the header before invoking `qemu-img check`. Register it stopped without creating a disk or persisting the request flag. The runtime directory may differ from the staged disk directory. On start, honor explicit accelerator options before enabling KVM automatically.
 - **Owners:** [`py/fortress/hosts.py`](py/fortress/hosts.py), [`py/fortress/vms.py`](py/fortress/vms.py), [`py/fortress/remote.py`](py/fortress/remote.py), [`scripts/provision/`](scripts/provision/). **Tests:** [`tests/test_hosts_vms.py`](tests/test_hosts_vms.py), [`tests/test_qmp.py`](tests/test_qmp.py). Live QEMU snapshot smoke uses a disposable AlmaLinux 10.2 installer guest. **Gaps:** VirtualBox unit tests use mocks; SSH passwords still use `sshpass`.
 
-### Lizard UI — Shipped (several sub-apps Experimental/scaffold)
+### Lizard UI — Shipped
 
 - **Behavior:** admin login (password policy, lockout, audit, optional TOTP), token sessions, app deck with wizards (keyboard/swipe step navigation, per-tab resume after refresh), image catalog, Settings (upgrade/update-reload, reorderable fast actions), Debug panel copy/export, Terminal apps, LAMP sub-apps for tagged containers (`user.lizard.stack=lamp`). Screenshots of each screen live in `docs/screenshots/` (README "Screenshots").
 - **Owners:** [`ui/server.js`](ui/server.js), [`ui/public/js/app.js`](ui/public/js/app.js), [`ui/apps/`](ui/apps/).
-- **Tests and gaps:** [`ui/tests/`](ui/tests/); Access and Network have partial wiring. The Recipes sub-app shows a scoped catalog, health history, and plan and apply receipts. The Packages app and sub-app show live installed package inventories. The Backups app and sub-app support real archive operations. The manifest schema is undocumented.
+- **Tests and gaps:** [`ui/tests/`](ui/tests/); Access Gates and Network support reviewed SSH/FTP gate, host port exposure, and TCP/UDP link operations. The Recipes sub-app shows a scoped catalog, health history, and plan and apply receipts. The Packages app and sub-app show live installed package inventories. The Backups app and sub-app support real archive operations. The manifest schema is undocumented.
 
 ### Pitfall: forgetting container scope on a new route
 
@@ -691,7 +693,6 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 
 ### Experimental / Scaffold
 
-- Lizard UI container sub-apps (Access, Network) — partially wired.
 - `run-server.sh` SSH hardening and relocation prompts — interactive, untested.
 - [`tests/scripts/agent-viewport.js`](tests/scripts/agent-viewport.js) — helper library, not wired into any suite.
 

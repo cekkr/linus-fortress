@@ -198,6 +198,36 @@ const SHOTS = [
     prepare: (page) => openApp(page, "container:lamp-shop"),
   },
   {
+    id: "container-access",
+    title: "Access Gates",
+    caption: "Review an SSH host port and its container endpoint before opening the gate.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "container:lamp-shop:container-access");
+      await page.locator('.app-home-actions [data-action-id="access-open"]').click();
+      await page.locator('#wizard [name="host_port"]').fill("2222");
+      await page.locator('#wizard [data-wizard-action="next"]').click();
+      await settle(page);
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+    },
+  },
+  {
+    id: "container-network",
+    title: "Container Network",
+    caption: "Review the host listener and destination of a container link.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "container:lamp-shop:container-network");
+      await page.locator('.app-home-actions [data-action-id="network-link-create"]').click();
+      await page.select('#wizard [name="target_container"]', "api-gateway");
+      await page.locator('#wizard [name="container_port"]').fill("80");
+      await page.locator('#wizard [name="host_port"]').fill("8080");
+      await page.locator('#wizard [data-wizard-action="next"]').click();
+      await settle(page);
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+    },
+  },
+  {
     id: "container-recipes",
     title: "Container Recipes",
     caption: "Scoped recipe catalog, recent health history, and plan review actions.",
