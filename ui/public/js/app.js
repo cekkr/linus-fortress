@@ -17,6 +17,8 @@ const state = {
   containerBackups: new Map(),
   networkReceipts: new Map(),
   proxyInventory: null,
+  accountInventory: null,
+  accountReceipt: null,
   packageInventories: new Map(),
   siteDetails: new Map(),
   siteDetailsLoading: new Set(),
@@ -168,6 +170,7 @@ const state = {
       update_index: true,
     },
     network: null,
+    accounts: null,
     firewall: {
       mode: "open",
       port: "",
@@ -403,6 +406,7 @@ const WIZARD_STEP_COUNTS = {
   "recipe-apply": 3,
   "host-create": 3,
   network: 2,
+  accounts: 2,
   firewall: 2,
   "vm-snapshot": 2,
   "container-snapshot": 2,
@@ -424,6 +428,7 @@ const WIZARD_MODE_LABELS = {
   "recipe-apply": "Apply Recipe",
   "host-create": "Add Host",
   network: "Container Network",
+  accounts: "Container Accounts",
   firewall: "Firewall Rule",
   "vm-snapshot": "VM Snapshot",
   "container-snapshot": "Container Snapshot",
@@ -443,6 +448,17 @@ const CONTAINER_NETWORK_ACTIONS = {
   "network-link-create": { label: "Create Link", path: "/containers/connect/tcp" },
   "network-link-remove": { label: "Remove Link", path: "/containers/connect/tcp/remove" },
 };
+
+const CONTAINER_ACCOUNT_ACTIONS = {
+  "account-user-create": { label: "Create User", path: "/container/users/create", method: "POST" },
+  "account-user-password": { label: "Set Password", path: "/container/users/password", method: "POST" },
+  "account-user-groups": { label: "Replace Groups", path: "/container/users/groups", method: "POST" },
+  "account-user-delete": { label: "Delete User", path: "/container/users", method: "DELETE" },
+  "account-group-create": { label: "Create Group", path: "/container/groups", method: "POST", group: true },
+  "account-group-delete": { label: "Delete Group", path: "/container/groups", method: "DELETE", group: true },
+};
+
+const ACCOUNT_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\$?$/;
 
 const CREATE_WIZARD_FALLBACK_IMAGES = [
   { name: "ubuntu:lts", resolved_name: "ubuntu:lts", label: "Ubuntu (latest LTS)", available: true },
@@ -1423,6 +1439,7 @@ function resetSiteServicesWizard(siteId) {
 }
 
 function openWizard(mode, contextContainer, options = {}) {
+  state.wizard.accounts = null;
   state.wizard.active = true;
   state.wizard.mode = mode;
   state.wizard.step = 0;
@@ -1449,6 +1466,9 @@ function openWizard(mode, contextContainer, options = {}) {
     resetHostWizard();
   } else if (mode === "network") {
     resetNetworkWizard(contextContainer || null, options);
+  } else if (mode === "accounts") {
+    state.wizard.context.container = contextContainer;
+    state.wizard.accounts = { action: options.accountAction, name: "", password: "", groups: "", remove_home: false };
   } else if (mode === "firewall") {
     resetFirewallWizard(options.firewallMode || "open");
   } else if (mode === "vm-snapshot") {
@@ -1491,10 +1511,11 @@ function setWizardStep(nextStep) {
     state.wizard.recipe.review = null;
     state.wizard.maxStep = Math.min(state.wizard.maxStep, 1);
   }
-  if (state.wizard.mode === "network" && bounded === 0) state.wizard.maxStep = 0;
+  if ((state.wizard.mode === "network" || state.wizard.mode === "accounts") && bounded === 0) state.wizard.maxStep = 0;
 }
 
 function closeWizardState() {
+  state.wizard.accounts = null;
   if (state.wizard.mode === "recipe-apply") resetRecipeWizard();
   if (state.wizard.mode === "network") state.wizard.network = null;
   state.wizard.active = false;
@@ -2436,7 +2457,7 @@ function buildAppHomeModel(node) {
     return model;
   }
 
-  if (isContainerNetworkNode(defaultNode)) {
+  if (isContainerNetworkNode(defaultNode) || isContainerAccountsNode(defaultNode)) {
     model.kicker = defaultNode.context.container;
     return model;
   }
@@ -2498,7 +2519,8 @@ function renderAppHome(node) {
       ${node?.id.endsWith(":container-recipes") ? renderContainerRecipeActivity(node.context.container) : ""}
       ${isContainerNetworkNode(node) ? renderContainerNetworkReceipt(state.networkReceipts.get(node.id)) : ""}
       ${renderProxyInventory(node)}
-      ${node?.id.endsWith(":container-packages") || isContainerNetworkNode(node) ? "" : `<section class="app-home-section">
+      ${isContainerAccountsNode(node) ? renderContainerAccounts(node) : ""}
+      ${node?.id.endsWith(":container-packages") || isContainerNetworkNode(node) || isContainerAccountsNode(node) ? "" : `<section class="app-home-section">
         <div class="app-home-section-title">${escapeHtml(model.itemsTitle || "Latest Signals")}</div>
         ${itemsMarkup}
       </section>`}
@@ -2508,6 +2530,40 @@ function renderAppHome(node) {
 
 function isContainerNetworkNode(node) {
   return node?.id.endsWith(":container-access") || node?.id.endsWith(":container-network");
+}
+
+function isContainerAccountsNode(node) {
+  return node?.id.endsWith(":container-accounts");
+}
+
+function renderContainerAccounts(node) {
+  const { can_read_container_accounts: canRead, can_manage_container_accounts: canManage } = state.auth.credential || {};
+  const target = node.context.container;
+  const view = state.accountInventory?.target === target ? state.accountInventory : null;
+  const receipt = state.accountReceipt?.target === target ? state.accountReceipt : null;
+  const requestId = (id) => id ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(id)}</code></div>` : "";
+  const actions = Object.entries(CONTAINER_ACCOUNT_ACTIONS).map(([id, action]) => ({
+    id, label: action.label, variant: action.method === "DELETE" ? "danger" : "ghost",
+  }));
+  const table = (label, rows, renderRow) => `<details class="event-item">
+    <summary>${label} (${rows.length})</summary>
+    ${rows.length ? `<ul>${rows.map(renderRow).join("")}</ul>` : "<p>No entries.</p>"}
+  </details>`;
+  if (!canRead && !canManage) return '<div class="event-item">An account inventory or management permission is required.</div>';
+  return `<section class="app-home-section" aria-label="Container accounts" aria-busy="${Boolean(view?.loading)}">
+    ${canManage ? `<div class="app-home-actions">${renderHomeActionButtons(actions, node.id)}</div>` : ""}
+    ${receipt && canManage ? `<div class="event-item" role="status" data-account-receipt>${escapeHtml(receipt.message)}${requestId(receipt.requestId)}</div>` : ""}
+    ${canRead ? `<div class="app-home-section-title">Local users and groups</div>
+      <button class="action ghost" type="button" data-action-id="account-refresh" ${view?.loading ? "disabled" : ""}>
+        ${view?.loading ? "Reading accounts…" : "Refresh accounts"}
+      </button>
+      ${view?.error ? `<div class="event-item error" role="alert">${escapeHtml(view.error)}</div>` : ""}
+      ${view?.data ? table("Users", view.data.users, ({ name, uid, gid }) =>
+        `<li data-account-user><strong>${escapeHtml(name)}</strong> <span class="catalog-item-code">UID ${escapeHtml(uid)} · GID ${escapeHtml(gid)}</span></li>`) : ""}
+      ${view?.data ? table("Groups", view.data.groups, ({ name, gid, members }) =>
+        `<li data-account-group><strong>${escapeHtml(name)}</strong> <span class="catalog-item-code">GID ${escapeHtml(gid)} · Supplementary members ${escapeHtml(members.join(", ") || "none")}</span></li>`) : ""}
+      ${requestId(view?.requestId)}` : ""}
+  </section>`;
 }
 
 function renderContainerNetworkReceipt(receipt) {
@@ -4311,6 +4367,7 @@ function wizardModeLabel(mode) {
   if (mode === "network" && state.wizard.network) {
     return CONTAINER_NETWORK_ACTIONS[state.wizard.network.action].label;
   }
+  if (mode === "accounts" && state.wizard.accounts) return CONTAINER_ACCOUNT_ACTIONS[state.wizard.accounts.action].label;
   return WIZARD_MODE_LABELS[mode] || "Wizard";
 }
 
@@ -4390,9 +4447,10 @@ function validateWizardStepForAdvance(mode, stepIndex) {
   if (mode === "container-restore") {
     return validateContainerRestore();
   }
-  if (mode === "network") {
+  if (mode === "network" || mode === "accounts") {
     try {
-      buildContainerNetworkRequest();
+      if (mode === "accounts") buildContainerAccountRequest();
+      else buildContainerNetworkRequest();
     } catch (err) {
       return { valid: false, message: err.message };
     }
@@ -4436,7 +4494,7 @@ function buildOperationFacts() {
   } else if (wizard.mode === "host-create") {
     facts.push(["Host", wizard.host.name || "(pending)"]);
     facts.push(["SSH", wizard.host.host || "(pending)"]);
-  } else if (wizard.mode === "network") {
+  } else if (wizard.mode === "network" || wizard.mode === "accounts") {
     facts.push(["Container", wizard.context.container || "(pending)"]);
   } else if (wizard.mode === "firewall") {
     facts.push(["Action", wizard.firewall.mode || "open"]);
@@ -4653,6 +4711,56 @@ function renderContainerNetworkFields(net, container) {
       </div>
     `}
   `;
+}
+
+function buildContainerAccountRequest() {
+  const { accounts, context: { container } } = state.wizard;
+  if (!state.containerIndex.has(container)) throw new Error("The selected container is unavailable.");
+  const operation = CONTAINER_ACCOUNT_ACTIONS[accounts.action];
+  const name = accounts.name.trim();
+  if (!ACCOUNT_NAME_PATTERN.test(name)) throw new Error("Enter a valid Linux user or group name.");
+  const facts = [["Container", container], [operation.group ? "Group" : "User", name]];
+  const body = { container_name: container, [operation.group ? "group_name" : "username"]: name };
+  if (accounts.action === "account-user-create" || accounts.action === "account-user-groups") {
+    const groups = accounts.groups.split(",").map((group) => group.trim()).filter(Boolean);
+    if (!groups.every((group) => ACCOUNT_NAME_PATTERN.test(group))) throw new Error("Enter valid group names separated by commas.");
+    body.groups = groups;
+    facts.push(["Supplementary groups", groups.join(", ") || "None"]);
+  }
+  if (accounts.action === "account-user-create" || accounts.action === "account-user-password") {
+    if ((!accounts.password && accounts.action === "account-user-password") || /[\0\r\n]/.test(accounts.password)) {
+      throw new Error("Enter a non-empty password without line breaks.");
+    }
+    if (accounts.password) body.password = accounts.password;
+    facts.push(["Password", accounts.password ? "Will be set" : "Leave locked"]);
+  }
+  if (accounts.action === "account-user-delete") {
+    facts.push(["Home directory", accounts.remove_home ? "Delete" : "Keep"]);
+    body.remove_home = accounts.remove_home;
+  }
+  return { ...operation, body, facts };
+}
+
+function renderContainerAccountFields(accounts) {
+  const operation = CONTAINER_ACCOUNT_ACTIONS[accounts.action];
+  const isCreateUser = accounts.action === "account-user-create";
+  return `<div class="wizard-field">
+      <label for="wiz-account-name">${operation.group ? "Group name" : "Username"}</label>
+      <input id="wiz-account-name" name="name" data-wizard-group="accounts" value="${escapeHtml(accounts.name)}" maxlength="256" />
+    </div>
+    ${isCreateUser || accounts.action === "account-user-groups" ? `<div class="wizard-field">
+      <label for="wiz-account-groups">Supplementary groups</label>
+      <input id="wiz-account-groups" name="groups" data-wizard-group="accounts" value="${escapeHtml(accounts.groups)}" />
+      <small>${isCreateUser ? "Optional. Separate existing group names with commas." : "Separate group names with commas. Leave blank to clear all supplementary groups."}</small>
+    </div>` : ""}
+    ${isCreateUser || accounts.action === "account-user-password" ? `<div class="wizard-field">
+      <label for="wiz-account-password">Password${isCreateUser ? " (optional)" : ""}</label>
+      <input id="wiz-account-password" name="password" type="password" autocomplete="new-password" data-wizard-group="accounts" />
+    </div>` : ""}
+    ${accounts.action === "account-user-delete" ? `<label class="wizard-toggle">
+      <input type="checkbox" name="remove_home" data-wizard-group="accounts" ${accounts.remove_home ? "checked" : ""} />
+      Delete the home directory and mail spool
+    </label>` : ""}`;
 }
 
 function renderWizard() {
@@ -5331,6 +5439,22 @@ function renderWizard() {
         bodyMarkup = `<div class="event-item error" role="alert">${escapeHtml(err.message)}</div>`;
       }
     }
+  } else if (wizard.mode === "accounts") {
+    steps = ["Settings", "Review"];
+    if (wizard.step === 0) {
+      bodyMarkup = `<div><strong>Container</strong> ${escapeHtml(wizard.context.container)}</div>
+        ${renderContainerAccountFields(wizard.accounts)}`;
+    } else {
+      nextLabel = wizard.busy ? "Submitting…" : wizardModeLabel("accounts");
+      try {
+        const { facts } = buildContainerAccountRequest();
+        bodyMarkup = `<div class="preview-meta">${facts.map(([label, value]) =>
+          `<div><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`
+        ).join("")}</div>`;
+      } catch (err) {
+        bodyMarkup = `<div class="event-item error" role="alert">${escapeHtml(err.message)}</div>`;
+      }
+    }
   } else if (wizard.mode === "firewall") {
     const fw = wizard.firewall;
     const actionLabel = fw.mode === "close" ? "Close" : "Open";
@@ -5908,12 +6032,14 @@ function renderWizard() {
         </div>
       </div>
       <div class="wizard-actions">
-        <button class="action ghost" data-wizard-action="close" ${wizard.busy && ["container-restore", "recipe-apply", "network"].includes(wizard.mode) ? "disabled" : ""}>Close</button>
+        <button class="action ghost" data-wizard-action="close" ${wizard.busy && ["container-restore", "recipe-apply", "network", "accounts"].includes(wizard.mode) ? "disabled" : ""}>Close</button>
         <button class="action ghost" data-wizard-action="back" ${backDisabled}>Back</button>
         <button class="action" data-wizard-action="next" ${nextDisabled}>${nextLabel}</button>
       </div>
     </div>
   `;
+  const accountPassword = elements.wizard.querySelector("#wiz-account-password");
+  if (accountPassword) accountPassword.value = wizard.accounts.password;
   renderBreadcrumb(steps);
   wizard.prevStep = wizard.step;
   renderOperationPanel();
@@ -6044,6 +6170,8 @@ async function hydrateNode(id) {
       await loadSites();
     } else if (isBackupNode(node)) {
       await loadContainerBackups(node.context?.container);
+    } else if (isContainerAccountsNode(node)) {
+      await loadAccountInventory(node.context.container);
     } else if (nodeId && nodeId.startsWith("container:")) {
       const name = nodeId.split(":")[1];
       await Promise.all([loadContainerSnapshots(name), loadProxyInventory(proxyInventoryTarget(node))]);
@@ -7219,6 +7347,7 @@ function setAdminState(payload) {
     clearPackageInventories();
     clearRecipeViews();
     clearContainerNetwork();
+    clearAccountViews();
   }
   if (!state.admin.bootstrapRequired) {
     state.admin.bootstrapNotified = false;
@@ -7276,6 +7405,7 @@ function showAdminOverlay(message) {
   clearPackageInventories();
   clearRecipeViews();
   clearContainerNetwork();
+  clearAccountViews();
   clearMonitoringSnapshot();
   clearImagePresetState();
   const msg = (message || "").toLowerCase();
@@ -7294,6 +7424,7 @@ function setAuthState(payload) {
   state.auth.session = Boolean(payload && payload.session);
   state.auth.credential = payload?.credential || null;
   if (!state.auth.credential?.can_read_proxy_inventory) clearProxyInventory();
+  reconcileAccountViews();
   if (!state.auth.active || state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
   if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
   if (!state.auth.active) {
@@ -7302,6 +7433,7 @@ function setAuthState(payload) {
     state.tokenInventory = null;
     clearRecipeViews();
     clearContainerNetwork();
+    clearAccountViews();
     state.containerBackups.clear();
     stopImageCatalogRefreshLoop();
   }
@@ -7336,6 +7468,7 @@ function showAuthOverlay(message) {
   clearPackageInventories();
   clearRecipeViews();
   clearContainerNetwork();
+  clearAccountViews();
   clearMonitoringSnapshot();
   clearImagePresetState();
   state.tokenInventory = null;
@@ -7518,6 +7651,7 @@ async function handleLogout() {
   clearPackageInventories();
   clearRecipeViews();
   clearContainerNetwork();
+  clearAccountViews();
   clearMonitoringSnapshot();
   clearImagePresetState();
   stopImageCatalogRefreshLoop();
@@ -7543,6 +7677,47 @@ function clearContainerNetwork() {
     renderWizard();
   }
   if (isContainerNetworkNode(getNode(state.selectedId))) refreshSelectedLeafHome();
+}
+
+function clearAccountViews() {
+  state.accountInventory = null;
+  state.accountReceipt = null;
+  if (state.wizard.mode === "accounts") {
+    closeWizardState();
+    renderWizard();
+  }
+  if (isContainerAccountsNode(getNode(state.selectedId))) refreshSelectedLeafHome();
+}
+
+function reconcileAccountViews(visibleContainers) {
+  const credential = state.auth.active ? state.auth.credential : null;
+  const hidden = (target) => visibleContainers && !visibleContainers.has(target);
+  if (!credential?.can_read_container_accounts || hidden(state.accountInventory?.target)) state.accountInventory = null;
+  if (!credential?.can_manage_container_accounts || hidden(state.accountReceipt?.target)) state.accountReceipt = null;
+  if (state.wizard.mode === "accounts" &&
+      (!credential?.can_manage_container_accounts || hidden(state.wizard.context.container))) {
+    closeWizardState();
+    renderWizard();
+  }
+  if (isContainerAccountsNode(getNode(state.selectedId))) refreshSelectedLeafHome();
+}
+
+async function loadAccountInventory(target) {
+  if (!target || !state.auth.active || !state.auth.credential?.can_read_container_accounts) return;
+  const view = { target, loading: true };
+  state.accountInventory = view;
+  const isSelected = () => getNode(state.selectedId)?.id === `container:${target}:container-accounts`;
+  if (isSelected()) refreshSelectedLeafHome();
+  try {
+    view.data = await apiRequest(`/api/containers/${encodeURIComponent(target)}/accounts`, { withRequestId: true });
+    view.requestId = view.data.requestId;
+  } catch (err) {
+    view.error = err.message || "Could not read the container accounts.";
+    view.requestId = err.requestId;
+  } finally {
+    view.loading = false;
+    if (state.accountInventory === view && isSelected()) refreshSelectedLeafHome();
+  }
 }
 
 function clearProxyInventory() {
@@ -9050,6 +9225,19 @@ async function handleAction(actionId, node, params = {}) {
     return;
   }
 
+  if (isContainerAccountsNode(node)) {
+    if (actionId === "account-refresh") {
+      await loadAccountInventory(contextContainer);
+      return;
+    }
+    if (Object.hasOwn(CONTAINER_ACCOUNT_ACTIONS, actionId)) {
+      if (!state.auth.credential?.can_manage_container_accounts || state.wizard.busy) return;
+      if (state.selectedId !== node.id) selectNode(node.id);
+      openWizard("accounts", contextContainer, { accountAction: actionId });
+      return;
+    }
+  }
+
   const gateService = actionId === "open-ftp" ? "ftp" : actionId === "open-ssh" ? "ssh" : undefined;
   const networkAction = gateService ? "access-open" : actionId;
   if (Object.hasOwn(CONTAINER_NETWORK_ACTIONS, networkAction)) {
@@ -9305,10 +9493,12 @@ async function handleWizardAction(action, payload = {}) {
     const restoreAttempt = state.wizard.mode === "container-restore" ? state.wizard.containerRestore : null;
     const recipeAttempt = state.wizard.mode === "recipe-apply" ? state.wizard.recipe : null;
     const networkAttempt = state.wizard.mode === "network" ? state.wizard.network : null;
+    const accountAttempt = state.wizard.mode === "accounts" ? state.wizard.accounts : null;
     const ownsWizard = () =>
       (!restoreAttempt || (state.wizard.mode === "container-restore" && state.wizard.containerRestore === restoreAttempt)) &&
       (!recipeAttempt || (state.wizard.mode === "recipe-apply" && state.wizard.recipe === recipeAttempt)) &&
-      (!networkAttempt || (state.wizard.mode === "network" && state.wizard.network === networkAttempt));
+      (!networkAttempt || (state.wizard.mode === "network" && state.wizard.network === networkAttempt)) &&
+      (!accountAttempt || (state.wizard.mode === "accounts" && state.wizard.accounts === accountAttempt));
     state.wizard.busy = true;
     state.wizard.error = null;
     renderWizard();
@@ -9506,6 +9696,16 @@ async function handleWizardAction(action, payload = {}) {
         state.wizard.active = false;
         state.wizard.mode = null;
         await loadHosts();
+      } else if (accountAttempt) {
+        const { path, method, body } = buildContainerAccountRequest();
+        const response = await apiRequest(`/api${path}`, { method, body: JSON.stringify(body), withRequestId: true });
+        if (!ownsWizard()) return;
+        const message = response.message || "Account change applied.";
+        state.accountReceipt = { target: body.container_name, message, requestId: response.requestId };
+        logEvent("success", message);
+        closeWizardState();
+        refreshSelectedLeafHome();
+        void loadAccountInventory(body.container_name);
       } else if (networkAttempt) {
         const subApp = networkAttempt.action.startsWith("access-") ? "container-access" : "container-network";
         const nodeId = `container:${state.wizard.context.container}:${subApp}`;
@@ -9811,7 +10011,7 @@ async function handleWizardAction(action, payload = {}) {
     } catch (err) {
       const message = err.message || "Wizard action failed";
       if (ownsWizard()) {
-        state.wizard.error = networkAttempt && err.requestId ? `${message} (Request ID ${err.requestId})` : message;
+        state.wizard.error = (networkAttempt || accountAttempt) && err.requestId ? `${message} (Request ID ${err.requestId})` : message;
       } else {
         logEvent("error", message);
       }
@@ -9839,6 +10039,7 @@ async function loadGraph(options = {}) {
     state.auth.credential = response.credential || null;
     if (state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
     const visibleContainers = new Set(state.containers.map((container) => container.name));
+    reconcileAccountViews(visibleContainers);
     if (!state.auth.credential?.can_read_proxy_inventory || !visibleContainers.has(state.proxyInventory?.target)) {
       clearProxyInventory();
     }
@@ -9858,7 +10059,7 @@ async function loadGraph(options = {}) {
   }
   renderAll();
   if (["containers", "routing", "recipes", "hosts", "monitoring", "firewall", "vms"].includes(state.selectedId)
-      || proxyInventoryTarget(getNode(state.selectedId))) {
+      || proxyInventoryTarget(getNode(state.selectedId)) || isContainerAccountsNode(getNode(state.selectedId))) {
     await hydrateNode(state.selectedId);
   }
   startImageCatalogRefreshLoop();
@@ -9981,6 +10182,8 @@ function bindEvents() {
       state.wizard.host[target.name] = value;
     } else if (group === "network") {
       state.wizard.network[target.name] = value;
+    } else if (group === "accounts" && state.wizard.accounts) {
+      state.wizard.accounts[target.name] = value;
     } else if (group === "firewall") {
       state.wizard.firewall[target.name] = value;
     } else if (group === "vmSnapshot") {

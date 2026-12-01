@@ -34,6 +34,8 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **Containers**: container handles and the live LXD image catalog. | **Mobile**: the deck at phone width. |
 | ![Review of an SSH access gate before opening it](docs/screenshots/container-access.webp) | ![Container Network showing local and profile proxy devices](docs/screenshots/container-proxy-inventory.webp) |
 | **Access Gates**: open and close SSH or FTP proxy devices for a selected container. | **Proxy devices** shows configured listeners and destinations in Container Network. |
+| ![Container Accounts showing local users and supplementary group membership](docs/screenshots/container-accounts.webp) | |
+| **Accounts** shows local identities and lets authorized operators review user and group changes. | |
 
 </details>
 
@@ -63,7 +65,7 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 ## Authentication
 
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
-- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity_read`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
+- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_inventory_read`, `user_management`, `connectivity_read`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
 - Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire; a record with an unparseable `expires_at` is treated as expired.
 - Status codes: **401** (with `WWW-Authenticate`) = no credential, unknown credential, or expired token — re-authenticate; **403** = authenticated, but the token lacks the permission or the container is outside `allowed_containers`.
@@ -272,7 +274,7 @@ All endpoints require either `X-API-Key` or `X-User-Token`. Typed tokens (`api-k
 #### `GET /status` (permission `read_status`)
 - No body or query params; returns `{status, ram, disk, containers}` strings from `free`, `df`, and `lxc list --format json`.
 - For tokens with a non-empty `allowed_containers`, `containers` only lists in-scope containers (unparseable `lxc` output becomes `"[]"` for scoped tokens).
-- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), token and upgrade history access, package inventory access, and `can_read_proxy_inventory`. Lizard UI refreshes these fields when syncing the deck.
+- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), token and upgrade history access, package inventory access, `can_read_proxy_inventory`, and container account read and management access. Lizard UI refreshes these fields when syncing the deck.
 - Example: `fortress-cli status`
 
 #### `GET /monitoring/resources` (permission `read_status`)
@@ -533,8 +535,9 @@ Body (example):
 - `update_labels` (bool, optional, default `false`) – write `user.lizard.services` and `user.fortress.services` LXD labels from the detected services.
 - Returns `services` (map), `available`, `missing`, and optional `label_value`.
 
-#### `DELETE /container/{name}` (permission `manage_containers`, scoped)
+#### `DELETE /containers/{name}` (permission `manage_containers`, scoped)
 - Path parameter `name` is required; shuts down and deletes the container (`lxc delete --force`).
+- From the CLI, run `fortress-cli containers delete NAME`. The legacy singular path `DELETE /container/{name}` remains an alias for names other than `users` and `groups`.
 
 #### `POST /containers/start`, `/containers/stop`, and `/containers/restart` (permission `manage_containers`, scoped)
 - Takes `container_name` and optional `force` for stop and restart. Each operation uses the corresponding LXD command and records success or failure.
@@ -772,23 +775,38 @@ Body requires `container_name` plus either:
 - `device_name` (string) **or**
 - `service` (`ssh`/`ftp`) with optional `host_port` (int) to resolve the auto-generated name.
 
-### Container Users & Groups (permission `user_management`, scoped)
+### Container Users & Groups
+
+Open a running container's **Accounts** app to inspect local users, group IDs, and supplementary memberships. The app fixes the target container and shows a review before submitting a change. It shows the Fortress request ID on receipts and API errors. To use both inventory and changes in Lizard UI, grant the delegated token `read_status`, `user_inventory_read`, and `user_management` for the target container.
+
+#### `GET /containers/{name}/accounts` (permission `user_inventory_read`)
+
+- Requires scope for the named running container. Returns `users` with `name`, `uid`, and primary `gid`, plus `groups` with `name`, `gid`, and supplementary `members`. The inventory comes from the container's local account files and omits passwords and home paths.
+- From the CLI, run `fortress-cli containers accounts web01`.
+
+The following changes require `user_management` and scope for the named container. The guest uses the Linux shadow account tools.
 
 #### `POST /container/users/create`
 - Body: `{ "container_name": "...", "username": "...", "password": "optional", "groups": ["sudo","www-data"] }`
-- Password is optional; if omitted the user is created without credentials.
+- Omit the password to create a user with password login locked. If password setup fails after creation, Fortress attempts to remove the new user and retains any home directory to preserve existing files.
 
 #### `POST /container/users/password`
 - Body requires `container_name`, `username`, and new `password`.
+- Use a non-empty password without line breaks or NUL characters. Fortress sends the password over stdin to the guest's `chpasswd` and omits it from audit details.
 
 #### `POST /container/users/groups`
-- Body requires `container_name`, `username`, and `groups` array. Replaces the user’s supplementary groups.
+- Body requires `container_name`, `username`, and `groups` array. An empty array clears supplementary groups.
 
 #### `DELETE /container/users`
-- Body requires `container_name`, `username`, and optional `remove_home` (bool, default `false`).
+- Body requires `container_name`, `username`, and optional `remove_home` (bool, default `false`). Set it to `true` to remove the home directory and mail spool.
 
 #### `POST /container/groups`
 - Body requires `container_name` and `group_name`; runs `groupadd -f`.
+
+#### `DELETE /container/groups`
+
+- Body requires `container_name` and `group_name`. The guest refuses to remove a user's primary group.
+- From the CLI, run `fortress-cli containers group-delete web01 old-group`.
 
 ### Container Connectivity
 

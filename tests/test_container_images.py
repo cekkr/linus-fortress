@@ -288,6 +288,7 @@ class PopularImageEndpointTests(unittest.TestCase):
             sanitize_payload=lambda payload: payload if isinstance(payload, dict) else {},
             shared_storage_dir=self.tmpdir.name,
             popular_images_db=self.store_path,
+            account_locks_dir=lambda: self.tmpdir.name,
         )
 
     def _write_store(self, payload) -> None:

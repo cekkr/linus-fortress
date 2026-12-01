@@ -225,6 +225,7 @@ NGINX_ENABLED_DIR = "/etc/nginx/sites-enabled"
 API_USERS_DB = "/var/lib/fortress/api_users.json"
 RECIPES_DB = "/var/lib/fortress/recipes.json"
 SHARED_STORAGE_DIR = "/var/lib/fortress/shares"
+CONTAINER_ACCOUNT_LOCKS_DIR = "/var/lib/fortress/account-locks"
 COMMAND_LOG_DB = os.environ.get("FORTRESS_COMMAND_LOG_DB", "/var/lib/fortress/command_log.db")
 VMS_DB = "/var/lib/fortress/vms.json"
 HOSTS_DB = "/var/lib/fortress/hosts.json"
@@ -956,6 +957,7 @@ app.include_router(
         sanitize_payload,
         SHARED_STORAGE_DIR,
         POPULAR_IMAGES_DB,
+        lambda: CONTAINER_ACCOUNT_LOCKS_DIR,
     )
 )
 
@@ -1004,6 +1006,8 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
             "can_read_upgrade_history": has_permission(auth_context, "upgrade_history_read")
             and not auth_context.get("allowed_containers"),
             "can_read_proxy_inventory": has_permission(auth_context, "connectivity_read"),
+            "can_read_container_accounts": has_permission(auth_context, "user_inventory_read"),
+            "can_manage_container_accounts": has_permission(auth_context, "user_management"),
             "package_inventory": package_inventory,
         },
     }

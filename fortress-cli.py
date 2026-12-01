@@ -838,10 +838,17 @@ def sites_command(args: argparse.Namespace) -> None:
     raise FortressCLIError("Unsupported sites subcommand")
 
 
-def container_proxies_command(args: argparse.Namespace) -> None:
+def containers_command(args: argparse.Namespace) -> None:
     client = FortressClient(load_config(), passphrase=args.passphrase)
-    endpoint = f"/containers/{quote(args.container, safe='')}/proxies"
-    result = client.request("GET", endpoint, auth_override=args.auth_mode)
+    if args.subcommand == "group-delete":
+        payload = {"container_name": args.container, "group_name": args.group}
+        result = client.request("DELETE", "/container/groups", json_body=payload, auth_override=args.auth_mode)
+    else:
+        endpoint = f"/containers/{quote(args.container, safe='')}"
+        if args.subcommand == "delete":
+            result = client.request("DELETE", endpoint, auth_override=args.auth_mode)
+        else:
+            result = client.request("GET", f"{endpoint}/{args.subcommand}", auth_override=args.auth_mode)
     print(json.dumps(result, indent=2))
 
 
@@ -1643,12 +1650,22 @@ def build_parser() -> argparse.ArgumentParser:
     sites_restart.add_argument("--service", action="append")
     sites_restart.set_defaults(func=sites_command)
 
-    containers_parser = subparsers.add_parser("containers", help="Inspect containers")
+    containers_parser = subparsers.add_parser("containers", help="Inspect and manage containers")
     containers_parser.add_argument("--auth-mode", choices=["api-key", "user-token"], help="Override stored auth preference")
     containers_sub = containers_parser.add_subparsers(dest="subcommand", required=True)
     container_proxies = containers_sub.add_parser("proxies", help="List configured LXD proxy devices")
     container_proxies.add_argument("container", help="Container name")
-    container_proxies.set_defaults(func=container_proxies_command)
+    container_proxies.set_defaults(func=containers_command)
+    container_accounts = containers_sub.add_parser("accounts", help="List local Linux users and groups in a running container")
+    container_accounts.add_argument("container", help="Container name")
+    container_accounts.set_defaults(func=containers_command)
+    container_group_delete = containers_sub.add_parser("group-delete", help="Delete a container group")
+    container_group_delete.add_argument("container", help="Container name")
+    container_group_delete.add_argument("group", help="Group name")
+    container_group_delete.set_defaults(func=containers_command)
+    container_delete = containers_sub.add_parser("delete", help="Delete a container")
+    container_delete.add_argument("container", help="Container name")
+    container_delete.set_defaults(func=containers_command)
 
     packages_parser = subparsers.add_parser("packages", help="Inspect installed packages")
     packages_parser.add_argument("--auth-mode", choices=["api-key", "user-token"], help="Override stored auth preference")

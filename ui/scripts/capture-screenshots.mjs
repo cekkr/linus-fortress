@@ -238,6 +238,17 @@ const SHOTS = [
     },
   },
   {
+    id: "container-accounts",
+    title: "Container Accounts",
+    caption: "Review local user IDs, groups, and supplementary memberships for a running container.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "container:lamp-shop:container-accounts");
+      await page.waitForSelector("[data-account-group]");
+      await page.$$eval('[aria-label="Container accounts"] details', (items) => items.forEach((item) => { item.open = true; }));
+    },
+  },
+  {
     id: "container-recipes",
     title: "Container Recipes",
     caption: "Scoped recipe catalog, recent health history, and plan review actions.",

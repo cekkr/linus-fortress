@@ -772,6 +772,8 @@ function readCredential(payload) {
     can_list_tokens: credential.can_list_tokens === true,
     can_read_upgrade_history: credential.can_read_upgrade_history === true,
     can_read_proxy_inventory: credential.can_read_proxy_inventory === true,
+    can_read_container_accounts: credential.can_read_container_accounts === true,
+    can_manage_container_accounts: credential.can_manage_container_accounts === true,
     package_inventory: ["containers", "host_and_containers"].includes(credential.package_inventory)
       ? credential.package_inventory : "none",
   };
@@ -1554,7 +1556,7 @@ app.post(
 app.delete(
   "/api/containers/:name",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "DELETE", `/container/${encodeURIComponent(req.params.name)}`);
+    const payload = await fortressRequestFor(req, "DELETE", `/containers/${encodeURIComponent(req.params.name)}`);
     res.json(payload);
   })
 );
@@ -1999,6 +2001,31 @@ for (const path of [
 ]) {
   app.post(`/api${path}`, asyncHandler(async (req, res) => {
     const payload = await fortressRequestFor(req, "POST", path, req.body || {}, { clientResponse: res });
+    res.json(payload);
+  }));
+}
+
+app.get(
+  "/api/containers/:name/accounts",
+  asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const path = `/containers/${encodeURIComponent(req.params.name)}/accounts`;
+    const payload = await fortressRequestFor(req, "GET", path, undefined, { clientResponse: res });
+    res.json(payload);
+  })
+);
+
+for (const [method, path] of [
+  ["POST", "/container/users/create"],
+  ["POST", "/container/users/password"],
+  ["POST", "/container/users/groups"],
+  ["DELETE", "/container/users"],
+  ["POST", "/container/groups"],
+  ["DELETE", "/container/groups"],
+]) {
+  app[method.toLowerCase()](`/api${path}`, asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const payload = await fortressRequestFor(req, method, path, req.body || {}, { clientResponse: res });
     res.json(payload);
   }));
 }

@@ -1,14 +1,15 @@
 import logging
+import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from fortress import containers as container_ops
 from fortress.firewall import apply_firewall_rule
-from fortress.storage import load_json, update_json
+from fortress.storage import json_store_lock, load_json, update_json
 
 AuthorizeFn = Callable[..., Dict[str, Any]]
 AuditFn = Callable[..., None]
@@ -53,14 +54,14 @@ class ExternalAccessCloseRequest(BaseModel):
 class ContainerUserCreate(BaseModel):
     container_name: str
     username: str
-    password: Optional[str] = None
+    password: Optional[SecretStr] = None
     groups: Optional[List[str]] = None
 
 
 class ContainerUserPasswordUpdate(BaseModel):
     container_name: str
     username: str
-    password: str
+    password: SecretStr
 
 
 class ContainerUserGroupUpdate(BaseModel):
@@ -75,7 +76,7 @@ class ContainerUserDelete(BaseModel):
     remove_home: bool = False
 
 
-class ContainerGroupCreate(BaseModel):
+class ContainerGroupRequest(BaseModel):
     container_name: str
     group_name: str
 
@@ -169,6 +170,7 @@ def build_container_router(
     sanitize_payload: SanitizeFn,
     shared_storage_dir: str,
     popular_images_db: str,
+    account_locks_dir: Callable[[], str],
 ) -> APIRouter:
     router = APIRouter()
     logger = logging.getLogger(__name__)
@@ -183,6 +185,18 @@ def build_container_router(
             raise
         else:
             audit_api(action, target=target, details=details)
+
+    def account_lock(name: str):
+        if not container_ops.CONTAINER_NAME_PATTERN.fullmatch(name):
+            raise HTTPException(status_code=400, detail="Invalid container name")
+        return json_store_lock(os.path.join(account_locks_dir(), name))
+
+    @contextmanager
+    def account_mutation(action: str, name: str, x_api_key: Optional[str], x_user_token: Optional[str]):
+        authorize(action, "user_management", x_api_key, x_user_token, containers=name)
+        details: Dict[str, Any] = {}
+        with audit_mutation(action, name, details), account_lock(name):
+            yield details
 
     def _load_image_store() -> Any:
         return load_json(popular_images_db, {"popular": []}, label="popular images")
@@ -432,22 +446,6 @@ def build_container_router(
             audit_api("container_create", target=config.name, details={"error": str(exc)}, status="error")
             raise HTTPException(status_code=500, detail=str(exc))
 
-    @router.delete("/container/{name}")
-    def delete_container(
-        name: str,
-        x_api_key: Optional[str] = Header(default=None),
-        x_user_token: Optional[str] = Header(default=None),
-    ):
-        authorize("container_delete", "manage_containers", x_api_key, x_user_token, containers=name)
-        logger.info("Deleting container %s", name)
-        try:
-            container_ops.delete_container(name)
-            audit_api("container_delete", target=name)
-            return {"message": f"Container {name} deleted"}
-        except Exception as exc:
-            audit_api("container_delete", target=name, details={"error": str(exc)}, status="error")
-            raise HTTPException(status_code=500, detail=str(exc))
-
     @router.post("/access/external/open")
     def open_external_access(
         rule: ExternalAccessRule,
@@ -510,34 +508,56 @@ def build_container_router(
             raise
         return {"message": f"Device {device_name} removed from {rule.container_name}"}
 
+    @router.get("/containers/{name}/accounts")
+    def list_container_accounts(
+        name: str,
+        response: Response,
+        x_api_key: Optional[str] = Header(default=None),
+        x_user_token: Optional[str] = Header(default=None),
+    ):
+        authorize("container_accounts_inventory", "user_inventory_read", x_api_key, x_user_token, containers=name)
+        with account_lock(name):
+            accounts = container_ops.list_local_accounts(name)
+        audit_api("container_accounts_inventory", target=name, details={
+            "users": len(accounts["users"]), "groups": len(accounts["groups"]),
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return accounts
+
     @router.post("/container/users/create")
     def create_container_user(
         payload: ContainerUserCreate,
         x_api_key: Optional[str] = Header(default=None),
         x_user_token: Optional[str] = Header(default=None),
     ):
-        authorize("container_user_create", "user_management", x_api_key, x_user_token, containers=payload.container_name)
-        cmd = ["useradd", "-m", payload.username]
-        if payload.groups:
-            cmd.extend(["-G", ",".join(payload.groups)])
-        try:
-            container_ops.exec_in_container(payload.container_name, cmd)
-            if payload.password:
-                container_ops.set_container_password(payload.container_name, payload.username, payload.password)
-            audit_api(
-                "container_user_create",
-                target=payload.container_name,
-                details=sanitize_payload(payload.dict(), sensitive_keys=["password"]),
-            )
-            return {"message": f"User {payload.username} created in {payload.container_name}"}
-        except Exception as exc:
-            audit_api(
-                "container_user_create",
-                target=payload.container_name,
-                details={"username": payload.username, "error": str(exc)},
-                status="error",
-            )
-            raise
+        name = payload.container_name
+        with account_mutation("container_user_create", name, x_api_key, x_user_token) as details:
+            username = container_ops.validate_account_name(payload.username)
+            groups = [container_ops.validate_account_name(group) for group in payload.groups or []]
+            password = payload.password.get_secret_value() if payload.password is not None else ""
+            if password:
+                container_ops.validate_account_password(password)
+            details.update(username=username, groups=groups)
+            cmd = ["useradd", "-m"]
+            if groups:
+                cmd.extend(["-G", ",".join(groups)])
+            container_ops.exec_in_container(name, [*cmd, "--", username])
+            if password:
+                try:
+                    container_ops.set_container_password(name, username, password)
+                except HTTPException:
+                    try:
+                        container_ops.exec_in_container(name, ["userdel", "--", username])
+                    except (HTTPException, OSError):
+                        details["account_rollback"] = "failed"
+                        raise HTTPException(
+                            status_code=500, detail="Password setup failed and the new account could not be removed"
+                        ) from None
+                    details["account_rollback"] = "removed_user"
+                    raise HTTPException(
+                        status_code=500, detail="Password setup failed. The new user was removed and any home directory was retained"
+                    ) from None
+        return {"message": f"User {username} created in {name}"}
 
     @router.post("/container/users/password")
     def update_container_password(
@@ -545,23 +565,12 @@ def build_container_router(
         x_api_key: Optional[str] = Header(default=None),
         x_user_token: Optional[str] = Header(default=None),
     ):
-        authorize("container_user_password", "user_management", x_api_key, x_user_token, containers=payload.container_name)
-        try:
-            container_ops.set_container_password(payload.container_name, payload.username, payload.password)
-            audit_api(
-                "container_user_password",
-                target=payload.container_name,
-                details=sanitize_payload(payload.dict(), sensitive_keys=["password"]),
-            )
-            return {"message": f"Password updated for {payload.username} in {payload.container_name}"}
-        except Exception as exc:
-            audit_api(
-                "container_user_password",
-                target=payload.container_name,
-                details={"username": payload.username, "error": str(exc)},
-                status="error",
-            )
-            raise
+        name = payload.container_name
+        with account_mutation("container_user_password", name, x_api_key, x_user_token) as details:
+            username = container_ops.validate_account_name(payload.username)
+            details["username"] = username
+            container_ops.set_container_password(name, username, payload.password.get_secret_value())
+        return {"message": f"Password updated for {username} in {name}"}
 
     @router.post("/container/users/groups")
     def update_container_groups(
@@ -569,23 +578,13 @@ def build_container_router(
         x_api_key: Optional[str] = Header(default=None),
         x_user_token: Optional[str] = Header(default=None),
     ):
-        authorize("container_user_groups", "user_management", x_api_key, x_user_token, containers=payload.container_name)
-        try:
-            container_ops.exec_in_container(payload.container_name, ["usermod", "-G", ",".join(payload.groups), payload.username])
-            audit_api(
-                "container_user_groups",
-                target=payload.container_name,
-                details={"username": payload.username, "groups": payload.groups},
-            )
-            return {"message": f"Groups updated for {payload.username} in {payload.container_name}"}
-        except Exception as exc:
-            audit_api(
-                "container_user_groups",
-                target=payload.container_name,
-                details={"username": payload.username, "error": str(exc)},
-                status="error",
-            )
-            raise
+        name = payload.container_name
+        with account_mutation("container_user_groups", name, x_api_key, x_user_token) as details:
+            username = container_ops.validate_account_name(payload.username)
+            groups = [container_ops.validate_account_name(group) for group in payload.groups]
+            details.update(username=username, groups=groups)
+            container_ops.exec_in_container(name, ["usermod", "-G", ",".join(groups), "--", username])
+        return {"message": f"Groups updated for {username} in {name}"}
 
     @router.delete("/container/users")
     def delete_container_user(
@@ -593,51 +592,54 @@ def build_container_router(
         x_api_key: Optional[str] = Header(default=None),
         x_user_token: Optional[str] = Header(default=None),
     ):
-        authorize("container_user_delete", "user_management", x_api_key, x_user_token, containers=payload.container_name)
-        args = ["userdel"]
-        if payload.remove_home:
-            args.append("-r")
-        args.append(payload.username)
-        try:
-            container_ops.exec_in_container(payload.container_name, args)
-            audit_api(
-                "container_user_delete",
-                target=payload.container_name,
-                details={"username": payload.username, "remove_home": payload.remove_home},
-            )
-            return {"message": f"User {payload.username} removed from {payload.container_name}"}
-        except Exception as exc:
-            audit_api(
-                "container_user_delete",
-                target=payload.container_name,
-                details={"username": payload.username, "error": str(exc)},
-                status="error",
-            )
-            raise
+        name = payload.container_name
+        with account_mutation("container_user_delete", name, x_api_key, x_user_token) as details:
+            username = container_ops.validate_account_name(payload.username)
+            details.update(username=username, remove_home=payload.remove_home)
+            args = ["userdel", "-r"] if payload.remove_home else ["userdel"]
+            container_ops.exec_in_container(name, [*args, "--", username])
+        return {"message": f"User {username} removed from {name}"}
 
     @router.post("/container/groups")
     def create_container_group(
-        payload: ContainerGroupCreate,
+        payload: ContainerGroupRequest,
         x_api_key: Optional[str] = Header(default=None),
         x_user_token: Optional[str] = Header(default=None),
     ):
-        authorize("container_group_create", "user_management", x_api_key, x_user_token, containers=payload.container_name)
-        try:
-            container_ops.exec_in_container(payload.container_name, ["groupadd", "-f", payload.group_name])
-            audit_api(
-                "container_group_create",
-                target=payload.container_name,
-                details={"group": payload.group_name},
-            )
-            return {"message": f"Group {payload.group_name} ensured in {payload.container_name}"}
-        except Exception as exc:
-            audit_api(
-                "container_group_create",
-                target=payload.container_name,
-                details={"group": payload.group_name, "error": str(exc)},
-                status="error",
-            )
-            raise
+        name = payload.container_name
+        with account_mutation("container_group_create", name, x_api_key, x_user_token) as details:
+            group = container_ops.validate_account_name(payload.group_name)
+            details["group"] = group
+            container_ops.exec_in_container(name, ["groupadd", "-f", "--", group])
+        return {"message": f"Group {group} ensured in {name}"}
+
+    @router.delete("/container/groups")
+    def delete_container_group(
+        payload: ContainerGroupRequest,
+        x_api_key: Optional[str] = Header(default=None),
+        x_user_token: Optional[str] = Header(default=None),
+    ):
+        name = payload.container_name
+        with account_mutation("container_group_delete", name, x_api_key, x_user_token) as details:
+            group = container_ops.validate_account_name(payload.group_name)
+            details["group"] = group
+            container_ops.exec_in_container(name, ["groupdel", "--", group])
+        return {"message": f"Group {group} removed from {name}"}
+
+    # Register static account paths first so they cannot be mistaken for container names.
+    @router.delete("/containers/{name}")
+    @router.delete("/container/{name}")
+    def delete_container(
+        name: str,
+        x_api_key: Optional[str] = Header(default=None),
+        x_user_token: Optional[str] = Header(default=None),
+    ):
+        authorize("container_delete", "manage_containers", x_api_key, x_user_token, containers=name)
+        with audit_mutation("container_delete", name):
+            if not container_ops.CONTAINER_NAME_PATTERN.fullmatch(name):
+                raise HTTPException(status_code=400, detail="Invalid container name")
+            container_ops.delete_container(name)
+        return {"message": f"Container {name} deleted"}
 
     @router.get("/containers/{name}/proxies")
     def list_container_proxies(

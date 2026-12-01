@@ -1,0 +1,8 @@
+{
+  "id": "container-accounts",
+  "title": "Accounts",
+  "description": "Review and manage local Linux users and groups.",
+  "icon": "shield",
+  "scope": "container",
+  "order": 9
+}

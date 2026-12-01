@@ -43,7 +43,7 @@ function jsonResponse(res, payload, status = 200) {
 function startStubApi(port, options = {}) {
   const {
     tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false,
-    containerRecipes = false, containerNetwork = false, proxyInventory = false,
+    containerRecipes = false, containerNetwork = false, proxyInventory = false, containerAccounts = false,
   } = options;
   const upgrades = [];
   const vmQueries = [];
@@ -53,6 +53,7 @@ function startStubApi(port, options = {}) {
   const recipeApplies = [];
   const recipeLabelUpdates = [];
   const networkRequests = [];
+  const accountRequests = [];
   let proxies = [];
   let proxyReads = 0;
   let failPreflight = false;
@@ -64,17 +65,40 @@ function startStubApi(port, options = {}) {
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
     const { pathname } = url;
     if (pathname === "/status") {
-      const credential = tokenExpiry || upgradeHistory || packageInventory || proxyInventory
+      const credential = tokenExpiry || upgradeHistory || packageInventory || proxyInventory || containerAccounts
         ? {
           type: "delegated", expires_at: "2099-01-01T00:00:00Z", can_list_tokens: tokenExpiry,
           can_read_upgrade_history: upgradeHistory && req.headers["x-user-token"] === "test-session",
           can_read_proxy_inventory: proxyInventory && req.headers["x-user-token"] === "test-session",
+          can_read_container_accounts: containerAccounts,
+          can_manage_container_accounts: containerAccounts && req.headers["x-user-token"] === "test-session",
           package_inventory: packageInventory ? "containers" : "none",
         }
         : undefined;
-      const names = containerNetwork ? ["alpha", "db"] : packageInventory || containerRecipes || proxyInventory ? ["alpha"] : [];
+      const names = containerNetwork ? ["alpha", "db"] :
+        packageInventory || containerRecipes || proxyInventory || containerAccounts ? ["alpha"] : [];
       const containers = names.map((name) => ({ name, status: "Running" }));
       jsonResponse(res, { status: "ok", containers, credential });
+      return;
+    }
+    if (containerAccounts && pathname === "/containers/alpha/accounts" && req.method === "GET") {
+      res.setHeader("X-Fortress-Request-ID", "account-inventory");
+      jsonResponse(res, {
+        users: [{ name: "alice", uid: 1000, gid: 100 }],
+        groups: [{ name: "staff", gid: 100, members: ["alice"] }],
+      });
+      return;
+    }
+    if (containerAccounts && ["/container/users/create", "/container/users/password", "/container/users"].includes(pathname)) {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      accountRequests.push({ path: pathname, method: req.method, body: JSON.parse(raw) });
+      res.setHeader("X-Fortress-Request-ID", `account-change-${accountRequests.length}`);
+      if (pathname.endsWith("/password")) {
+        jsonResponse(res, { detail: "Could not set the container user password" }, 500);
+      } else {
+        jsonResponse(res, { message: "Account change applied" });
+      }
       return;
     }
     if (proxyInventory && pathname === "/containers/alpha/proxies" && req.method === "GET") {
@@ -297,6 +321,7 @@ function startStubApi(port, options = {}) {
       recipeApplies,
       recipeLabelUpdates,
       networkRequests,
+      accountRequests,
       vmQueries,
       vmSnapshotRequests,
       setPreflightFailure: (enabled) => { failPreflight = enabled; },
@@ -430,6 +455,74 @@ test("container Recipes validates and reviews the scoped plan before applying", 
     assert.equal(harness.api.recipeApplies[0].parameters.label, "second-value");
     assert.equal(harness.api.recipeLabelUpdates.length, 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("Container Accounts reviews scoped changes and keeps passwords out of saved progress and receipts", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ containerAccounts: true });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    const base = `http://127.0.0.1:${harness.uiPort}`;
+    const open = () => page.evaluate(() => window.selectNode("container:alpha:container-accounts"));
+    const action = (id) => page.locator(`[data-action-id="${id}"]`).click();
+    const wizardAction = (id) => page.locator(`#wizard [data-wizard-action="${id}"]`).click();
+    const type = (name, value) => page.locator(`#wizard [name="${name}"]`).fill(value);
+    const password = "fixture-secret : with spaces";
+    await page.setViewport({ width: 390, height: 844 });
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    await login(page);
+    await open();
+    await page.waitForSelector("[data-account-group]");
+    await page.locator('[aria-label="Container accounts"] details:nth-of-type(2) summary').click();
+    assert.match(await page.$eval("[data-account-group]", (row) => row.textContent), /staff.*Supplementary members alice/);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    await action("account-user-create");
+    await type("name", "alice");
+    await type("groups", "staff, support");
+    await type("password", password);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("lizard.wizard-progress.v1")), null);
+    await wizardAction("next");
+    assert.equal(await wizardStep(page), 2);
+    assert.equal(harness.api.accountRequests.length, 0);
+    assert.ok(await page.evaluate((secret) => !document.querySelector("#wizard").outerHTML.includes(secret), password));
+    await wizardAction("next");
+    await page.waitForFunction(() => document.querySelector("[data-account-receipt]")?.textContent.includes("account-change-1"));
+    assert.deepEqual(harness.api.accountRequests[0], {
+      path: "/container/users/create", method: "POST",
+      body: { container_name: "alpha", username: "alice", groups: ["staff", "support"], password },
+    });
+
+    await action("account-user-delete");
+    await type("name", "alice");
+    await wizardAction("next");
+    assert.match(await page.$eval("#wizard .preview-meta", (body) => body.textContent), /Home directoryKeep/);
+    await wizardAction("close");
+    assert.equal(harness.api.accountRequests.length, 1);
+
+    await action("account-user-password");
+    await type("name", "alice");
+    await type("password", password);
+    await wizardAction("next");
+    await wizardAction("next");
+    await page.waitForFunction(() => document.querySelector("#wizard [role=alert]")?.textContent.includes("account-change-2"));
+    assert.ok(await page.evaluate((secret) => !JSON.stringify(state.debug.history).includes(secret), password));
+    await wizardAction("close");
+
+    await page.evaluate(async () => { await handleLogout(); });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await login(page, "account-reader");
+    await open();
+    await page.waitForSelector("[data-account-user]");
+    assert.equal(await page.$('[data-action-id="account-user-create"]'), null);
   } finally {
     await browser?.close();
     harness.proc.kill("SIGTERM");

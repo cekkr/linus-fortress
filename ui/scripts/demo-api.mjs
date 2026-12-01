@@ -231,8 +231,22 @@ export function startDemoApi(port, options = {}) {
       credential: {
         type: "delegated", expires_at: "2026-12-11T09:30:00Z", can_list_tokens: true, can_read_upgrade_history: true,
         package_inventory: "host_and_containers", can_read_proxy_inventory: true,
+        can_read_container_accounts: true, can_manage_container_accounts: true,
       },
     });
+    if (method === "GET" && /^\/containers\/[^/]+\/accounts$/.test(p)) {
+      return jsonResponse(res, {
+        users: [
+          { name: "root", uid: 0, gid: 0 },
+          { name: "shop", uid: 1001, gid: 1001 },
+          { name: "www-data", uid: 33, gid: 33 },
+        ],
+        groups: [
+          { name: "shop", gid: 1001, members: [] },
+          { name: "www-data", gid: 33, members: ["shop"] },
+        ],
+      });
+    }
     if (method === "GET" && /^\/containers\/[^/]+\/proxies$/.test(p)) {
       return jsonResponse(res, { devices: p === "/containers/lamp-shop/proxies" ? [
         { name: "http-8080", source: "instance", bind: "host", listen: "tcp:127.0.0.1:8080", connect: "tcp:127.0.0.1:80" },

@@ -50,7 +50,7 @@ paths:
                   credential:
                     type: object
                     description: Metadata for the credential used on this request.
-                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, can_read_proxy_inventory, package_inventory]
+                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, can_read_proxy_inventory, can_read_container_accounts, can_manage_container_accounts, package_inventory]
                     properties:
                       type:
                         type: string
@@ -68,6 +68,12 @@ paths:
                       can_read_proxy_inventory:
                         type: boolean
                         description: Whether the credential has connectivity_read. Container scope still applies.
+                      can_read_container_accounts:
+                        type: boolean
+                        description: Whether the credential has user_inventory_read. Container scope still applies.
+                      can_manage_container_accounts:
+                        type: boolean
+                        description: Whether the credential has user_management. Container scope still applies.
                       package_inventory:
                         type: string
                         enum: [none, containers, host_and_containers]
@@ -231,6 +237,8 @@ paths:
   /container/{name}:
     delete:
       summary: Stop and remove an existing container
+      description: Legacy alias. Use DELETE /containers/{name} when the container is named users or groups.
+      deprecated: true
       tags: [Containers]
       parameters:
         - in: path
@@ -238,6 +246,25 @@ paths:
           required: true
           schema:
             type: string
+      responses:
+        "200":
+          description: Container deletion result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+  /containers/{name}:
+    delete:
+      summary: Stop and remove an existing container
+      description: Requires manage_containers and scope for the container.
+      tags: [Containers]
+      parameters:
+        - in: path
+          name: name
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z][A-Za-z0-9-]{0,62}$'
       responses:
         "200":
           description: Container deletion result
@@ -1275,9 +1302,61 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Message"
+  /containers/{name}/accounts:
+    get:
+      summary: List local users and groups in a running container
+      description: Requires user_inventory_read and scope for the container. Reads local passwd and group records and returns only names, numeric IDs, and supplementary members.
+      tags: [Container Users]
+      parameters:
+        - in: path
+          name: name
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z][A-Za-z0-9-]{0,62}$'
+      responses:
+        "200":
+          description: Local account inventory
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [users, groups]
+                properties:
+                  users:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, uid, gid]
+                      properties:
+                        name:
+                          type: string
+                        uid:
+                          type: integer
+                        gid:
+                          type: integer
+                          description: Primary group ID
+                  groups:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, gid, members]
+                      properties:
+                        name:
+                          type: string
+                        gid:
+                          type: integer
+                        members:
+                          type: array
+                          description: Supplementary members listed by the container
+                          items:
+                            type: string
+        "502":
+          description: The local account files could not be read
   /container/users/create:
     post:
       summary: Create Linux user inside container
+      description: Requires user_management and container scope. When password setup fails, Fortress attempts to remove the new user and retain the home directory.
       tags: [Container Users]
       requestBody:
         required: true
@@ -1295,6 +1374,7 @@ paths:
   /container/users/password:
     post:
       summary: Update container user password
+      description: Requires user_management and container scope. Streams the new password to chpasswd.
       tags: [Container Users]
       requestBody:
         required: true
@@ -1312,6 +1392,7 @@ paths:
   /container/users/groups:
     post:
       summary: Replace container user group memberships
+      description: Requires user_management and container scope. An empty array clears supplementary memberships.
       tags: [Container Users]
       requestBody:
         required: true
@@ -1329,6 +1410,7 @@ paths:
   /container/users:
     delete:
       summary: Remove user from container
+      description: Requires user_management and container scope. The home directory and mail spool are removed only when remove_home is true.
       tags: [Container Users]
       requestBody:
         required: true
@@ -1346,16 +1428,34 @@ paths:
   /container/groups:
     post:
       summary: Ensure group exists inside container
+      description: Requires user_management and container scope.
       tags: [Container Users]
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/ContainerGroupCreate"
+              $ref: "#/components/schemas/ContainerGroupRequest"
       responses:
         "200":
           description: Group result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+    delete:
+      summary: Delete a local group inside a container
+      description: Requires user_management and container scope. The guest refuses deletion when the group is a user's primary group.
+      tags: [Container Users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContainerGroupRequest"
+      responses:
+        "200":
+          description: Group removal acknowledgement
           content:
             application/json:
               schema:
@@ -3717,6 +3817,9 @@ components:
           enum: [ssh, ftp]
         host_port:
           type: integer
+    ContainerAccountName:
+      type: string
+      pattern: '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\$?$'
     ContainerUserCreate:
       type: object
       required:
@@ -3726,13 +3829,16 @@ components:
         container_name:
           type: string
         username:
-          type: string
+          $ref: "#/components/schemas/ContainerAccountName"
         password:
           type: string
+          format: password
+          writeOnly: true
+          description: Optional password without line breaks or NUL characters.
         groups:
           type: array
           items:
-            type: string
+            $ref: "#/components/schemas/ContainerAccountName"
     ContainerUserPasswordUpdate:
       type: object
       required:
@@ -3743,9 +3849,13 @@ components:
         container_name:
           type: string
         username:
-          type: string
+          $ref: "#/components/schemas/ContainerAccountName"
         password:
           type: string
+          format: password
+          writeOnly: true
+          minLength: 1
+          description: New password without line breaks or NUL characters.
     ContainerUserGroupUpdate:
       type: object
       required:
@@ -3756,11 +3866,11 @@ components:
         container_name:
           type: string
         username:
-          type: string
+          $ref: "#/components/schemas/ContainerAccountName"
         groups:
           type: array
           items:
-            type: string
+            $ref: "#/components/schemas/ContainerAccountName"
     ContainerUserDelete:
       type: object
       required:
@@ -3770,11 +3880,11 @@ components:
         container_name:
           type: string
         username:
-          type: string
+          $ref: "#/components/schemas/ContainerAccountName"
         remove_home:
           type: boolean
           default: false
-    ContainerGroupCreate:
+    ContainerGroupRequest:
       type: object
       required:
         - container_name
@@ -3783,7 +3893,7 @@ components:
         container_name:
           type: string
         group_name:
-          type: string
+          $ref: "#/components/schemas/ContainerAccountName"
     ContainerServiceProbe:
       type: object
       required:

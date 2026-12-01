@@ -16,6 +16,8 @@ from fortress.system import run_command
 
 SERVICE_DEFAULT_PORTS = {"ssh": 22, "ftp": 21}
 CONTAINER_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,62}$")
+ACCOUNT_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\$?")
+ACCOUNT_ID_PATTERN = re.compile(r"[0-9]{1,10}")
 SENSITIVE_KEYWORDS = {"password", "passwd", "secret", "token", "key", "chpasswd", "pwd", "identified"}
 MAX_PORT = 65535
 MIN_PORT = 1
@@ -149,9 +151,57 @@ def exec_in_container(container_name: str, command: List[str], *, audit_argument
         raise
 
 
+def validate_account_name(name: str) -> str:
+    if not ACCOUNT_NAME_PATTERN.fullmatch(name):
+        raise HTTPException(status_code=400, detail="Invalid Linux user or group name")
+    return name
+
+
+def validate_account_password(password: str) -> None:
+    if not password or any(char in password for char in "\x00\r\n"):
+        raise HTTPException(status_code=400, detail="Enter a non-empty password without line breaks or NUL characters")
+
+
 def set_container_password(container_name: str, username: str, password: str) -> None:
-    credential = f"{username}:{password}"
-    exec_in_container(container_name, ["bash", "-c", f"echo {shlex.quote(credential)} | chpasswd"])
+    validate_account_name(username)
+    validate_account_password(password)
+    try:
+        run_command(["lxc", "exec", "-T", container_name, "--", "chpasswd"], input_text=f"{username}:{password}\n")
+    except (HTTPException, OSError):
+        raise HTTPException(status_code=500, detail="Could not set the container user password") from None
+
+
+def list_local_accounts(container_name: str) -> Dict[str, List[Dict[str, Any]]]:
+    try:
+        passwd = exec_in_container(container_name, ["cat", "/etc/passwd"])
+        group_file = exec_in_container(container_name, ["cat", "/etc/group"])
+    except (HTTPException, OSError):
+        raise HTTPException(status_code=502, detail="Could not read the running container's local accounts") from None
+
+    users = []
+    for line in passwd.splitlines():
+        fields = line.split(":")
+        if len(fields) != 7:
+            continue
+        name, _, uid, gid, _, _, _ = fields
+        if ACCOUNT_NAME_PATTERN.fullmatch(name) and ACCOUNT_ID_PATTERN.fullmatch(uid) and ACCOUNT_ID_PATTERN.fullmatch(gid):
+            users.append({"name": name, "uid": int(uid), "gid": int(gid)})
+
+    members_by_group: Dict[Tuple[str, int], Set[str]] = {}
+    for line in group_file.splitlines():
+        fields = line.split(":")
+        if len(fields) != 4:
+            continue
+        name, _, gid, members = fields
+        if ACCOUNT_NAME_PATTERN.fullmatch(name) and ACCOUNT_ID_PATTERN.fullmatch(gid):
+            members_by_group.setdefault((name, int(gid)), set()).update(
+                member for member in members.split(",") if ACCOUNT_NAME_PATTERN.fullmatch(member)
+            )
+    return {
+        "users": sorted(users, key=lambda user: user["name"]),
+        "groups": [{"name": name, "gid": gid, "members": sorted(members)}
+                   for (name, gid), members in sorted(members_by_group.items())],
+    }
 
 
 def container_has_binary(container_name: str, binary: str) -> bool:

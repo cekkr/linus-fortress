@@ -33,6 +33,7 @@ class ContainerRouteTests(unittest.TestCase):
         self.server = server
         self.addCleanup(sys.modules.pop, module_name, None)
         server.API_USERS_DB = str(temp_dir / "api_users.json")
+        server.CONTAINER_ACCOUNT_LOCKS_DIR = str(temp_dir / "account-locks")
         server.save_api_users({
             "token-operator": {"permissions": ["manage_containers"], "allowed_containers": ["web"]},
             "token-links": {"permissions": ["connectivity"], "allowed_containers": ["web", "db"]},
@@ -40,6 +41,9 @@ class ContainerRouteTests(unittest.TestCase):
             "token-access": {"permissions": ["access_control"], "allowed_containers": ["web"]},
             "token-proxy-reader": {"permissions": ["read_status", "connectivity_read"], "allowed_containers": ["web"]},
             "token-proxy-unrestricted": {"permissions": ["connectivity_read"]},
+            "token-account-manager": {"permissions": ["user_management"], "allowed_containers": ["web"]},
+            "token-account-reader": {"permissions": ["user_inventory_read"], "allowed_containers": ["web"]},
+            "token-reserved-containers": {"permissions": ["manage_containers"], "allowed_containers": ["users", "groups"]},
         })
         self.client = stack.enter_context(TestClient(server.app))
         self.run_command = stack.enter_context(mock.patch.object(container_ops, "run_command", return_value=""))
@@ -159,6 +163,99 @@ class ContainerRouteTests(unittest.TestCase):
         self.assertEqual(self.request("GET", path, token).status_code, 404)
         self.run_command.side_effect = HTTPException(500, "private LXD configuration error")
         self.assertEqual(self.request("GET", path, token).json(), {"detail": "Could not read the LXD instance configuration"})
+
+    def test_account_inventory_is_read_only_scoped_and_omits_password_fields(self):
+        path = "/containers/web/accounts"
+        reader = "token-account-reader"
+        self.assertEqual(self.request("GET", path, "token-account-manager").status_code, 403)
+        self.assertEqual(self.request("GET", "/containers/db/accounts", reader).status_code, 403)
+        self.assertEqual(self.request("DELETE", "/container/groups", reader, json={
+            "container_name": "web", "group_name": "staff",
+        }).status_code, 403)
+        self.run_command.assert_not_called()
+        self.run_command.side_effect = [
+            "root:x:0:0:root:/root:/bin/sh\nalice:legacy-hash:1000:100:Full Name:/private/home:/bin/bash\n"
+            "malformed:x:bad:100:unused:/tmp:/bin/false",
+            "staff:legacy-group-hash:100:alice\nstaff:x:100:bob,alice\nroot:x:0:\n",
+        ]
+        response = self.request("GET", path, reader)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.json(), {
+            "users": [{"name": "alice", "uid": 1000, "gid": 100}, {"name": "root", "uid": 0, "gid": 0}],
+            "groups": [{"name": "root", "gid": 0, "members": []}, {"name": "staff", "gid": 100, "members": ["alice", "bob"]}],
+        })
+        self.assertEqual(self.run_command.call_args_list, [
+            mock.call(["lxc", "exec", "web", "--", "cat", "/etc/passwd"]),
+            mock.call(["lxc", "exec", "web", "--", "cat", "/etc/group"]),
+        ])
+        self.assertEqual(json.loads(self.audit_rows("container_accounts_inventory")[0][1]), {"users": 2, "groups": 2})
+
+    def test_account_mutations_validate_names_and_keep_passwords_out_of_arguments_and_audit(self):
+        manager = "token-account-manager"
+        password = "fixture-secret : with spaces"
+        payload = {"container_name": "web", "username": "alice", "groups": ["staff"], "password": password}
+        self.assertEqual(self.request("POST", "/container/users/create", manager, json={
+            **payload, "container_name": "db",
+        }).status_code, 403)
+        for invalid in ({"username": "--root"}, {"groups": ["staff,admin"]}, {"password": "bad\npassword"}):
+            self.assertEqual(self.request("POST", "/container/users/create", manager, json={
+                **payload, **invalid,
+            }).status_code, 400)
+        self.run_command.assert_not_called()
+
+        created = self.request("POST", "/container/users/create", manager, json=payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(self.run_command.call_args_list, [
+            mock.call(["lxc", "exec", "web", "--", "useradd", "-m", "-G", "staff", "--", "alice"]),
+            mock.call(["lxc", "exec", "-T", "web", "--", "chpasswd"], input_text=f"alice:{password}\n"),
+        ])
+        self.assertEqual(self.request("POST", "/container/users/groups", manager, json={
+            "container_name": "web", "username": "alice", "groups": [],
+        }).status_code, 200)
+        self.run_command.assert_called_with(["lxc", "exec", "web", "--", "usermod", "-G", "", "--", "alice"])
+        self.assertEqual(self.request("DELETE", "/container/groups", manager, json={
+            "container_name": "web", "group_name": "staff",
+        }).status_code, 200)
+        self.run_command.assert_called_with(["lxc", "exec", "web", "--", "groupdel", "--", "staff"])
+        self.assertEqual(self.request("DELETE", "/container/users", manager, json={
+            "container_name": "web", "username": "alice",
+        }).status_code, 200)
+        self.run_command.assert_called_with(["lxc", "exec", "web", "--", "userdel", "--", "alice"])
+
+        self.run_command.side_effect = HTTPException(500, f"upstream error mentioned {password}")
+        changed = self.request("POST", "/container/users/password", manager, json={
+            "container_name": "web", "username": "alice", "password": password,
+        })
+        self.assertEqual(changed.json(), {"detail": "Could not set the container user password"})
+        with sqlite3.connect(self.audit_db) as db:
+            self.assertNotIn(password, str(db.execute("SELECT details FROM command_log").fetchall()))
+        self.assertEqual(self.audit_rows("container_user_password")[0][0], "error")
+
+    def test_account_paths_are_distinct_from_container_deletion(self):
+        manager = "token-reserved-containers"
+        for name in ("users", "groups"):
+            self.assertEqual(self.request("DELETE", f"/container/{name}", manager, json={
+                "container_name": name, "username": "alice", "group_name": "staff",
+            }).status_code, 403)
+        self.run_command.assert_not_called()
+        for name in ("users", "groups"):
+            self.assertEqual(self.request("DELETE", f"/containers/{name}", manager).status_code, 200)
+            self.run_command.assert_called_with(["lxc", "delete", name, "--force"])
+        self.assertEqual(self.request("DELETE", "/container/web").status_code, 200)
+        self.run_command.assert_called_with(["lxc", "delete", "web", "--force"])
+
+    def test_password_setup_failure_rolls_back_the_new_user_without_deleting_home(self):
+        payload = {"container_name": "web", "username": "alice", "password": "fixture-password"}
+        for rollback, expected in (("", "removed_user"), (HTTPException(500, "userdel failed"), "failed")):
+            with self.subTest(expected=expected):
+                self.run_command.side_effect = ["", HTTPException(500, "password setup failed"), rollback]
+                response = self.request("POST", "/container/users/create", "token-account-manager", json=payload)
+                self.assertEqual(response.status_code, 500)
+                self.run_command.assert_called_with(["lxc", "exec", "web", "--", "userdel", "--", "alice"])
+                status, details = self.audit_rows("container_user_create")[-1]
+                self.assertEqual(status, "error")
+                self.assertEqual(json.loads(details)["account_rollback"], expected)
 
     def test_connectivity_checks_both_ends_before_applying_proxy(self):
         payload = {"source_container": "web", "target_container": "db", "listen_port": 15432, "target_port": 5432}
