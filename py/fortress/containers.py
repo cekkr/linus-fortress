@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from fortress.system import run_command
 
 SERVICE_DEFAULT_PORTS = {"ssh": 22, "ftp": 21}
+CONTAINER_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,62}$")
 SENSITIVE_KEYWORDS = {"password", "passwd", "secret", "token", "key", "chpasswd", "pwd", "identified"}
 MAX_PORT = 65535
 MIN_PORT = 1
@@ -415,6 +416,52 @@ def exec_in_container_advanced(
 def resolve_device_name(service: str, host_port: Optional[int], device_name: Optional[str]) -> str:
     port = host_port or SERVICE_DEFAULT_PORTS[service]
     return device_name or f"{service}-{port}"
+
+
+def list_proxy_devices(container_name: str) -> List[Dict[str, str]]:
+    if not CONTAINER_NAME_PATTERN.fullmatch(container_name):
+        raise HTTPException(status_code=400, detail="Invalid container name")
+    try:
+        raw = run_command(["lxc", "query", f"/1.0/instances/{container_name}"])
+    except (HTTPException, OSError) as exc:
+        raise HTTPException(status_code=502, detail="Could not read the LXD instance configuration") from exc
+
+    try:
+        instance = json.loads(raw)
+        local = instance["devices"]
+        expanded = instance.get("expanded_devices", local)
+        if not isinstance(local, dict) or not isinstance(expanded, dict):
+            raise ValueError("Invalid LXD device maps")
+        kind = instance["type"]
+        if not isinstance(kind, str):
+            raise ValueError("Invalid LXD instance type")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=502, detail="Could not parse the LXD instance configuration") from exc
+    if kind != "container":
+        raise HTTPException(status_code=404, detail="Container not found")
+
+    proxies = []
+    for name, device in sorted(expanded.items()):
+        if not isinstance(device, dict) or device.get("type") != "proxy":
+            continue
+        proxies.append({
+            "name": name,
+            "source": "instance" if name in local else "profile",
+            "bind": "instance" if device.get("bind") == "instance" else "host",
+            "listen": _proxy_inventory_endpoint(device.get("listen")),
+            "connect": _proxy_inventory_endpoint(device.get("connect")),
+        })
+    return proxies
+
+
+def _proxy_inventory_endpoint(value: Any) -> str:
+    if isinstance(value, str):
+        protocol, _, address = value.partition(":")
+        if protocol == "unix" and address:
+            return "unix"
+        if protocol in ("tcp", "udp") and address:
+            return value
+    return ""
 
 
 def add_proxy_device(container_name: str, device_name: str, listen_arg: str, connect_arg: str) -> None:

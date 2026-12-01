@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from getpass import getpass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import quote
 
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
@@ -837,6 +838,13 @@ def sites_command(args: argparse.Namespace) -> None:
     raise FortressCLIError("Unsupported sites subcommand")
 
 
+def container_proxies_command(args: argparse.Namespace) -> None:
+    client = FortressClient(load_config(), passphrase=args.passphrase)
+    endpoint = f"/containers/{quote(args.container, safe='')}/proxies"
+    result = client.request("GET", endpoint, auth_override=args.auth_mode)
+    print(json.dumps(result, indent=2))
+
+
 def package_list_command(args: argparse.Namespace) -> None:
     client = FortressClient(load_config(), passphrase=args.passphrase)
     params = {"search": args.search, "offset": args.offset, "limit": args.limit}
@@ -1634,6 +1642,13 @@ def build_parser() -> argparse.ArgumentParser:
     sites_restart.add_argument("site_id")
     sites_restart.add_argument("--service", action="append")
     sites_restart.set_defaults(func=sites_command)
+
+    containers_parser = subparsers.add_parser("containers", help="Inspect containers")
+    containers_parser.add_argument("--auth-mode", choices=["api-key", "user-token"], help="Override stored auth preference")
+    containers_sub = containers_parser.add_subparsers(dest="subcommand", required=True)
+    container_proxies = containers_sub.add_parser("proxies", help="List configured LXD proxy devices")
+    container_proxies.add_argument("container", help="Container name")
+    container_proxies.set_defaults(func=container_proxies_command)
 
     packages_parser = subparsers.add_parser("packages", help="Inspect installed packages")
     packages_parser.add_argument("--auth-mode", choices=["api-key", "user-token"], help="Override stored auth preference")

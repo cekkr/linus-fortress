@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Literal
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel
 
 from fortress import containers as container_ops
@@ -638,6 +638,19 @@ def build_container_router(
                 status="error",
             )
             raise
+
+    @router.get("/containers/{name}/proxies")
+    def list_container_proxies(
+        name: str,
+        response: Response,
+        x_api_key: Optional[str] = Header(default=None),
+        x_user_token: Optional[str] = Header(default=None),
+    ):
+        authorize("containers_proxy_inventory", "connectivity_read", x_api_key, x_user_token, containers=name)
+        devices = container_ops.list_proxy_devices(name)
+        audit_api("containers_proxy_inventory", target=name, details={"count": len(devices)})
+        response.headers["Cache-Control"] = "no-store"
+        return {"devices": devices}
 
     @router.post("/containers/connect/tcp")
     def connect_containers_network(

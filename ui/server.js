@@ -771,6 +771,7 @@ function readCredential(payload) {
     expires_at: readExpiry(credential.expires_at),
     can_list_tokens: credential.can_list_tokens === true,
     can_read_upgrade_history: credential.can_read_upgrade_history === true,
+    can_read_proxy_inventory: credential.can_read_proxy_inventory === true,
     package_inventory: ["containers", "host_and_containers"].includes(credential.package_inventory)
       ? credential.package_inventory : "none",
   };
@@ -1975,6 +1976,16 @@ app.post(
   "/api/system/update-reload",
   asyncHandler(async (req, res) => {
     const payload = await fortressRequestFor(req, "POST", "/system/update-reload", req.body || {});
+    res.json(payload);
+  })
+);
+
+app.get(
+  "/api/containers/:name/proxies",
+  asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const path = `/containers/${encodeURIComponent(req.params.name)}/proxies`;
+    const payload = await fortressRequestFor(req, "GET", path, undefined, { clientResponse: res });
     res.json(payload);
   })
 );

@@ -43,7 +43,7 @@ function jsonResponse(res, payload, status = 200) {
 function startStubApi(port, options = {}) {
   const {
     tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false,
-    containerRecipes = false, containerNetwork = false,
+    containerRecipes = false, containerNetwork = false, proxyInventory = false,
   } = options;
   const upgrades = [];
   const vmQueries = [];
@@ -53,6 +53,8 @@ function startStubApi(port, options = {}) {
   const recipeApplies = [];
   const recipeLabelUpdates = [];
   const networkRequests = [];
+  let proxies = [];
+  let proxyReads = 0;
   let failPreflight = false;
   let failFirewallStatus = false;
   let upgradeEntries = [];
@@ -62,16 +64,28 @@ function startStubApi(port, options = {}) {
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
     const { pathname } = url;
     if (pathname === "/status") {
-      const credential = tokenExpiry || upgradeHistory || packageInventory
+      const credential = tokenExpiry || upgradeHistory || packageInventory || proxyInventory
         ? {
           type: "delegated", expires_at: "2099-01-01T00:00:00Z", can_list_tokens: tokenExpiry,
           can_read_upgrade_history: upgradeHistory && req.headers["x-user-token"] === "test-session",
+          can_read_proxy_inventory: proxyInventory && req.headers["x-user-token"] === "test-session",
           package_inventory: packageInventory ? "containers" : "none",
         }
         : undefined;
-      const names = containerNetwork ? ["alpha", "db"] : packageInventory || containerRecipes ? ["alpha"] : [];
+      const names = containerNetwork ? ["alpha", "db"] : packageInventory || containerRecipes || proxyInventory ? ["alpha"] : [];
       const containers = names.map((name) => ({ name, status: "Running" }));
       jsonResponse(res, { status: "ok", containers, credential });
+      return;
+    }
+    if (proxyInventory && pathname === "/containers/alpha/proxies" && req.method === "GET") {
+      res.setHeader("X-Fortress-Request-ID", `proxy-read-${++proxyReads}`);
+      if (req.headers["x-user-token"] !== "test-session") {
+        jsonResponse(res, { detail: "Proxy inventory permission required" }, 403);
+      } else if (proxies === null) {
+        jsonResponse(res, { detail: "Could not read the LXD instance configuration" }, 502);
+      } else {
+        jsonResponse(res, { devices: proxies });
+      }
       return;
     }
     if (containerNetwork && req.method === "POST" && [
@@ -288,6 +302,7 @@ function startStubApi(port, options = {}) {
       setPreflightFailure: (enabled) => { failPreflight = enabled; },
       setUpgradeEntries: (entries) => { upgradeEntries = entries; },
       setFirewallStatusFailure: () => { failFirewallStatus = true; },
+      setProxies: (devices) => { proxies = devices; },
       setLatestLts: (alias) => { latestLts = alias; },
     }));
     server.on("error", reject);
@@ -415,6 +430,59 @@ test("container Recipes validates and reviews the scoped plan before applying", 
     assert.equal(harness.api.recipeApplies[0].parameters.label, "second-value");
     assert.equal(harness.api.recipeLabelUpdates.length, 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("Network reads configured proxies and recovers after an upstream failure", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ proxyInventory: true });
+  let browser;
+  try {
+    harness.api.setProxies([
+      { name: "markup<em>", source: "instance", bind: "host", listen: "tcp:[::1]:8080", connect: "tcp:127.0.0.1:80" },
+      { name: "profile-socket", source: "profile", bind: "instance", listen: "unix", connect: "udp:127.0.0.1:53" },
+    ]);
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    const section = '[aria-label="Proxy devices"]';
+    const refresh = () => page.locator('[data-action-id="network-proxies-refresh"]').click();
+    const selectNetwork = () => page.evaluate(() => window.selectNode("container:alpha:container-network"));
+    const waitForText = (selector, text) => page.waitForFunction(
+      (query, expected) => document.querySelector(query)?.textContent.includes(expected), {}, selector, text
+    );
+    await page.setViewport({ width: 390, height: 844 });
+    await page.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "domcontentloaded" });
+    await login(page);
+    await selectNetwork();
+    await waitForText(section, "proxy-read-1");
+    const rows = await page.$$eval("[data-proxy-device]", (nodes) => nodes.map((node) => node.textContent));
+    assert.match(rows[0], /markup<em>[\s\S]*Host listener tcp:\[::1\]:8080/);
+    assert.match(rows[1], /Inherited from profile[\s\S]*Container listener Unix socket/);
+    assert.equal(await page.$("[data-proxy-device] em"), null);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    harness.api.setProxies(null);
+    await refresh();
+    await waitForText(`${section} [role="alert"]`, "Could not read the LXD instance configuration");
+    await waitForText(section, "proxy-read-2");
+    assert.equal(await page.$("[data-proxy-device]"), null);
+
+    harness.api.setProxies([]);
+    await refresh();
+    await waitForText(section, "No proxy devices configured.");
+    await waitForText(section, "proxy-read-3");
+
+    await page.evaluate(async () => { await handleLogout(); });
+    assert.equal(await page.$(section), null);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await login(page, "status-only");
+    await selectNetwork();
+    assert.equal(await page.$(section), null);
   } finally {
     await browser?.close();
     harness.proc.kill("SIGTERM");

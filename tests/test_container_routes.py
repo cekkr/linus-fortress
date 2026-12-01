@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import sys
@@ -29,6 +30,7 @@ class ContainerRouteTests(unittest.TestCase):
         previous_audit = container_ops._AUDIT_CALLBACK
         self.addCleanup(container_ops.configure_audit, previous_audit)
         server, module_name = load_server_module(str(temp_dir))
+        self.server = server
         self.addCleanup(sys.modules.pop, module_name, None)
         server.API_USERS_DB = str(temp_dir / "api_users.json")
         server.save_api_users({
@@ -36,6 +38,8 @@ class ContainerRouteTests(unittest.TestCase):
             "token-links": {"permissions": ["connectivity"], "allowed_containers": ["web", "db"]},
             "token-links-scoped": {"permissions": ["connectivity"], "allowed_containers": ["web"]},
             "token-access": {"permissions": ["access_control"], "allowed_containers": ["web"]},
+            "token-proxy-reader": {"permissions": ["read_status", "connectivity_read"], "allowed_containers": ["web"]},
+            "token-proxy-unrestricted": {"permissions": ["connectivity_read"]},
         })
         self.client = stack.enter_context(TestClient(server.app))
         self.run_command = stack.enter_context(mock.patch.object(container_ops, "run_command", return_value=""))
@@ -108,6 +112,53 @@ class ContainerRouteTests(unittest.TestCase):
         rows = self.audit_rows("containers_exec")
         self.assertEqual([status for status, _ in rows], ["success", "error"])
         self.assertNotIn("placeholder-secret", str(rows + self.audit_rows("exec:echo")))
+
+    def test_proxy_inventory_requires_read_permission_and_scope_and_filters_configuration(self):
+        path = "/containers/web/proxies"
+        token = "token-proxy-reader"
+        self.assertEqual(self.request("GET", path, "token-links").status_code, 403)
+        self.assertEqual(self.request("GET", "/containers/db/proxies", token).status_code, 403)
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.request(
+            "GET", "/containers/web%3Fproject%3Dother/proxies", "token-proxy-unrestricted",
+        ).status_code, 400)
+        self.run_command.assert_not_called()
+        local = {
+            "root": {"type": "disk", "source": "/private/host"},
+            "web": {"type": "proxy", "listen": "tcp:[::1]:8080", "connect": "tcp:127.0.0.1:80", "uid": "1000"},
+        }
+        expanded = {**local, "socket": {
+            "type": "proxy", "bind": "instance", "listen": "unix:@abstract", "connect": "unix:/private/host/socket",
+        }}
+        self.run_command.return_value = json.dumps({
+            "type": "container", "devices": local, "expanded_devices": expanded, "config": {"user.data": "private"},
+        })
+        response = self.request("GET", path, token)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.run_command.assert_called_once_with(["lxc", "query", "/1.0/instances/web"])
+        self.assertEqual(response.json(), {"devices": [
+            {"name": "socket", "source": "profile", "bind": "instance", "listen": "unix", "connect": "unix"},
+            {"name": "web", "source": "instance", "bind": "host", "listen": "tcp:[::1]:8080", "connect": "tcp:127.0.0.1:80"},
+        ]})
+        with sqlite3.connect(self.audit_db) as db:
+            row = db.execute(
+                "SELECT target, details FROM command_log WHERE action = ? AND request_id = ?",
+                ("containers_proxy_inventory", response.headers["X-Fortress-Request-ID"]),
+            ).fetchone()
+        self.assertEqual(row[0], "web")
+        self.assertEqual(json.loads(row[1]), {"count": 2})
+
+        self.run_command.return_value = "[]"
+        with mock.patch.object(self.server, "run_command", return_value="[]"):
+            self.assertTrue(self.request("GET", "/status", token).json()["credential"]["can_read_proxy_inventory"])
+        self.assertEqual(self.request("GET", path, token).status_code, 502)
+        self.run_command.return_value = '{"type":"container","devices":{}}'
+        self.assertEqual(self.request("GET", path, token).json(), {"devices": []})
+        self.run_command.return_value = '{"type":"virtual-machine","devices":{}}'
+        self.assertEqual(self.request("GET", path, token).status_code, 404)
+        self.run_command.side_effect = HTTPException(500, "private LXD configuration error")
+        self.assertEqual(self.request("GET", path, token).json(), {"detail": "Could not read the LXD instance configuration"})
 
     def test_connectivity_checks_both_ends_before_applying_proxy(self):
         payload = {"source_container": "web", "target_container": "db", "listen_port": 15432, "target_port": 5432}

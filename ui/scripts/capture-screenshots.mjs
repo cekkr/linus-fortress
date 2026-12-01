@@ -228,6 +228,16 @@ const SHOTS = [
     },
   },
   {
+    id: "container-proxy-inventory",
+    title: "Container Proxy Devices",
+    caption: "Inspect configured listeners and destinations, including devices inherited from LXD profiles.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "container:lamp-shop:container-network");
+      await page.waitForSelector("[data-proxy-device]");
+    },
+  },
+  {
     id: "container-recipes",
     title: "Container Recipes",
     caption: "Scoped recipe catalog, recent health history, and plan review actions.",

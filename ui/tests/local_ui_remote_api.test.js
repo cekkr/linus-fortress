@@ -54,7 +54,7 @@ function startStubApi(port) {
         status: "ok", containers: [],
         credential: {
           type: "delegated", expires_at: statusRequests === 1 ? "2099-01-01T00:00:00Z" : "2099-02-01T00:00:00Z",
-          can_list_tokens: true, token: "unexpected-upstream-secret",
+          can_list_tokens: true, can_read_proxy_inventory: true, token: "unexpected-upstream-secret",
         },
       }));
       return;
@@ -153,6 +153,7 @@ test("local UI + remote API config allows admin bootstrap and delegated session"
     assert.deepEqual(session.payload.credential, {
       type: "delegated", expires_at: "2099-01-01T00:00:00.000Z", can_list_tokens: true,
       can_read_upgrade_history: false,
+      can_read_proxy_inventory: true,
       package_inventory: "none",
     });
     const apps = await fetchJson(`${baseUrl}/api/apps`, { headers });

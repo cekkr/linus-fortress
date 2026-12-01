@@ -32,8 +32,8 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **App card details**: the more-info panel opened from a card title. | **Admin sign-in**: UI admin gate (password policy, lockout, optional TOTP). |
 | ![Containers home with image catalog](docs/screenshots/containers.webp) | <img src="docs/screenshots/mobile-deck.webp" alt="Mobile layout" width="260"> |
 | **Containers**: container handles and the live LXD image catalog. | **Mobile**: the deck at phone width. |
-| ![Review of an SSH access gate before opening it](docs/screenshots/container-access.webp) | |
-| **Access Gates**: open and close SSH or FTP proxy devices for a selected container. | |
+| ![Review of an SSH access gate before opening it](docs/screenshots/container-access.webp) | ![Container Network showing local and profile proxy devices](docs/screenshots/container-proxy-inventory.webp) |
+| **Access Gates**: open and close SSH or FTP proxy devices for a selected container. | **Proxy devices** shows configured listeners and destinations in Container Network. |
 
 </details>
 
@@ -63,7 +63,7 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 ## Authentication
 
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
-- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
+- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_management`, `connectivity_read`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
 - Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire; a record with an unparseable `expires_at` is treated as expired.
 - Status codes: **401** (with `WWW-Authenticate`) = no credential, unknown credential, or expired token — re-authenticate; **403** = authenticated, but the token lacks the permission or the container is outside `allowed_containers`.
@@ -272,7 +272,7 @@ All endpoints require either `X-API-Key` or `X-User-Token`. Typed tokens (`api-k
 #### `GET /status` (permission `read_status`)
 - No body or query params; returns `{status, ram, disk, containers}` strings from `free`, `df`, and `lxc list --format json`.
 - For tokens with a non-empty `allowed_containers`, `containers` only lists in-scope containers (unparseable `lxc` output becomes `"[]"` for scoped tokens).
-- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), token and upgrade history access, and package inventory access. Lizard UI refreshes these fields when syncing the deck.
+- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), token and upgrade history access, package inventory access, and `can_read_proxy_inventory`. Lizard UI refreshes these fields when syncing the deck.
 - Example: `fortress-cli status`
 
 #### `GET /monitoring/resources` (permission `read_status`)
@@ -790,9 +790,16 @@ Body requires `container_name` plus either:
 #### `POST /container/groups`
 - Body requires `container_name` and `group_name`; runs `groupadd -f`.
 
-### Container Connectivity (permission `connectivity`)
+### Container Connectivity
 
 Use a container's **Network** app to expose a port, create or remove a link, or open the HTTPS routing wizard. The port and link wizards start with a loopback host listener, and firewall opening is opt-in for port exposure. The link wizard lists other containers visible to the current token. To remove a link created here, enter the device name shown in the creation result. Keep the request ID to locate the operation in the Fortress audit register.
+
+#### `GET /containers/{name}/proxies` (permission `connectivity_read`)
+
+- Requires scope for the named container. Returns `{ "devices": [...] }` from the current effective LXD configuration. Each entry gives the device name, its configuration source (instance or profile), the listener location (host or instance), and the configured listen and connect endpoints. Unix socket paths are omitted.
+- The container's **Network** app loads the inventory on entry and offers **Refresh proxy devices**. Each read shows its Fortress request ID. From the CLI, run `fortress-cli containers proxies web01`.
+
+The following mutations require `connectivity`.
 
 #### `POST /containers/connect/tcp`
 - Body:

@@ -50,7 +50,7 @@ paths:
                   credential:
                     type: object
                     description: Metadata for the credential used on this request.
-                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, package_inventory]
+                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, can_read_proxy_inventory, package_inventory]
                     properties:
                       type:
                         type: string
@@ -65,6 +65,9 @@ paths:
                       can_read_upgrade_history:
                         type: boolean
                         description: Whether the credential can read host-wide system upgrade history.
+                      can_read_proxy_inventory:
+                        type: boolean
+                        description: Whether the credential has connectivity_read. Container scope still applies.
                       package_inventory:
                         type: string
                         enum: [none, containers, host_and_containers]
@@ -1393,6 +1396,53 @@ paths:
                     type: boolean
                   label_value:
                     type: string
+  /containers/{name}/proxies:
+    get:
+      summary: List configured LXD proxy devices on a container
+      description: Requires connectivity_read and scope for the container. Reads the effective configuration, including inherited devices. Unix socket paths are omitted.
+      tags: [Connectivity]
+      parameters:
+        - in: path
+          name: name
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z][A-Za-z0-9-]{0,62}$'
+      responses:
+        "200":
+          description: Effective proxy inventory, ordered by device name
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, source, bind, listen, connect]
+                      properties:
+                        name:
+                          type: string
+                        source:
+                          type: string
+                          enum: [instance, profile]
+                        bind:
+                          type: string
+                          enum: [host, instance]
+                        listen:
+                          type: string
+                          description: Configured TCP or UDP listener, unix for a Unix socket, or an empty string when unavailable.
+                        connect:
+                          type: string
+                          description: Configured TCP or UDP destination, unix for a Unix socket, or an empty string when unavailable.
+        "400":
+          description: Invalid container name
+        "404":
+          description: Named LXD instance is not a container
+        "502":
+          description: Unable to read or parse the LXD configuration
   /containers/connect/tcp:
     post:
       summary: Create a host listener backed by an LXD proxy device

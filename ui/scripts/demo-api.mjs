@@ -230,9 +230,15 @@ export function startDemoApi(port, options = {}) {
       status: "ok", containers: data.containers,
       credential: {
         type: "delegated", expires_at: "2026-12-11T09:30:00Z", can_list_tokens: true, can_read_upgrade_history: true,
-        package_inventory: "host_and_containers",
+        package_inventory: "host_and_containers", can_read_proxy_inventory: true,
       },
     });
+    if (method === "GET" && /^\/containers\/[^/]+\/proxies$/.test(p)) {
+      return jsonResponse(res, { devices: p === "/containers/lamp-shop/proxies" ? [
+        { name: "http-8080", source: "instance", bind: "host", listen: "tcp:127.0.0.1:8080", connect: "tcp:127.0.0.1:80" },
+        { name: "ssh-2222", source: "profile", bind: "host", listen: "tcp:127.0.0.1:2222", connect: "tcp:127.0.0.1:22" },
+      ] : [] });
+    }
     if (p === "/packages/installed" && method === "GET") {
       const packages = [
         { name: "bash", version: "5.2.15-2", architecture: "amd64" },

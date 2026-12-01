@@ -16,6 +16,7 @@ const state = {
   containerSnapshotLoading: new Set(),
   containerBackups: new Map(),
   networkReceipts: new Map(),
+  proxyInventory: null,
   packageInventories: new Map(),
   siteDetails: new Map(),
   siteDetailsLoading: new Set(),
@@ -2496,6 +2497,7 @@ function renderAppHome(node) {
       ${renderPackageInventory(node)}
       ${node?.id.endsWith(":container-recipes") ? renderContainerRecipeActivity(node.context.container) : ""}
       ${isContainerNetworkNode(node) ? renderContainerNetworkReceipt(state.networkReceipts.get(node.id)) : ""}
+      ${renderProxyInventory(node)}
       ${node?.id.endsWith(":container-packages") || isContainerNetworkNode(node) ? "" : `<section class="app-home-section">
         <div class="app-home-section-title">${escapeHtml(model.itemsTitle || "Latest Signals")}</div>
         ${itemsMarkup}
@@ -2516,6 +2518,35 @@ function renderContainerNetworkReceipt(receipt) {
       ${receipt.devices.length ? `<div class="catalog-item-code">Device <code>${escapeHtml(receipt.devices.join(", "))}</code></div>` : ""}
       ${receipt.requestId ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(receipt.requestId)}</code></div>` : ""}
     </div>
+  </section>`;
+}
+
+function proxyInventoryTarget(node) {
+  return state.auth.credential?.can_read_proxy_inventory && node?.id.endsWith(":container-network")
+    ? node.context.container : null;
+}
+
+function renderProxyInventory(node) {
+  const target = proxyInventoryTarget(node);
+  if (!target) return "";
+  const view = state.proxyInventory?.target === target ? state.proxyInventory : null;
+  const devices = view?.data?.devices || [];
+  const endpointLabel = (value) => value === "unix" ? "Unix socket" : value || "Unavailable";
+  return `<section class="app-home-section" aria-label="Proxy devices" aria-busy="${Boolean(view?.loading)}">
+    <div class="app-home-section-title">Configured proxy devices</div>
+    <button class="action ghost" type="button" data-action-id="network-proxies-refresh" ${view?.loading ? "disabled" : ""}>
+      ${view?.loading ? "Refreshing…" : "Refresh proxy devices"}
+    </button>
+    ${view?.loading ? '<div class="event-item" role="status">Reading LXD proxy devices…</div>' : ""}
+    ${view?.error ? `<div class="event-item error" role="alert">${escapeHtml(view.error)}</div>` : ""}
+    ${view?.data && !devices.length ? '<div class="event-item">No proxy devices configured.</div>' : ""}
+    ${devices.map((device) => `<div class="event-item" data-proxy-device>
+      <strong>${escapeHtml(device.name)}</strong>
+      <div>${device.source === "profile" ? "Inherited from profile" : "Configured on container"}</div>
+      <div class="catalog-item-code">${device.bind === "instance" ? "Container" : "Host"} listener <code>${escapeHtml(endpointLabel(device.listen))}</code></div>
+      <div class="catalog-item-code">Destination <code>${escapeHtml(endpointLabel(device.connect))}</code></div>
+    </div>`).join("")}
+    ${view?.requestId ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(view.requestId)}</code></div>` : ""}
   </section>`;
 }
 
@@ -6015,7 +6046,7 @@ async function hydrateNode(id) {
       await loadContainerBackups(node.context?.container);
     } else if (nodeId && nodeId.startsWith("container:")) {
       const name = nodeId.split(":")[1];
-      await loadContainerSnapshots(name);
+      await Promise.all([loadContainerSnapshots(name), loadProxyInventory(proxyInventoryTarget(node))]);
     }
   } catch (err) {
     // Errors already logged.
@@ -7262,6 +7293,7 @@ function setAuthState(payload) {
   state.auth.mode = payload && payload.mode ? payload.mode : "none";
   state.auth.session = Boolean(payload && payload.session);
   state.auth.credential = payload?.credential || null;
+  if (!state.auth.credential?.can_read_proxy_inventory) clearProxyInventory();
   if (!state.auth.active || state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
   if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
   if (!state.auth.active) {
@@ -7505,11 +7537,36 @@ async function handleLogout() {
 
 function clearContainerNetwork() {
   state.networkReceipts.clear();
+  clearProxyInventory();
   if (state.wizard.mode === "network") {
     closeWizardState();
     renderWizard();
   }
   if (isContainerNetworkNode(getNode(state.selectedId))) refreshSelectedLeafHome();
+}
+
+function clearProxyInventory() {
+  if (!state.proxyInventory) return;
+  state.proxyInventory = null;
+  if (state.selectedId?.endsWith(":container-network")) refreshSelectedLeafHome();
+}
+
+async function loadProxyInventory(target) {
+  if (!target || !state.auth.active || !state.auth.credential?.can_read_proxy_inventory) return;
+  const view = { target, loading: true };
+  state.proxyInventory = view;
+  const isSelected = () => proxyInventoryTarget(getNode(state.selectedId)) === target;
+  if (isSelected()) refreshSelectedLeafHome();
+  try {
+    view.data = await apiRequest(`/api/containers/${encodeURIComponent(target)}/proxies`, { withRequestId: true });
+    view.requestId = view.data.requestId;
+  } catch (err) {
+    view.error = err.message || "Could not read proxy devices.";
+    view.requestId = err.requestId;
+  } finally {
+    view.loading = false;
+    if (state.proxyInventory === view && isSelected()) refreshSelectedLeafHome();
+  }
 }
 
 async function ensureRecipe(recipe) {
@@ -8853,6 +8910,11 @@ async function handleAction(actionId, node, params = {}) {
     return;
   }
 
+  if (actionId === "network-proxies-refresh") {
+    await loadProxyInventory(proxyInventoryTarget(node));
+    return;
+  }
+
   if (actionId === "packages-inventory-page") {
     const target = packageInventoryTarget(node);
     const view = state.packageInventories.get(target);
@@ -9461,6 +9523,7 @@ async function handleWizardAction(action, payload = {}) {
         logEvent("success", message);
         closeWizardState();
         refreshSelectedLeafHome();
+        void loadProxyInventory(proxyInventoryTarget(getNode(state.selectedId)));
       } else if (state.wizard.mode === "firewall") {
         const fw = state.wizard.firewall;
         const port = Number.parseInt(fw.port, 10);
@@ -9776,6 +9839,9 @@ async function loadGraph(options = {}) {
     state.auth.credential = response.credential || null;
     if (state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
     const visibleContainers = new Set(state.containers.map((container) => container.name));
+    if (!state.auth.credential?.can_read_proxy_inventory || !visibleContainers.has(state.proxyInventory?.target)) {
+      clearProxyInventory();
+    }
     for (const target of state.packageInventories.keys()) {
       if (target && !visibleContainers.has(target)) state.packageInventories.delete(target);
     }
@@ -9791,7 +9857,8 @@ async function loadGraph(options = {}) {
     state.selectedId = state.rootId;
   }
   renderAll();
-  if (["containers", "routing", "recipes", "hosts", "monitoring", "firewall", "vms"].includes(state.selectedId)) {
+  if (["containers", "routing", "recipes", "hosts", "monitoring", "firewall", "vms"].includes(state.selectedId)
+      || proxyInventoryTarget(getNode(state.selectedId))) {
     await hydrateNode(state.selectedId);
   }
   startImageCatalogRefreshLoop();

@@ -51,6 +51,7 @@ from fortress.backups import (
 )
 from fortress.api.containers import build_container_router
 from fortress.containers import (
+    CONTAINER_NAME_PATTERN,
     SENSITIVE_KEYWORDS,
     configure_audit,
     detect_package_manager,
@@ -1002,6 +1003,7 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
             "can_list_tokens": "*" in permissions or "api_user_admin" in permissions,
             "can_read_upgrade_history": has_permission(auth_context, "upgrade_history_read")
             and not auth_context.get("allowed_containers"),
+            "can_read_proxy_inventory": has_permission(auth_context, "connectivity_read"),
             "package_inventory": package_inventory,
         },
     }
@@ -4556,8 +4558,6 @@ def migration_ledger(x_api_key: Optional[str] = Header(default=None), x_user_tok
 
 # --- ENCRYPTED BACKUP SYSTEM ---
 
-# LXD instance names: start with a letter, then letters/digits/hyphens (max 63 chars).
-CONTAINER_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,62}$")
 BACKUP_FILENAME_PATTERN = re.compile(
     r"(?P<container>[A-Za-z][A-Za-z0-9-]{0,62})_(?P<timestamp>[0-9]{8}_[0-9]{6})"
     r"(?:-[0-9a-f]{32})?\.tar\.gz\.enc"
