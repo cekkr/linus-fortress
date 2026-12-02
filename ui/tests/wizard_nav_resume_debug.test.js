@@ -43,7 +43,7 @@ function jsonResponse(res, payload, status = 200) {
 function startStubApi(port, options = {}) {
   const {
     tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false,
-    containerRecipes = false, containerNetwork = false, proxyInventory = false, containerAccounts = false,
+    containerRecipes = false, containerNetwork = false, proxyInventory = false, containerAccounts = false, sharedMounts = false,
   } = options;
   const upgrades = [];
   const vmQueries = [];
@@ -54,6 +54,9 @@ function startStubApi(port, options = {}) {
   const recipeLabelUpdates = [];
   const networkRequests = [];
   const accountRequests = [];
+  const mountRequests = [];
+  const mounts = new Map();
+  let mountReads = 0;
   let proxies = [];
   let proxyReads = 0;
   let failPreflight = false;
@@ -65,19 +68,22 @@ function startStubApi(port, options = {}) {
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
     const { pathname } = url;
     if (pathname === "/status") {
-      const credential = tokenExpiry || upgradeHistory || packageInventory || proxyInventory || containerAccounts
+      const credential = tokenExpiry || upgradeHistory || packageInventory || proxyInventory || containerAccounts || sharedMounts
         ? {
           type: "delegated", expires_at: "2099-01-01T00:00:00Z", can_list_tokens: tokenExpiry,
           can_read_upgrade_history: upgradeHistory && req.headers["x-user-token"] === "test-session",
           can_read_proxy_inventory: proxyInventory && req.headers["x-user-token"] === "test-session",
           can_read_container_accounts: containerAccounts,
           can_manage_container_accounts: containerAccounts && req.headers["x-user-token"] === "test-session",
+          can_read_shared_mounts: sharedMounts,
+          can_manage_shared_mounts: sharedMounts && req.headers["x-user-token"] === "test-session",
           package_inventory: packageInventory ? "containers" : "none",
         }
         : undefined;
-      const names = containerNetwork ? ["alpha", "db"] :
+      const names = containerNetwork || sharedMounts ? ["alpha", "db"] :
         packageInventory || containerRecipes || proxyInventory || containerAccounts ? ["alpha"] : [];
       const containers = names.map((name) => ({ name, status: "Running" }));
+      if (sharedMounts) containers.push({ name: "lxd-vm", status: "Running", type: "virtual-machine" });
       jsonResponse(res, { status: "ok", containers, credential });
       return;
     }
@@ -109,6 +115,31 @@ function startStubApi(port, options = {}) {
         jsonResponse(res, { detail: "Could not read the LXD instance configuration" }, 502);
       } else {
         jsonResponse(res, { devices: proxies });
+      }
+      return;
+    }
+    if (sharedMounts && pathname === "/containers/alpha/mounts" && req.method === "GET") {
+      res.setHeader("X-Fortress-Request-ID", `mount-read-${++mountReads}`);
+      jsonResponse(res, { container: "alpha", mounts: Array.from(mounts.values()) });
+      return;
+    }
+    if (sharedMounts && req.method === "POST" && ["/containers/connect/share", "/containers/connect/share/remove"].includes(pathname)) {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      mountRequests.push({ pathname, body });
+      res.setHeader("X-Fortress-Request-ID", `mount-change-${mountRequests.length}`);
+      if (pathname.endsWith("/remove")) {
+        if (mountRequests.length === 2) {
+          jsonResponse(res, { detail: "Could not detach the shared mount" }, 500);
+        } else {
+          mounts.delete(body.share_name);
+          jsonResponse(res, { message: "Share detached" });
+        }
+      } else {
+        const attachments = body.containers.map((container) => ({ container, device_name: `${body.share_name}-${container}` }));
+        mounts.set(body.share_name, { share_name: body.share_name, mount_path: body.mount_path, device_name: attachments[0].device_name });
+        jsonResponse(res, { message: "Share attached", attachments });
       }
       return;
     }
@@ -322,6 +353,7 @@ function startStubApi(port, options = {}) {
       recipeLabelUpdates,
       networkRequests,
       accountRequests,
+      mountRequests,
       vmQueries,
       vmSnapshotRequests,
       setPreflightFailure: (enabled) => { failPreflight = enabled; },
@@ -575,6 +607,82 @@ test("Network reads configured proxies and recovers after an upstream failure", 
     await page.reload({ waitUntil: "domcontentloaded" });
     await login(page, "status-only");
     await selectNetwork();
+    assert.equal(await page.$(section), null);
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("Network reviews shared mounts, refreshes inventory, and reports detach failures", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ sharedMounts: true });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    const base = `http://127.0.0.1:${harness.uiPort}`;
+    const section = '[aria-label="Managed shared mounts"]';
+    const next = () => page.locator('#wizard [data-wizard-action="next"]').click();
+    const selectNetwork = (view) => view.evaluate(() => window.selectNode("container:alpha:container-network"));
+    const waitForText = (view, selector, text) => view.waitForFunction(
+      (query, expected) => document.querySelector(query)?.textContent.includes(expected), {}, selector, text
+    );
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    await login(page);
+    await selectNetwork(page);
+    await waitForText(page, section, "No managed shared mounts");
+    await page.locator(`${section} [data-action-id="mount-attach"]`).click();
+    assert.deepEqual(await page.$$eval("#wiz-net-share_peers option", (options) => options.map(({ value }) => value)), ["db"]);
+    await page.locator("#wiz-net-share_name").fill("code");
+    await page.locator("#wiz-net-mount_path").fill("/mnt/../etc");
+    await next();
+    assert.equal(await wizardStep(page), 1);
+    await page.locator("#wiz-net-mount_path").fill("/srv/code<em>");
+    await page.select("#wiz-net-share_peers", "db");
+    await next();
+    assert.equal(await wizardStep(page), 2);
+    await waitForText(page, "#wizard", "alpha, db");
+    assert.equal(harness.api.mountRequests.length, 0);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("lizard.wizard-progress.v1")), null);
+    await next();
+    await waitForText(page, "[data-network-receipt]", "mount-change-1");
+    await waitForText(page, "[data-shared-mount]", "/srv/code<em>");
+    assert.equal(await page.$("[data-shared-mount] em"), null);
+    await page.locator(`${section} [data-action-id="mount-refresh"]`).click();
+    await waitForText(page, section, "mount-read-3");
+
+    const reader = await browser.createBrowserContext();
+    const readerPage = await reader.newPage();
+    await readerPage.goto(base, { waitUntil: "domcontentloaded" });
+    await login(readerPage, "read-only");
+    await selectNetwork(readerPage);
+    await waitForText(readerPage, "[data-shared-mount]", "code");
+    assert.equal(await readerPage.$(`${section} [data-action-id="mount-attach"], ${section} [data-action-id="mount-detach"]`), null);
+    await reader.close();
+
+    await page.setViewport({ width: 390, height: 844 });
+    await page.locator('[data-shared-mount] [data-action-id="mount-detach"]').click();
+    assert.equal(await page.$eval("#wiz-net-share_name", (input) => input.value), "code");
+    await next();
+    await waitForText(page, "#wizard", "Retained on the host");
+    assert.equal(harness.api.mountRequests.length, 1);
+    await next();
+    await waitForText(page, "#wizard", "mount-change-2");
+    assert.equal(await wizardStep(page), 2);
+    await next();
+    await waitForText(page, "[data-network-receipt]", "mount-change-3");
+    await waitForText(page, section, "No managed shared mounts");
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    assert.deepEqual(harness.api.mountRequests, [
+      { pathname: "/containers/connect/share", body: { share_name: "code", containers: ["alpha", "db"], mount_path: "/srv/code<em>" } },
+      { pathname: "/containers/connect/share/remove", body: { share_name: "code", containers: ["alpha"] } },
+      { pathname: "/containers/connect/share/remove", body: { share_name: "code", containers: ["alpha"] } },
+    ]);
+    await page.evaluate(() => handleLogout());
     assert.equal(await page.$(section), null);
   } finally {
     await browser?.close();

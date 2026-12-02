@@ -34,6 +34,8 @@ class ContainerRouteTests(unittest.TestCase):
         self.addCleanup(sys.modules.pop, module_name, None)
         server.API_USERS_DB = str(temp_dir / "api_users.json")
         server.CONTAINER_ACCOUNT_LOCKS_DIR = str(temp_dir / "account-locks")
+        self.shares = temp_dir / "shares"
+        server.SHARED_STORAGE_DIR = str(self.shares)
         server.save_api_users({
             "token-operator": {"permissions": ["manage_containers"], "allowed_containers": ["web"]},
             "token-links": {"permissions": ["connectivity"], "allowed_containers": ["web", "db"]},
@@ -41,6 +43,9 @@ class ContainerRouteTests(unittest.TestCase):
             "token-access": {"permissions": ["access_control"], "allowed_containers": ["web"]},
             "token-proxy-reader": {"permissions": ["read_status", "connectivity_read"], "allowed_containers": ["web"]},
             "token-proxy-unrestricted": {"permissions": ["connectivity_read"]},
+            "token-mount-reader": {"permissions": ["read_status", "shared_mount_read"], "allowed_containers": ["web"]},
+            "token-mount-manager": {"permissions": ["read_status", "connectivity"]},
+            "token-mount-trusted": {"permissions": ["connectivity", "shared_mount_host_path"]},
             "token-account-manager": {"permissions": ["user_management"], "allowed_containers": ["web"]},
             "token-account-reader": {"permissions": ["user_inventory_read"], "allowed_containers": ["web"]},
             "token-reserved-containers": {"permissions": ["manage_containers"], "allowed_containers": ["users", "groups"]},
@@ -163,6 +168,114 @@ class ContainerRouteTests(unittest.TestCase):
         self.assertEqual(self.request("GET", path, token).status_code, 404)
         self.run_command.side_effect = HTTPException(500, "private LXD configuration error")
         self.assertEqual(self.request("GET", path, token).json(), {"detail": "Could not read the LXD instance configuration"})
+
+    def test_shared_mount_inventory_and_permissions(self):
+        create = "/containers/connect/share"
+        payload = {"share_name": "code", "containers": ["web"]}
+        reader, manager = "token-mount-reader", "token-mount-manager"
+        self.assertEqual(self.request("GET", "/containers/web/mounts", manager).status_code, 403)
+        self.assertEqual(self.request("GET", "/containers/db/mounts", reader).status_code, 403)
+        self.assertEqual(self.request("POST", create, "token-links", json=payload).status_code, 403)
+        self.assertEqual(self.request("POST", create, manager, json={**payload, "source_path": "/host/project"}).status_code, 403)
+        self.assertEqual(self.request("POST", create + "/remove", manager, json={**payload, "allow_host_path": True}).status_code, 403)
+        self.run_command.assert_not_called()
+        self.assertFalse(self.shares.exists())
+
+        managed = {"type": "disk", "path": "/srv/code", "source": str(self.shares / "code")}
+        disks = {
+            "code-web": managed,
+            "custom-web": {"type": "disk", "path": "/mnt/custom", "source": "/host/project"},
+            "pool-web": {**managed, "source": str(self.shares / "pool"), "pool": "default"},
+        }
+        self.run_command.return_value = json.dumps({
+            "type": "container", "devices": disks, "expanded_devices": {
+                **disks, "inherited-web": {**managed, "source": str(self.shares / "inherited")},
+            },
+        })
+        response = self.request("GET", "/containers/web/mounts", reader)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.json(), {"container": "web", "mounts": [
+            {"share_name": "code", "device_name": "code-web", "mount_path": "/srv/code"},
+        ]})
+        self.assertEqual(self.request("POST", create + "/remove", manager, json={
+            **payload, "share_name": "custom",
+        }).status_code, 404)
+        self.assertEqual(self.request("POST", create + "/remove", "token-mount-trusted", json={
+            **payload, "share_name": "custom", "allow_host_path": True,
+        }).status_code, 200)
+        self.run_command.assert_called_with(["lxc", "config", "device", "remove", "web", "custom-web"])
+        with mock.patch.object(self.server, "run_command", return_value="[]"):
+            reader_access = self.request("GET", "/status", reader).json()["credential"]
+            manager_access = self.request("GET", "/status", manager).json()["credential"]
+        self.assertTrue(reader_access["can_read_shared_mounts"])
+        self.assertFalse(reader_access["can_manage_shared_mounts"])
+        self.assertFalse(manager_access["can_read_shared_mounts"])
+        self.assertTrue(manager_access["can_manage_shared_mounts"])
+
+    def test_shared_mount_preflights_targets_and_rejects_unsafe_paths(self):
+        path = "/containers/connect/share"
+        token = "token-mount-manager"
+        payload = {"share_name": "code", "containers": ["web", "db"], "mount_path": "/mnt/code"}
+        for invalid in (
+            {"share_name": "../code"}, {"containers": []}, {"containers": ["web", "web"]},
+            {"containers": ["remote:web"]}, {"mount_path": "/"}, {"mount_path": "/mnt/../etc"},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.request("POST", path, token, json={**payload, **invalid}).status_code, 400)
+        self.run_command.assert_not_called()
+        self.run_command.side_effect = [
+            '{"type":"container","devices":{}}',
+            '{"type":"container","devices":{},"expanded_devices":{"from-profile":{"type":"disk","path":"/mnt/code"}}}',
+        ]
+        self.assertEqual(self.request("POST", path, token, json=payload).status_code, 409)
+        self.assertFalse(self.shares.exists())
+        self.assertTrue(all(call.args[0][1] == "query" for call in self.run_command.call_args_list))
+
+        self.shares.mkdir()
+        (self.shares / "code").symlink_to(self.shares.parent, target_is_directory=True)
+        self.run_command.side_effect = None
+        self.run_command.return_value = '{"type":"container","devices":{}}'
+        self.assertEqual(self.request("POST", path, token, json=payload).status_code, 409)
+
+    def test_shared_mount_changes_roll_back_and_detach_preserves_data(self):
+        path = "/containers/connect/share"
+        token = "token-mount-manager"
+        payload = {"share_name": "code", "containers": ["web", "db"], "mount_path": "/mnt/code"}
+        empty = '{"type":"container","devices":{}}'
+        failure = HTTPException(500, "private host path from LXD")
+        self.run_command.side_effect = [empty, empty, "", failure, ""]
+        response = self.request("POST", path, token, json=payload)
+        self.assertEqual(response.status_code, 500, response.text)
+        self.assertNotIn("private host path", response.text)
+        self.run_command.assert_called_with(["lxc", "config", "device", "remove", "web", "code-web"])
+        self.assertFalse((self.shares / "code").exists())
+
+        self.run_command.side_effect = [empty, empty, "", ""]
+        response = self.request("POST", path, token, json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["attachments"], [
+            {"container": "web", "device_name": "code-web"}, {"container": "db", "device_name": "code-db"},
+        ])
+        marker = self.shares / "code" / "marker"
+        marker.write_text("shared data", encoding="utf-8")
+        disk = {"type": "disk", "path": "/mnt/code", "source": str(marker.parent), "readonly": "true"}
+        web, db = (json.dumps({"type": "container", "devices": {f"code-{name}": disk}}) for name in ("web", "db"))
+        self.run_command.side_effect = [web, db, "", failure, ""]
+        response = self.request("POST", path + "/remove", token, json=payload)
+        self.assertEqual(response.status_code, 500, response.text)
+        self.run_command.assert_called_with([
+            "lxc", "config", "device", "add", "--", "web", "code-web", "disk",
+            "path=/mnt/code", f"source={marker.parent}", "readonly=true",
+        ])
+        self.run_command.side_effect = [web, db, "", ""]
+        self.assertEqual(self.request("POST", path + "/remove", token, json=payload).status_code, 200)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "shared data")
+        for action in ("containers_connect_share", "containers_disconnect_share"):
+            rows = self.audit_rows(action)
+            self.assertEqual([status for status, _ in rows], ["error", "success"])
+            self.assertNotIn("private host path", str(rows))
+            self.assertNotIn(str(marker.parent), str(rows))
 
     def test_account_inventory_is_read_only_scoped_and_omits_password_fields(self):
         path = "/containers/web/accounts"

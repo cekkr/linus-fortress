@@ -17,6 +17,7 @@ const state = {
   containerBackups: new Map(),
   networkReceipts: new Map(),
   proxyInventory: null,
+  sharedMounts: null,
   accountInventory: null,
   accountReceipt: null,
   packageInventories: new Map(),
@@ -447,7 +448,11 @@ const CONTAINER_NETWORK_ACTIONS = {
   "network-expose": { label: "Expose Port", path: "/containers/expose" },
   "network-link-create": { label: "Create Link", path: "/containers/connect/tcp" },
   "network-link-remove": { label: "Remove Link", path: "/containers/connect/tcp/remove" },
+  "mount-attach": { label: "Attach Shared Mount", submitLabel: "Attach Mount", path: "/containers/connect/share" },
+  "mount-detach": { label: "Detach Shared Mount", submitLabel: "Detach Mount", path: "/containers/connect/share/remove" },
 };
+
+const SHARE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
 
 const CONTAINER_ACCOUNT_ACTIONS = {
   "account-user-create": { label: "Create User", path: "/container/users/create", method: "POST" },
@@ -791,6 +796,7 @@ function buildWizardProgressSnapshot() {
   if (!wizard.active || !wizard.mode || !WIZARD_MODE_GROUPS[wizard.mode]) {
     return null;
   }
+  if (wizard.mode === "network" && wizard.network.action.startsWith("mount-")) return null;
   const groupKey = WIZARD_MODE_GROUPS[wizard.mode];
   return {
     version: 1,
@@ -852,6 +858,7 @@ function normalizeWizardProgressSnapshot(raw, now = Date.now()) {
   const step = clamp(raw.step);
   const maxStep = Math.max(step, clamp(raw.maxStep));
   const fields = pickPersistableWizardFields(mode, raw.fields);
+  if (mode === "network" && String(fields.action).startsWith("mount-")) return null;
   let container = typeof raw.container === "string" && raw.container ? raw.container : null;
   let selectedId = typeof raw.selectedId === "string" && raw.selectedId ? raw.selectedId : null;
   if (mode === "network" && !fields.action && typeof fields.container_name === "string" && fields.container_name) {
@@ -1320,6 +1327,9 @@ function resetNetworkWizard(containerName, { networkAction, networkService = "ss
     target_container: "",
     device_name: "",
     open_firewall: false,
+    share_name: "",
+    mount_path: "/mnt/share",
+    share_peers: [],
   };
   state.wizard.context.container = containerName || null;
 }
@@ -2519,6 +2529,7 @@ function renderAppHome(node) {
       ${node?.id.endsWith(":container-recipes") ? renderContainerRecipeActivity(node.context.container) : ""}
       ${isContainerNetworkNode(node) ? renderContainerNetworkReceipt(state.networkReceipts.get(node.id)) : ""}
       ${renderProxyInventory(node)}
+      ${renderSharedMounts(node)}
       ${isContainerAccountsNode(node) ? renderContainerAccounts(node) : ""}
       ${node?.id.endsWith(":container-packages") || isContainerNetworkNode(node) || isContainerAccountsNode(node) ? "" : `<section class="app-home-section">
         <div class="app-home-section-title">${escapeHtml(model.itemsTitle || "Latest Signals")}</div>
@@ -2603,6 +2614,40 @@ function renderProxyInventory(node) {
       <div class="catalog-item-code">Destination <code>${escapeHtml(endpointLabel(device.connect))}</code></div>
     </div>`).join("")}
     ${view?.requestId ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(view.requestId)}</code></div>` : ""}
+  </section>`;
+}
+
+function isSharedMountNode(node) {
+  return node?.id.endsWith(":container-network") && state.containerIndex.get(node.context.container)?.type === "container";
+}
+
+function sharedMountTarget(node) {
+  return state.auth.credential?.can_read_shared_mounts && isSharedMountNode(node) ? node.context.container : null;
+}
+
+function renderSharedMounts(node) {
+  if (!isSharedMountNode(node)) return "";
+  const { can_read_shared_mounts: canRead, can_manage_shared_mounts: canManage } = state.auth.credential || {};
+  if (!canRead && !canManage) return "";
+  const view = state.sharedMounts?.target === node.context.container ? state.sharedMounts : null;
+  const attach = { id: "mount-attach", label: "Attach shared mount", variant: "ghost" };
+  const detach = { id: "mount-detach", label: "Detach shared mount", variant: "danger" };
+  return `<section class="app-home-section" aria-label="Managed shared mounts" aria-busy="${Boolean(view?.loading)}">
+    <div class="app-home-section-title">Managed shared mounts</div>
+    <div class="app-home-actions">
+      ${canManage ? renderHomeActionButtons(canRead ? [attach] : [attach, detach], node.id) : ""}
+      ${canRead ? `<button class="action ghost" type="button" data-action-id="mount-refresh" ${view?.loading ? "disabled" : ""}>
+        ${view?.loading ? "Reading mounts…" : "Refresh mounts"}
+      </button>` : ""}
+    </div>
+    ${canRead && view?.error ? `<div class="event-item error" role="alert">${escapeHtml(view.error)}</div>` : ""}
+    ${canRead && view?.data ? view.data.mounts.map((mount) => `<div class="event-item" data-shared-mount>
+      <strong>${escapeHtml(mount.share_name)}</strong>
+      <div class="catalog-item-code"><code>${escapeHtml(mount.mount_path)}</code> · ${escapeHtml(mount.device_name)}</div>
+      ${canManage ? `<div class="card-actions"><button type="button" class="action danger ghost mini"
+        data-action-id="mount-detach" data-share-name="${escapeHtml(mount.share_name)}">Detach</button></div>` : ""}
+    </div>`).join("") || '<div class="event-item">No managed shared mounts.</div>' : ""}
+    ${canRead && view?.requestId ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(view.requestId)}</code></div>` : ""}
   </section>`;
 }
 
@@ -4590,6 +4635,34 @@ function buildContainerNetworkRequest() {
   const facts = [["Container", container]];
   const body = { container_name: container };
 
+  if (net.action.startsWith("mount-")) {
+    if (!state.auth.credential?.can_manage_shared_mounts) throw new Error("Shared mount management is unavailable.");
+    const shareName = net.share_name.trim();
+    if (!SHARE_NAME_PATTERN.test(shareName)) {
+      throw new Error("Enter a share name of up to 63 letters, digits, hyphens, or underscores, starting with a letter or digit.");
+    }
+    if (net.action === "mount-detach") {
+      facts.push(["Share", shareName], ["Stored files", "Retained on the host"]);
+      return { path, body: { share_name: shareName, containers: [container] }, facts };
+    }
+
+    const mountPath = net.mount_path.trim();
+    const segments = mountPath.split("/").slice(1);
+    if (!mountPath.startsWith("/") || segments.some((part) => !part || part === "." || part === "..") ||
+      /[\x00-\x1f\x7f]/.test(mountPath)) {
+      throw new Error("Use a normalized absolute mount path below /.");
+    }
+    const containers = [container, ...net.share_peers];
+    if (containers.length > 50 || containers.some((name) => state.containerIndex.get(name)?.type !== "container")) {
+      throw new Error("Choose up to 50 available containers.");
+    }
+    return {
+      path,
+      body: { share_name: shareName, containers, mount_path: mountPath },
+      facts: [["Share", shareName], ["Containers", containers.join(", ")], ["Mount path", mountPath]],
+    };
+  }
+
   if (net.action === "network-link-remove") {
     const deviceName = net.device_name.trim();
     if (!/^link-[a-z0-9-]+-\d+$/i.test(deviceName)) {
@@ -4662,6 +4735,21 @@ function renderContainerNetworkFields(net, container) {
         ${numeric ? 'inputmode="numeric"' : ""} value="${escapeHtml(net[name])}" placeholder="${placeholder}" />
     </div>
   `;
+  if (net.action === "mount-detach") return field("share_name", "Share name");
+  if (net.action === "mount-attach") {
+    const peers = state.containers.filter(({ name, type }) => name !== container && type === "container");
+    return `
+      ${field("share_name", "Share name", "project-data")}
+      ${field("mount_path", "Mount path in each container")}
+      <p>Use a dedicated directory. LXD can hide existing contents or replace a file at this path.</p>
+      ${peers.length ? `<div class="wizard-field">
+        <label for="wiz-net-share_peers">Additional containers (optional)</label>
+        <select id="wiz-net-share_peers" name="share_peers" data-wizard-group="network" multiple size="${Math.min(peers.length + 1, 5)}">
+          ${peers.map(({ name }) => `<option value="${escapeHtml(name)}" ${net.share_peers.includes(name) ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
+        </select>
+      </div>` : ""}
+    `;
+  }
   if (net.action === "network-link-remove") {
     return field("device_name", "Link device name", "link-db01-15432");
   }
@@ -5429,7 +5517,8 @@ function renderWizard() {
       bodyMarkup = `<div><strong>Container</strong> ${escapeHtml(container || "")}</div>
         ${renderContainerNetworkFields(network, container)}`;
     } else {
-      nextLabel = wizard.busy ? "Submitting…" : CONTAINER_NETWORK_ACTIONS[network.action].label;
+      const { label, submitLabel = label } = CONTAINER_NETWORK_ACTIONS[network.action];
+      nextLabel = wizard.busy ? "Submitting…" : submitLabel;
       try {
         const { facts } = buildContainerNetworkRequest();
         bodyMarkup = `<div class="preview-meta">${facts.map(([label, value]) =>
@@ -6174,7 +6263,11 @@ async function hydrateNode(id) {
       await loadAccountInventory(node.context.container);
     } else if (nodeId && nodeId.startsWith("container:")) {
       const name = nodeId.split(":")[1];
-      await Promise.all([loadContainerSnapshots(name), loadProxyInventory(proxyInventoryTarget(node))]);
+      await Promise.all([
+        loadContainerSnapshots(name),
+        loadProxyInventory(proxyInventoryTarget(node)),
+        loadSharedMounts(sharedMountTarget(node)),
+      ]);
     }
   } catch (err) {
     // Errors already logged.
@@ -7424,6 +7517,7 @@ function setAuthState(payload) {
   state.auth.session = Boolean(payload && payload.session);
   state.auth.credential = payload?.credential || null;
   if (!state.auth.credential?.can_read_proxy_inventory) clearProxyInventory();
+  if (!state.auth.credential?.can_read_shared_mounts) state.sharedMounts = null;
   reconcileAccountViews();
   if (!state.auth.active || state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
   if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
@@ -7671,6 +7765,7 @@ async function handleLogout() {
 
 function clearContainerNetwork() {
   state.networkReceipts.clear();
+  state.sharedMounts = null;
   clearProxyInventory();
   if (state.wizard.mode === "network") {
     closeWizardState();
@@ -7741,6 +7836,24 @@ async function loadProxyInventory(target) {
   } finally {
     view.loading = false;
     if (state.proxyInventory === view && isSelected()) refreshSelectedLeafHome();
+  }
+}
+
+async function loadSharedMounts(target) {
+  if (!target || !state.auth.active || !state.auth.credential?.can_read_shared_mounts) return;
+  const view = { target, loading: true };
+  state.sharedMounts = view;
+  const isSelected = () => sharedMountTarget(getNode(state.selectedId)) === target;
+  if (isSelected()) refreshSelectedLeafHome();
+  try {
+    view.data = await apiRequest(`/api/containers/${encodeURIComponent(target)}/mounts`, { withRequestId: true });
+    view.requestId = view.data.requestId;
+  } catch (err) {
+    view.error = err.message || "Could not read the shared mounts.";
+    view.requestId = err.requestId;
+  } finally {
+    view.loading = false;
+    if (state.sharedMounts === view && isSelected()) refreshSelectedLeafHome();
   }
 }
 
@@ -9090,6 +9203,11 @@ async function handleAction(actionId, node, params = {}) {
     return;
   }
 
+  if (actionId === "mount-refresh") {
+    await loadSharedMounts(sharedMountTarget(node));
+    return;
+  }
+
   if (actionId === "packages-inventory-page") {
     const target = packageInventoryTarget(node);
     const view = state.packageInventories.get(target);
@@ -9242,9 +9360,14 @@ async function handleAction(actionId, node, params = {}) {
   const networkAction = gateService ? "access-open" : actionId;
   if (Object.hasOwn(CONTAINER_NETWORK_ACTIONS, networkAction)) {
     if (state.wizard.mode === "network" && state.wizard.busy) return;
+    if (networkAction.startsWith("mount-") && (!state.auth.credential?.can_manage_shared_mounts || !isSharedMountNode(node))) return;
     const nodeId = gateService ? `container:${contextContainer}:container-access` : node.id;
     if (state.selectedId !== nodeId) selectNode(nodeId);
     openWizard("network", contextContainer, { networkAction, networkService: gateService });
+    if (networkAction === "mount-detach" && params.shareName) {
+      state.wizard.network.share_name = params.shareName;
+      renderWizard();
+    }
     return;
   }
 
@@ -9718,12 +9841,17 @@ async function handleWizardAction(action, payload = {}) {
         if (!ownsWizard()) return;
         const message = response.message || "Network change applied.";
         const devices = response.device_name ? [response.device_name] :
-          (response.devices || []).map((device) => device.device_name).filter(Boolean);
+          (response.attachments || response.devices || []).map((device) => device.device_name).filter(Boolean);
         state.networkReceipts.set(nodeId, { message, devices, requestId: response.requestId });
         logEvent("success", message);
         closeWizardState();
         refreshSelectedLeafHome();
-        void loadProxyInventory(proxyInventoryTarget(getNode(state.selectedId)));
+        const selected = getNode(state.selectedId);
+        if (networkAttempt.action.startsWith("mount-")) {
+          void loadSharedMounts(sharedMountTarget(selected));
+        } else {
+          void loadProxyInventory(proxyInventoryTarget(selected));
+        }
       } else if (state.wizard.mode === "firewall") {
         const fw = state.wizard.firewall;
         const port = Number.parseInt(fw.port, 10);
@@ -10043,6 +10171,9 @@ async function loadGraph(options = {}) {
     if (!state.auth.credential?.can_read_proxy_inventory || !visibleContainers.has(state.proxyInventory?.target)) {
       clearProxyInventory();
     }
+    if (!state.auth.credential?.can_read_shared_mounts || !visibleContainers.has(state.sharedMounts?.target)) {
+      state.sharedMounts = null;
+    }
     for (const target of state.packageInventories.keys()) {
       if (target && !visibleContainers.has(target)) state.packageInventories.delete(target);
     }
@@ -10058,8 +10189,9 @@ async function loadGraph(options = {}) {
     state.selectedId = state.rootId;
   }
   renderAll();
+  const selectedNode = getNode(state.selectedId);
   if (["containers", "routing", "recipes", "hosts", "monitoring", "firewall", "vms"].includes(state.selectedId)
-      || proxyInventoryTarget(getNode(state.selectedId)) || isContainerAccountsNode(getNode(state.selectedId))) {
+      || proxyInventoryTarget(selectedNode) || sharedMountTarget(selectedNode) || isContainerAccountsNode(selectedNode)) {
     await hydrateNode(state.selectedId);
   }
   startImageCatalogRefreshLoop();
@@ -10181,7 +10313,8 @@ function bindEvents() {
     } else if (group === "host") {
       state.wizard.host[target.name] = value;
     } else if (group === "network") {
-      state.wizard.network[target.name] = value;
+      state.wizard.network[target.name] = target.name === "share_peers"
+        ? Array.from(target.selectedOptions, (option) => option.value) : value;
     } else if (group === "accounts" && state.wizard.accounts) {
       state.wizard.accounts[target.name] = value;
     } else if (group === "firewall") {

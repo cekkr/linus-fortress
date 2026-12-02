@@ -1,7 +1,7 @@
 {
   "id": "container-network",
   "title": "Network",
-  "description": "Expose ports and manage container network links.",
+  "description": "Expose ports, connect containers, and manage shared mounts.",
   "icon": "radar",
   "scope": "container",
   "order": 3,

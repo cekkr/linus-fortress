@@ -286,7 +286,7 @@ class PopularImageEndpointTests(unittest.TestCase):
             authorize=lambda *args, **kwargs: self.auth_context,
             audit_api=self.audit,
             sanitize_payload=lambda payload: payload if isinstance(payload, dict) else {},
-            shared_storage_dir=self.tmpdir.name,
+            shared_storage_dir=lambda: self.tmpdir.name,
             popular_images_db=self.store_path,
             account_locks_dir=lambda: self.tmpdir.name,
         )

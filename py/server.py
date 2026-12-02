@@ -955,7 +955,7 @@ app.include_router(
         authorize,
         audit_api,
         sanitize_payload,
-        SHARED_STORAGE_DIR,
+        lambda: SHARED_STORAGE_DIR,
         POPULAR_IMAGES_DB,
         lambda: CONTAINER_ACCOUNT_LOCKS_DIR,
     )
@@ -1006,6 +1006,9 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
             "can_read_upgrade_history": has_permission(auth_context, "upgrade_history_read")
             and not auth_context.get("allowed_containers"),
             "can_read_proxy_inventory": has_permission(auth_context, "connectivity_read"),
+            "can_read_shared_mounts": has_permission(auth_context, "shared_mount_read"),
+            "can_manage_shared_mounts": has_permission(auth_context, "connectivity")
+            and not auth_context.get("allowed_containers"),
             "can_read_container_accounts": has_permission(auth_context, "user_inventory_read"),
             "can_manage_container_accounts": has_permission(auth_context, "user_management"),
             "package_inventory": package_inventory,

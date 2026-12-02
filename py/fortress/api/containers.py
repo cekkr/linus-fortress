@@ -8,6 +8,7 @@ from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, SecretStr
 
 from fortress import containers as container_ops
+from fortress.auth import require_permission
 from fortress.firewall import apply_firewall_rule
 from fortress.storage import json_store_lock, load_json, update_json
 
@@ -108,6 +109,7 @@ class SharedMountRequest(BaseModel):
 class SharedMountRemoval(BaseModel):
     share_name: str
     containers: List[str]
+    allow_host_path: bool = False
 
 
 class PortRange(BaseModel):
@@ -168,7 +170,7 @@ def build_container_router(
     authorize: AuthorizeFn,
     audit_api: AuditFn,
     sanitize_payload: SanitizeFn,
-    shared_storage_dir: str,
+    shared_storage_dir: Callable[[], str],
     popular_images_db: str,
     account_locks_dir: Callable[[], str],
 ) -> APIRouter:
@@ -793,25 +795,48 @@ def build_container_router(
             )
             raise HTTPException(status_code=500, detail=f"Failed to expose ports: {exc}")
 
+    @router.get("/containers/{name}/mounts")
+    def list_shared_mounts(
+        name: str,
+        response: Response,
+        x_api_key: Optional[str] = Header(default=None),
+        x_user_token: Optional[str] = Header(default=None),
+    ):
+        authorize("containers_shared_mounts", "shared_mount_read", x_api_key, x_user_token, containers=name)
+        mounts = container_ops.list_shared_mounts(name, shared_storage_dir())
+        audit_api("containers_shared_mounts", target=name, details={"count": len(mounts)})
+        response.headers["Cache-Control"] = "no-store"
+        return {"container": name, "mounts": mounts}
+
+    @contextmanager
+    def share_mutation(action, payload, x_api_key, x_user_token, host_path):
+        auth = authorize(action, "connectivity", x_api_key, x_user_token, containers=payload.containers)
+        if auth.get("allowed_containers"):
+            raise HTTPException(status_code=403, detail="Shared mount changes require unrestricted container scope")
+        if host_path:
+            require_permission(auth["permissions"], "shared_mount_host_path")
+
+        target = payload.share_name if container_ops.SHARE_NAME_PATTERN.fullmatch(payload.share_name) else None
+        details = {"container_count": len(payload.containers), "containers": [
+            name for name in payload.containers[:container_ops.MAX_SHARE_CONTAINERS]
+            if container_ops.CONTAINER_NAME_PATTERN.fullmatch(name)
+        ]}
+        root = shared_storage_dir()
+        lock_path = os.path.join(os.path.dirname(root), "shared-mounts")
+        with audit_mutation(action, target, details), json_store_lock(lock_path):
+            yield root
+
     @router.post("/containers/connect/share")
     def create_shared_mount(
         payload: SharedMountRequest,
         x_api_key: Optional[str] = Header(default=None),
         x_user_token: Optional[str] = Header(default=None),
     ):
-        authorize("containers_connect_share", "connectivity", x_api_key, x_user_token, containers=payload.containers)
-        try:
+        action = "containers_connect_share"
+        with share_mutation(action, payload, x_api_key, x_user_token, payload.source_path is not None) as root:
             attached = container_ops.create_shared_mount(
-                payload.share_name,
-                payload.containers,
-                payload.mount_path,
-                payload.source_path,
-                shared_storage_dir,
+                payload.share_name, payload.containers, payload.mount_path, payload.source_path, root,
             )
-        except Exception as err:
-            audit_api("containers_connect_share", target=payload.share_name, details={"error": str(err)}, status="error")
-            raise HTTPException(status_code=500, detail=f"Failed to create shared mount: {err}")
-        audit_api("containers_connect_share", target=payload.share_name, details={"containers": payload.containers})
         return {"message": f"Share {payload.share_name} attached", "attachments": attached}
 
     @router.post("/containers/connect/share/remove")
@@ -820,18 +845,9 @@ def build_container_router(
         x_api_key: Optional[str] = Header(default=None),
         x_user_token: Optional[str] = Header(default=None),
     ):
-        authorize("containers_disconnect_share", "connectivity", x_api_key, x_user_token, containers=payload.containers)
-        try:
-            container_ops.remove_shared_mount(payload.share_name, payload.containers)
-            audit_api("containers_disconnect_share", target=payload.share_name, details={"containers": payload.containers})
-        except Exception as exc:
-            audit_api(
-                "containers_disconnect_share",
-                target=payload.share_name,
-                details={"error": str(exc)},
-                status="error",
-            )
-            raise
+        action = "containers_disconnect_share"
+        with share_mutation(action, payload, x_api_key, x_user_token, payload.allow_host_path) as root:
+            container_ops.remove_shared_mount(payload.share_name, payload.containers, root, payload.allow_host_path)
         return {"message": f"Share {payload.share_name} detached from requested containers"}
 
     @router.post("/containers/probe")

@@ -231,6 +231,7 @@ export function startDemoApi(port, options = {}) {
       credential: {
         type: "delegated", expires_at: "2026-12-11T09:30:00Z", can_list_tokens: true, can_read_upgrade_history: true,
         package_inventory: "host_and_containers", can_read_proxy_inventory: true,
+        can_read_shared_mounts: true, can_manage_shared_mounts: true,
         can_read_container_accounts: true, can_manage_container_accounts: true,
       },
     });
@@ -251,6 +252,13 @@ export function startDemoApi(port, options = {}) {
       return jsonResponse(res, { devices: p === "/containers/lamp-shop/proxies" ? [
         { name: "http-8080", source: "instance", bind: "host", listen: "tcp:127.0.0.1:8080", connect: "tcp:127.0.0.1:80" },
         { name: "ssh-2222", source: "profile", bind: "host", listen: "tcp:127.0.0.1:2222", connect: "tcp:127.0.0.1:22" },
+      ] : [] });
+    }
+    if (method === "GET" && /^\/containers\/[^/]+\/mounts$/.test(p)) {
+      const container = p.split("/")[2];
+      res.setHeader("X-Fortress-Request-ID", "demo-mount-inventory");
+      return jsonResponse(res, { container, mounts: container === "lamp-shop" ? [
+        { share_name: "media", device_name: "media-lamp-shop", mount_path: "/mnt/media" },
       ] : [] });
     }
     if (p === "/packages/installed" && method === "GET") {

@@ -238,6 +238,23 @@ const SHOTS = [
     },
   },
   {
+    id: "container-shared-mounts",
+    title: "Managed Shared Mounts",
+    caption: "Review the share, its target containers, and its mount path before attaching.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "container:lamp-shop:container-network");
+      await page.waitForSelector("[data-shared-mount]");
+      await page.locator('[data-action-id="mount-attach"]').click();
+      await page.locator("#wiz-net-share_name").fill("assets");
+      await page.locator("#wiz-net-mount_path").fill("/mnt/assets");
+      await page.select("#wiz-net-share_peers", "worker-queue");
+      await page.locator('#wizard [data-wizard-action="next"]').click();
+      await settle(page);
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+    },
+  },
+  {
     id: "container-accounts",
     title: "Container Accounts",
     caption: "Review local user IDs, groups, and supplementary memberships for a running container.",

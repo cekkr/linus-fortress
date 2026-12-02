@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -18,6 +19,8 @@ SERVICE_DEFAULT_PORTS = {"ssh": 22, "ftp": 21}
 CONTAINER_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,62}$")
 ACCOUNT_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\$?")
 ACCOUNT_ID_PATTERN = re.compile(r"[0-9]{1,10}")
+SHARE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
+MAX_SHARE_CONTAINERS = 50
 SENSITIVE_KEYWORDS = {"password", "passwd", "secret", "token", "key", "chpasswd", "pwd", "identified"}
 MAX_PORT = 65535
 MIN_PORT = 1
@@ -468,7 +471,7 @@ def resolve_device_name(service: str, host_port: Optional[int], device_name: Opt
     return device_name or f"{service}-{port}"
 
 
-def list_proxy_devices(container_name: str) -> List[Dict[str, str]]:
+def _read_instance_devices(container_name: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     if not CONTAINER_NAME_PATTERN.fullmatch(container_name):
         raise HTTPException(status_code=400, detail="Invalid container name")
     try:
@@ -489,7 +492,11 @@ def list_proxy_devices(container_name: str) -> List[Dict[str, str]]:
         raise HTTPException(status_code=502, detail="Could not parse the LXD instance configuration") from exc
     if kind != "container":
         raise HTTPException(status_code=404, detail="Container not found")
+    return local, expanded
 
+
+def list_proxy_devices(container_name: str) -> List[Dict[str, str]]:
+    local, expanded = _read_instance_devices(container_name)
     proxies = []
     for name, device in sorted(expanded.items()):
         if not isinstance(device, dict) or device.get("type") != "proxy":
@@ -641,24 +648,51 @@ def expose_ports(
         raise exc
 
 
-def add_disk_device(container_name: str, device_name: str, source: str, path: str) -> None:
-    run_command(
-        [
-            "lxc",
-            "config",
-            "device",
-            "add",
-            container_name,
-            device_name,
-            "disk",
-            f"source={source}",
-            f"path={path}",
-        ]
+def _add_disk_device(container: str, name: str, device: Dict[str, str]) -> None:
+    properties = [f"{key}={value}" for key, value in device.items() if key != "type"]
+    run_command(["lxc", "config", "device", "add", "--", container, name, "disk", *properties])
+
+
+def _share_device_names(share_name: str, containers: List[str]) -> List[Tuple[str, str]]:
+    if not SHARE_NAME_PATTERN.fullmatch(share_name):
+        raise HTTPException(status_code=400, detail="Invalid share name")
+    if not 1 <= len(containers) <= MAX_SHARE_CONTAINERS or len(set(containers)) != len(containers):
+        raise HTTPException(status_code=400, detail=f"Provide 1 to {MAX_SHARE_CONTAINERS} distinct containers")
+    if any(not CONTAINER_NAME_PATTERN.fullmatch(name) for name in containers):
+        raise HTTPException(status_code=400, detail="Invalid container name")
+    return [(container, f"{share_name}-{container}") for container in containers]
+
+
+def _valid_share_mount_path(path: Any) -> bool:
+    return (
+        isinstance(path, str) and path.startswith("/") and not path.startswith("//") and path != "/"
+        and posixpath.normpath(path) == path and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
     )
 
 
-def remove_disk_device(container_name: str, device_name: str) -> None:
-    run_command(["lxc", "config", "device", "remove", container_name, device_name])
+def _managed_share_source(root: str, share_name: str) -> str:
+    return os.path.join(os.path.abspath(root), share_name)
+
+
+def _is_share_disk(device: Any) -> bool:
+    return (
+        isinstance(device, dict) and device.get("type") == "disk" and not device.get("pool")
+        and _valid_share_mount_path(device.get("path"))
+        and isinstance(device.get("source"), str) and os.path.isabs(device["source"])
+    )
+
+
+def list_shared_mounts(container: str, shared_storage_dir: str) -> List[Dict[str, str]]:
+    local, _ = _read_instance_devices(container)
+    suffix = f"-{container}"
+    mounts = []
+    for name, device in sorted(local.items()):
+        if not name.endswith(suffix) or not _is_share_disk(device):
+            continue
+        share_name = name[:-len(suffix)]
+        if SHARE_NAME_PATTERN.fullmatch(share_name) and device["source"] == _managed_share_source(shared_storage_dir, share_name):
+            mounts.append({"share_name": share_name, "device_name": name, "mount_path": device["path"]})
+    return mounts
 
 
 def create_shared_mount(
@@ -668,20 +702,83 @@ def create_shared_mount(
     source_path: Optional[str],
     shared_storage_dir: str,
 ) -> List[Dict[str, str]]:
-    host_path = source_path or os.path.join(shared_storage_dir, share_name)
-    os.makedirs(host_path, exist_ok=True)
-    attached: List[Dict[str, str]] = []
-    for container in containers:
-        device_name = f"{share_name}-{container}"
-        add_disk_device(container, device_name, host_path, mount_path)
-        attached.append({"container": container, "device_name": device_name})
-    return attached
+    names = _share_device_names(share_name, containers)
+    if not _valid_share_mount_path(mount_path):
+        raise HTTPException(status_code=400, detail="Use a normalized absolute mount path below /")
+    if source_path is not None and not _valid_share_mount_path(source_path):
+        raise HTTPException(status_code=400, detail="Use a normalized absolute source path below /")
+    for container, name in names:
+        _, expanded = _read_instance_devices(container)
+        if name in expanded or any(
+            isinstance(device, dict) and device.get("type") == "disk" and device.get("path") == mount_path
+            for device in expanded.values()
+        ):
+            raise HTTPException(status_code=409, detail=f"Share device or mount path already in use on {container}")
+    host_path = source_path if source_path is not None else _managed_share_source(shared_storage_dir, share_name)
+    if source_path is None and os.path.islink(host_path):
+        raise HTTPException(status_code=409, detail="The managed share directory is a symbolic link")
+
+    created_directory = False
+    attached = []
+    try:
+        os.makedirs(os.path.dirname(host_path), exist_ok=True)
+        try:
+            os.mkdir(host_path)
+            created_directory = True
+        except FileExistsError:
+            if not os.path.isdir(host_path):
+                raise
+        for container, name in names:
+            _add_disk_device(container, name, {"source": host_path, "path": mount_path})
+            attached.append((container, name))
+    except (HTTPException, OSError) as exc:
+        rollback_failed = False
+        for container, name in reversed(attached):
+            try:
+                remove_device(container, name)
+            except (HTTPException, OSError):
+                rollback_failed = True
+                logging.error("Could not roll back attachment %s on %s", name, container)
+        if created_directory and not rollback_failed:
+            try:
+                os.rmdir(host_path)
+            except OSError:
+                pass  # Keep the directory if a guest or operator wrote to it.
+        detail = "Could not attach the shared mount"
+        if rollback_failed:
+            detail += ". Rollback was incomplete. Refresh the mount list before retrying"
+        raise HTTPException(status_code=500, detail=detail) from exc
+    return [{"container": container, "device_name": name} for container, name in attached]
 
 
-def remove_shared_mount(share_name: str, containers: List[str]) -> None:
-    for container in containers:
-        device_name = f"{share_name}-{container}"
-        remove_disk_device(container, device_name)
+def remove_shared_mount(
+    share_name: str, containers: List[str], shared_storage_dir: str, allow_host_path: bool
+) -> None:
+    devices = []
+    host_path = _managed_share_source(shared_storage_dir, share_name)
+    for container, name in _share_device_names(share_name, containers):
+        local, _ = _read_instance_devices(container)
+        device = local.get(name)
+        if not _is_share_disk(device) or (not allow_host_path and device["source"] != host_path):
+            raise HTTPException(status_code=404, detail=f"Shared mount not found on {container}")
+        devices.append((container, name, device))
+    removed = []
+    try:
+        for container, name, device in devices:
+            remove_device(container, name)
+            removed.append((container, name, device))
+    except (HTTPException, OSError) as exc:
+        rollback_failed = False
+        for container, name, device in reversed(removed):
+            try:
+                _add_disk_device(container, name, device)
+            except (HTTPException, OSError):
+                rollback_failed = True
+                logging.error("Could not restore attachment %s on %s", name, container)
+        detail = "Could not detach the shared mount"
+        if rollback_failed:
+            detail += ". Rollback was incomplete. Refresh the mount list before retrying"
+        raise HTTPException(status_code=500, detail=detail) from exc
 
 
 def parse_image_alias(alias: str) -> Tuple[str, str]:

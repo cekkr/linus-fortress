@@ -226,12 +226,14 @@ class TokenLifecycleRouteTests(unittest.TestCase):
             "type": "delegated", "expires_at": "2099-01-01T00:00:00Z", "can_list_tokens": False,
             "can_read_upgrade_history": False,
             "can_read_proxy_inventory": False,
+            "can_read_shared_mounts": False, "can_manage_shared_mounts": False,
             "can_read_container_accounts": False, "can_manage_container_accounts": False,
             "package_inventory": "none",
         })
         self.assertEqual(master.json()["credential"], {
             "type": "master", "expires_at": None, "can_list_tokens": True, "can_read_upgrade_history": True,
             "can_read_proxy_inventory": True,
+            "can_read_shared_mounts": True, "can_manage_shared_mounts": True,
             "can_read_container_accounts": True, "can_manage_container_accounts": True,
             "package_inventory": "host_and_containers",
         })

@@ -772,6 +772,8 @@ function readCredential(payload) {
     can_list_tokens: credential.can_list_tokens === true,
     can_read_upgrade_history: credential.can_read_upgrade_history === true,
     can_read_proxy_inventory: credential.can_read_proxy_inventory === true,
+    can_read_shared_mounts: credential.can_read_shared_mounts === true,
+    can_manage_shared_mounts: credential.can_manage_shared_mounts === true,
     can_read_container_accounts: credential.can_read_container_accounts === true,
     can_manage_container_accounts: credential.can_manage_container_accounts === true,
     package_inventory: ["containers", "host_and_containers"].includes(credential.package_inventory)
@@ -1992,11 +1994,23 @@ app.get(
   })
 );
 
+app.get(
+  "/api/containers/:name/mounts",
+  asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const path = `/containers/${encodeURIComponent(req.params.name)}/mounts`;
+    const payload = await fortressRequestFor(req, "GET", path, undefined, { clientResponse: res });
+    res.json(payload);
+  })
+);
+
 for (const path of [
   "/access/external/open",
   "/access/external/close",
   "/containers/connect/tcp",
   "/containers/connect/tcp/remove",
+  "/containers/connect/share",
+  "/containers/connect/share/remove",
   "/containers/expose",
 ]) {
   app.post(`/api${path}`, asyncHandler(async (req, res) => {

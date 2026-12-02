@@ -50,7 +50,7 @@ paths:
                   credential:
                     type: object
                     description: Metadata for the credential used on this request.
-                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, can_read_proxy_inventory, can_read_container_accounts, can_manage_container_accounts, package_inventory]
+                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, can_read_proxy_inventory, can_read_shared_mounts, can_manage_shared_mounts, can_read_container_accounts, can_manage_container_accounts, package_inventory]
                     properties:
                       type:
                         type: string
@@ -68,6 +68,12 @@ paths:
                       can_read_proxy_inventory:
                         type: boolean
                         description: Whether the credential has connectivity_read. Container scope still applies.
+                      can_read_shared_mounts:
+                        type: boolean
+                        description: Whether the credential has shared_mount_read. Container scope still applies.
+                      can_manage_shared_mounts:
+                        type: boolean
+                        description: Whether the credential has connectivity and unrestricted container scope.
                       can_read_container_accounts:
                         type: boolean
                         description: Whether the credential has user_inventory_read. Container scope still applies.
@@ -1633,9 +1639,55 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Message"
+  /containers/{name}/mounts:
+    get:
+      summary: List managed shared mounts on a container
+      description: Requires shared_mount_read and scope for the container. Returns local LXD mounts backed by the Fortress shares directory. Host source paths are omitted.
+      tags: [Connectivity]
+      parameters:
+        - in: path
+          name: name
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z][A-Za-z0-9-]{0,62}$'
+      responses:
+        "200":
+          description: Managed shared mounts ordered by device name
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [container, mounts]
+                properties:
+                  container:
+                    type: string
+                  mounts:
+                    type: array
+                    items:
+                      type: object
+                      required: [share_name, device_name, mount_path]
+                      properties:
+                        share_name:
+                          type: string
+                        device_name:
+                          type: string
+                        mount_path:
+                          type: string
+        "400":
+          description: Invalid container name
+        "401":
+          description: Missing or invalid credential
+        "403":
+          description: Missing inventory permission or container scope
+        "404":
+          description: LXD instance is not a container
+        "502":
+          description: Unable to read or parse the LXD instance configuration
   /containers/connect/share:
     post:
       summary: Attach shared storage to containers
+      description: Requires connectivity and unrestricted container scope. Setting source_path also requires shared_mount_host_path. Fortress rolls back earlier attachments if a later one fails.
       tags: [Connectivity]
       requestBody:
         required: true
@@ -1662,9 +1714,18 @@ paths:
                           type: string
                         device_name:
                           type: string
+        "400":
+          description: Invalid share name, path, or container list
+        "403":
+          description: Insufficient permission or restricted container scope
+        "409":
+          description: Device or mount path already in use, or a symbolic link at the managed share directory
+        "500":
+          description: Attachment failed
   /containers/connect/share/remove:
     post:
       summary: Detach shared storage mount
+      description: Requires connectivity and unrestricted container scope. Setting allow_host_path also requires shared_mount_host_path. Detach preserves the directory and files. Fortress restores earlier detachments if a later one fails.
       tags: [Connectivity]
       requestBody:
         required: true
@@ -1679,6 +1740,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Message"
+        "400":
+          description: Invalid share name or container list
+        "403":
+          description: Insufficient permission or restricted container scope
+        "404":
+          description: Matching local shared mount was not found
+        "500":
+          description: Detachment failed
   /terminal/sessions:
     post:
       summary: Create a host or container terminal session
@@ -4007,15 +4076,23 @@ components:
       properties:
         share_name:
           type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$'
         containers:
           type: array
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
           items:
             type: string
+            pattern: '^[A-Za-z][A-Za-z0-9-]{0,62}$'
         mount_path:
           type: string
           default: /mnt/share
+          description: Normalized absolute path below / inside each container.
         source_path:
           type: string
+          nullable: true
+          description: Optional normalized absolute host path below /. The default is the named directory under the Fortress shares root.
     SharedMountRemoval:
       type: object
       required:
@@ -4024,10 +4101,19 @@ components:
       properties:
         share_name:
           type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$'
         containers:
           type: array
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
           items:
             type: string
+            pattern: '^[A-Za-z][A-Za-z0-9-]{0,62}$'
+        allow_host_path:
+          type: boolean
+          default: false
+          description: Also allow detaching a matching disk backed by an explicit host path.
     FirewallRule:
       type: object
       required:

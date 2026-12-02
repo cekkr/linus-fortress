@@ -34,8 +34,8 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **Containers**: container handles and the live LXD image catalog. | **Mobile**: the deck at phone width. |
 | ![Review of an SSH access gate before opening it](docs/screenshots/container-access.webp) | ![Container Network showing local and profile proxy devices](docs/screenshots/container-proxy-inventory.webp) |
 | **Access Gates**: open and close SSH or FTP proxy devices for a selected container. | **Proxy devices** shows configured listeners and destinations in Container Network. |
-| ![Container Accounts showing local users and supplementary group membership](docs/screenshots/container-accounts.webp) | |
-| **Accounts** shows local identities and lets authorized operators review user and group changes. | |
+| ![Container Accounts showing local users and supplementary group membership](docs/screenshots/container-accounts.webp) | ![Review of a shared directory and its mount path in two containers](docs/screenshots/container-shared-mounts.webp) |
+| **Accounts** shows local identities and lets authorized operators review user and group changes. | **Shared Mounts** shows mounted directories and lets operators review attachments and detachments. |
 
 </details>
 
@@ -65,7 +65,7 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 ## Authentication
 
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
-- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_inventory_read`, `user_management`, `connectivity_read`, `connectivity`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
+- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_inventory_read`, `user_management`, `connectivity_read`, `connectivity`, `shared_mount_read`, `shared_mount_host_path`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
 - Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire; a record with an unparseable `expires_at` is treated as expired.
 - Status codes: **401** (with `WWW-Authenticate`) = no credential, unknown credential, or expired token — re-authenticate; **403** = authenticated, but the token lacks the permission or the container is outside `allowed_containers`.
@@ -274,7 +274,7 @@ All endpoints require either `X-API-Key` or `X-User-Token`. Typed tokens (`api-k
 #### `GET /status` (permission `read_status`)
 - No body or query params; returns `{status, ram, disk, containers}` strings from `free`, `df`, and `lxc list --format json`.
 - For tokens with a non-empty `allowed_containers`, `containers` only lists in-scope containers (unparseable `lxc` output becomes `"[]"` for scoped tokens).
-- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), token and upgrade history access, package inventory access, `can_read_proxy_inventory`, and container account read and management access. Lizard UI refreshes these fields when syncing the deck.
+- The `credential` object identifies the current credential's type, UTC `expires_at` (or `null`), token and upgrade history access, package inventory access, `can_read_proxy_inventory`, `can_read_shared_mounts`, `can_manage_shared_mounts`, and container account read and management access. Lizard UI refreshes these fields when syncing the deck.
 - Example: `fortress-cli status`
 
 #### `GET /monitoring/resources` (permission `read_status`)
@@ -872,21 +872,34 @@ The following mutations require `connectivity`.
 - `open_firewall` applies host firewall rules (`ufw`/`firewalld`) for each bound port, optionally restricted to `allow_sources`. Rolls back devices and firewall rules on failure.
 - Returns created device names, bound ports, and firewall rules applied.
 
-#### `POST /containers/connect/share`
-- Body:
+#### `GET /containers/{name}/mounts` (permission `shared_mount_read`)
+
+- Returns `{container, mounts}` for the named container within the credential's scope. Each entry lists `share_name`, `device_name`, and the path inside the container. Host source paths, inherited devices, and unrelated disks are omitted.
+- The CLI command is `fortress-cli containers mounts <name>`.
+- Open **Network** on a container in Lizard UI to refresh its managed mounts. Operators with `connectivity` and unrestricted scope can attach a managed directory to the selected container and optional peers, or review and detach it from the selected container. Receipts show the API request ID.
+
+#### `POST /containers/connect/share` (permission `connectivity`, unrestricted scope)
+
+Example request
+
 ```json
 {
   "share_name": "code",
   "containers": ["app", "worker"],
-  "mount_path": "/srv/code",
-  "source_path": "/srv/fortress/code"
+  "mount_path": "/srv/code"
 }
 ```
-- `source_path` optional; defaults to `${SHARED_STORAGE_DIR}/{share_name}` when omitted.
-- Returns each attachment’s generated `device_name`.
 
-#### `POST /containers/connect/share/remove`
-- Body requires same `share_name` and the list of `containers` that should have the disk detached.
+- Provide 1–50 distinct local containers and a share name of up to 63 letters, digits, hyphens, or underscores starting with a letter or digit. The container mount path defaults to `/mnt/share` and must be normalized, absolute, and below `/`.
+- Use a dedicated guest directory for the mount. LXD can obscure existing directory contents or replace a file at that path.
+- The host directory defaults to `/var/lib/fortress/shares/{share_name}`. Keep the shares directory under trusted operator control. Prepare directory ownership or ACLs for the guest's mapped IDs when it needs write access.
+- The optional `source_path` selects an explicit host directory and also requires `shared_mount_host_path`. Grant that permission only to trusted host operators.
+- Returns the generated `device_name` for each attachment. Device or mount-path collisions return 409. If LXD rejects a later attachment, Fortress attempts to remove the attachments it made.
+
+#### `POST /containers/connect/share/remove` (permission `connectivity`, unrestricted scope)
+
+- Provide the same `share_name` and the list of `containers` to detach. Host directories and files are retained. For a disk backed by an explicit host directory, set `allow_host_path: true` and use a credential with `shared_mount_host_path`.
+- If LXD rejects a later detachment, Fortress attempts to restore the earlier devices with their original configuration.
 
 ### Terminal Sessions
 
