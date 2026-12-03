@@ -729,6 +729,7 @@ test("Access Gates and Network review scoped changes and show request IDs", asyn
     assert.equal(harness.api.networkRequests.length, 0);
     await page.evaluate(() => window.selectNode("container:alpha"));
     await page.locator('#preview [data-action-id="open-ftp"]').click();
+    await page.waitForSelector(field("service"), { visible: true });
     assert.equal(await page.$eval(field("service"), (el) => el.value), "ftp");
     assert.equal(harness.api.networkRequests.length, 0);
     await page.locator('#wizard [data-wizard-action="close"]').click();

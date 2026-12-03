@@ -36,6 +36,7 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **Access Gates**: open and close SSH or FTP proxy devices for a selected container. | **Proxy devices** shows configured listeners and destinations in Container Network. |
 | ![Container Accounts showing local users and supplementary group membership](docs/screenshots/container-accounts.webp) | ![Review of a shared directory and its mount path in two containers](docs/screenshots/container-shared-mounts.webp) |
 | **Accounts** shows local identities and lets authorized operators review user and group changes. | **Shared Mounts** shows mounted directories and lets operators review attachments and detachments. |
+| ![Admin security settings](docs/screenshots/admin-security.webp) | **Admin security** manages authenticators and one-time recovery codes. |
 
 </details>
 
@@ -92,7 +93,7 @@ Quick start:
 - `npm install`
 - `FORTRESS_UI_API_KEY=... FORTRESS_API_URL=https://127.0.0.1:8443 npm start`
 
-When no UI credentials are set via environment, the UI prompts for a delegated token and stores it server-side in a session cookie (tokens never persist in the browser).
+When no UI credentials are set via environment, the UI prompts for a delegated token. The UI process keeps the token in memory and sends the browser an opaque session cookie.
 
 Environment variables:
 - `FORTRESS_UI_HOST` (default `127.0.0.1`) and `FORTRESS_UI_PORT` (default `8090`).
@@ -106,13 +107,15 @@ Environment variables:
 For full LAMP automation and routing flows, the delegated token should include `manage_containers`, `manage_routing`, `recipes_manage`, `recipes_apply`, and `sites_manage`.
 For interactive shell access in the UI Terminal apps, add `terminal_host` (host shell) and/or `terminal_container` (container shell), then set per-token OS-user mappings in `/api-users`.
 
-The UI service enforces admin login (password policy + lockout + audit log + optional TOTP) before allowing delegated-token sessions. If no admin exists yet, the UI presents a bootstrap form backed by `/api/admin/bootstrap`. Admin sessions are stored in a UI-only cookie (`FORTRESS_UI_ADMIN_SESSION_COOKIE`).
+The UI service enforces admin login (password policy, lockout, audit log, and optional TOTP) before allowing delegated-token sessions. If no admin exists yet, the UI presents a bootstrap form backed by `/api/admin/bootstrap`. Admin sessions are stored in a UI-only cookie (`FORTRESS_UI_ADMIN_SESSION_COOKIE`). Setting `FORTRESS_UI_ADMIN_ENABLED=0` bypasses the gate for Fortress proxy requests. Admin account management still requires an admin session.
 
 First run (UI admin bootstrap):
 - Open the WebUI and use the “Create admin” form shown on first load, or
 - `POST /api/admin/bootstrap` with `{ "username": "...", "password": "..." }` to create the first UI admin.
 Note: the UI admin store is local to the UI server process (default `/var/lib/fortress/ui_admins.json` when running as root; `~/.fortress-ui/ui_admins.json` when running as an unprivileged user). If you run the UI locally, you must bootstrap a local admin on that machine.
 The admin store file is initialized on the first UI request, even before bootstrap, so you can verify the path exists.
+
+Open **Settings → Admin security** to set up a time-based authenticator. Save the ten recovery codes when Lizard UI displays them. Each code works once with your admin password and signs out your previous admin sessions at sign-in. Replace the full set with your password and a fresh authenticator code. If you lose your authenticator, use **Lost your authenticator?** with your password and another unused recovery code, then enroll a replacement. If you also lose the recovery codes, another administrator with TOTP enabled can reset your MFA using their own password and a fresh code.
 
 Delegated token notes:
 - The WebUI validates delegated tokens by calling `GET /status`, so the token must include `read_status`.
@@ -724,8 +727,8 @@ The UI runs its own admin session cookie (see `FORTRESS_UI_ADMIN_SESSION_COOKIE`
 - Bootstraps the first UI admin account (only when no admins exist).
 
 #### `POST /api/admin/login`
-- Validates credentials (and optional TOTP) and returns session metadata (cookie-based auth).
-- When TOTP is enabled for the admin, include `totp` in the request body.
+- Validates `username` and `password` and establishes a cookie-based session.
+- When TOTP is enabled, supply either `totp` or `recovery_code`. A successful recovery consumes that code and revokes previous admin sessions. Failed second-factor attempts count toward the account lockout.
 
 #### `POST /api/admin/logout`
 - Destroys the current UI admin session.
@@ -734,19 +737,25 @@ The UI runs its own admin session cookie (see `FORTRESS_UI_ADMIN_SESSION_COOKIE`
 - Returns the active UI admin session details.
 
 #### `GET /api/admin/users` / `POST /api/admin/users`
-- Lists or creates UI admin accounts (session required).
+- Lists or creates UI admin accounts (session required). The listing includes the number of remaining recovery codes.
 
 #### `PUT /api/admin/users/{username}` / `DELETE /api/admin/users/{username}`
-- Updates or removes a UI admin account (session required).
+- Updates or removes a UI admin account (session required). At least one enabled admin must remain. Changing a password, disabling an account, or deleting it revokes that account's sessions.
 
 #### `POST /api/admin/totp/enroll`
 - Starts TOTP enrollment for the signed-in admin and returns the secret + otpauth URL.
 
 #### `POST /api/admin/totp/verify`
-- Verifies a TOTP code to enable MFA for the signed-in admin.
+- Verifies `code` to enable MFA for the signed-in admin. Returns ten one-time `recovery_codes` in this response. The store keeps SHA-256 digests of the randomly generated codes.
 
 #### `POST /api/admin/totp/disable`
-- Disables TOTP for the signed-in admin (requires a valid code).
+- Disables TOTP and clears recovery codes for the signed-in admin. Supply a fresh authenticator `code` or the admin's `password` and an unused `recovery_code`.
+
+#### `POST /api/admin/totp/recovery-codes`
+- Replaces the signed-in admin's recovery codes. Supply their `password` and a fresh authenticator `code`. The response shows the replacement `recovery_codes` once.
+
+#### `POST /api/admin/users/{username}/mfa-reset`
+- Clears another admin's authenticator and recovery codes and revokes their admin sessions. Supply the signed-in admin's own `password` and fresh authenticator `code`. The audit records the acting and target admins.
 
 ### External Access
 

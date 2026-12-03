@@ -92,6 +92,7 @@ Source-of-truth order (higher wins; report and fix mismatches in the same change
 - **Image preset editor:** Catalog responses include a separate `presets` list with live availability and `can_manage_presets`. The API requires unrestricted container scope for shared writes and uses one locked `update_json` operation per write. Lizard UI manages presets in Settings.
 - **Recipe health alerts:** `FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK` defaults to `0`. When enabled, Monitoring returns active streaks per recipe and container from retained health-check runs. Require `read_status` and `recipes_apply`, and filter by container scope. Passing runs clear the streak and all-skipped runs leave it intact.
 - **Lizard UI admin gate:** with `FORTRESS_UI_ADMIN_ENABLED` on (default), every `/api/*` request except `/api/admin/*` and `/api/health` needs an admin session — except while no admin exists, when `/api/session` and token-session requests are allowed (bootstrap window). Tests: [`ui/tests/admin_bootstrap.test.js`](ui/tests/admin_bootstrap.test.js).
+- **Lizard UI admin MFA:** Settings manages TOTP and recovery codes. Generate ten random 96-bit codes, return them once, and store only their SHA-256 digests in `ui_admins.json`. Consume a code under the same serialized store write as login, then revoke prior admin sessions. Code rotation and peer resets require the acting admin's password and a fresh TOTP. An admin can clear their own MFA with a password and an unused recovery code. A peer reset clears the target's factors and revokes their sessions. Protect admin-account routes even when the proxy gate is disabled. Browser secrets stay in the open dialog or login form. Tests: [`ui/tests/admin_mfa.test.js`](ui/tests/admin_mfa.test.js).
 
 ## Architecture and Data/Control Flow
 
@@ -127,7 +128,7 @@ Source-of-truth order (higher wins; report and fix mismatches in the same change
 | `/var/lib/fortress/account-locks/` | container router | Per-container lock files serialize account reads and mutations across API workers. |
 | `/etc/fortress/fortress.env` | `run-server.sh` | env for service/screen modes |
 | `~/.fortress-cli/` | `fortress-cli.py` | config + RSA keypair (`FORTRESS_HOME`) |
-| `ui_admins.json` (`/var/lib/fortress` as root, else `~/.fortress-ui`) | `ui/server.js` | UI admins, PBKDF2 hashes, TOTP |
+| `ui_admins.json` (`/var/lib/fortress` as root, else `~/.fortress-ui`) | `ui/server.js` | UI admins, PBKDF2 hashes, TOTP and optional recovery-code digests. UI-local writes are serialized within one process and published atomically with mode `0600`. |
 
 ## Linked Source Tree and File Reference
 
@@ -437,6 +438,7 @@ Standalone Puppeteer helper library (and its design doc) that snapshots visible 
 `node:test` suites that spawn `ui/server.js` against a stub API. Puppeteer-based files skip themselves when Puppeteer/Chromium is unavailable.
 
 - [`admin_bootstrap.test.js`](ui/tests/admin_bootstrap.test.js) — first-admin bootstrap and admin gate.
+- [`admin_mfa.test.js`](ui/tests/admin_mfa.test.js) — serialized bootstrap and factor use, recovery-code rotation and replay, lockout, reset authorization, session revocation, and legacy admin-store reads.
 - [`api_identity_hint.test.js`](ui/tests/api_identity_hint.test.js) — API identity detection hints.
 - [`local_ui_remote_api.test.js`](ui/tests/local_ui_remote_api.test.js) — local UI proxying to a remote API.
 - [`ui_token_bootstrap_overlay.test.js`](ui/tests/ui_token_bootstrap_overlay.test.js) — token entry overlay (Puppeteer).

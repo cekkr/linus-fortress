@@ -376,6 +376,18 @@ const SHOTS = [
     },
   },
   {
+    id: "admin-security",
+    title: "Admin security",
+    caption: "Authenticator setup in Settings.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "settings");
+      await page.locator('[data-action-id="admin-security"]').click();
+      await page.waitForSelector('[data-admin-security-action="enroll"]');
+      await settle(page);
+    },
+  },
+  {
     id: "mobile-deck",
     title: "Mobile layout",
     caption: "The deck at phone width.",

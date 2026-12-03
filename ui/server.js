@@ -83,10 +83,12 @@ const TOTP_ISSUER = process.env.FORTRESS_UI_TOTP_ISSUER || "Fortress UI";
 const TOTP_WINDOW = Number.parseInt(process.env.FORTRESS_UI_TOTP_WINDOW || "1", 10);
 const TOTP_STEP_SECONDS = 30;
 const TOTP_DIGITS = 6;
+const RECOVERY_CODE_COUNT = 10;
 const DEBUG_ENABLED = !/^(0|false|no)$/i.test(process.env.FORTRESS_DEBUG || "1");
 
 const sessions = new Map();
 const adminSessions = new Map();
+let adminStoreWrites = Promise.resolve();
 const apiIdentityCache = {
   checkedAt: 0,
   value: null,
@@ -189,11 +191,16 @@ app.use(express.static(path.join(__dirname, "public")));
 app.use("/vendor/xterm/lib", express.static(path.join(__dirname, "node_modules", "xterm", "lib")));
 app.use("/vendor/xterm/css", express.static(path.join(__dirname, "node_modules", "xterm", "css")));
 app.use("/api", async (req, res, next) => {
+  if (req.path.toLowerCase().startsWith("/admin/")) {
+    res.set("Cache-Control", "no-store");
+    next();
+    return;
+  }
   if (!ADMIN_ENABLED) {
     next();
     return;
   }
-  if (req.path.startsWith("/admin") || req.path === "/health") {
+  if (req.path.toLowerCase() === "/health") {
     next();
     return;
   }
@@ -256,7 +263,7 @@ function authHeaders(tokenOverride) {
 }
 
 function parseCookies(cookieHeader) {
-  const cookies = {};
+  const cookies = Object.create(null);
   if (!cookieHeader) {
     return cookies;
   }
@@ -267,7 +274,11 @@ function parseCookies(cookieHeader) {
     if (!key) {
       continue;
     }
-    cookies[key] = decodeURIComponent(rest.join("=").trim());
+    try {
+      cookies[key] = decodeURIComponent(rest.join("=").trim());
+    } catch {
+      // Ignore malformed cookie values from other applications on the same origin.
+    }
   }
   return cookies;
 }
@@ -340,6 +351,9 @@ function verifyTotp(code, secret, lastStep) {
   if (!trimmed) {
     return { ok: false, error: "TOTP required." };
   }
+  if (!/^\d{6}$/.test(trimmed)) {
+    return { ok: false, error: "Invalid TOTP code." };
+  }
   const window = Number.isFinite(TOTP_WINDOW) ? TOTP_WINDOW : 1;
   const now = Date.now();
   const counter = Math.floor(now / 1000 / TOTP_STEP_SECONDS);
@@ -363,6 +377,35 @@ function buildOtpAuthUrl(username, secret) {
   const label = encodeURIComponent(`${TOTP_ISSUER}:${username}`);
   const issuer = encodeURIComponent(TOTP_ISSUER);
   return `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&digits=${TOTP_DIGITS}&period=${TOTP_STEP_SECONDS}`;
+}
+
+function recoveryCodeHash(code) {
+  const normalized = code.toUpperCase().replaceAll("-", "");
+  if (!/^[0-9A-F]{24}$/.test(normalized)) {
+    return null;
+  }
+  return crypto.createHash("sha256").update(normalized).digest("hex");
+}
+
+function issueRecoveryCodes(record) {
+  const codes = Array.from({ length: RECOVERY_CODE_COUNT }, () =>
+    crypto.randomBytes(12).toString("hex").toUpperCase().match(/.{6}/g).join("-")
+  );
+  record.recovery_code_hashes = codes.map(recoveryCodeHash);
+  return codes;
+}
+
+function recoveryCodeIndex(record, code) {
+  const digest = recoveryCodeHash(code);
+  return digest ? record.recovery_code_hashes?.indexOf(digest) ?? -1 : -1;
+}
+
+function clearAdminMfa(record) {
+  record.totp_enabled = false;
+  record.totp_secret = null;
+  record.totp_pending = null;
+  record.totp_last_step = null;
+  delete record.recovery_code_hashes;
 }
 
 function createSession(token, credential) {
@@ -422,43 +465,66 @@ function clearSessionCookie(res) {
   res.setHeader("Set-Cookie", cookie);
 }
 
-async function ensureAdminDir() {
-  const dir = path.dirname(ADMIN_DB);
-  await fsPromises.mkdir(dir, { recursive: true });
-}
-
 async function loadAdminStore() {
   try {
     const raw = await fsPromises.readFile(ADMIN_DB, "utf8");
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object") {
-      return parsed;
+    if (!parsed?.users || typeof parsed.users !== "object" || Array.isArray(parsed.users) ||
+        Object.entries(parsed.users).some(([username, record]) => record?.username !== username)) {
+      throw new Error("Invalid admin store.");
     }
+    return parsed;
   } catch (err) {
     if (err.code === "ENOENT") {
       try {
-        await saveAdminStore({ users: {} });
-        return { users: {} };
+        const empty = { users: {} };
+        await saveAdminStore(empty, { initialize: true });
+        return empty;
       } catch (writeErr) {
-        return { users: {}, _error: `Unable to initialize admin store at ${ADMIN_DB}: ${writeErr.message}` };
+        if (writeErr.code === "EEXIST") {
+          return loadAdminStore();
+        }
+        console.warn("Failed to initialize admin DB:", writeErr.code || "unknown");
+        return { users: {}, _error: `Unable to initialize admin store at ${ADMIN_DB}.` };
       }
     }
-    console.warn("Failed to read admin DB:", err.message);
-    return { users: {}, _error: `Unable to read admin store at ${ADMIN_DB}: ${err.message}` };
+    console.warn("Failed to read admin DB:", err.code || "invalid data");
+    return { users: {}, _error: `Unable to read admin store at ${ADMIN_DB}.` };
   }
-  return { users: {} };
 }
 
-async function saveAdminStore(store) {
-  await ensureAdminDir();
-  await fsPromises.writeFile(ADMIN_DB, JSON.stringify(store, null, 2));
+async function saveAdminStore(store, { initialize = false } = {}) {
+  const dir = path.dirname(ADMIN_DB);
+  await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
+  const staging = await fsPromises.mkdtemp(path.join(dir, ".ui-admin-"));
+  const file = path.join(staging, "store");
+  try {
+    const handle = await fsPromises.open(file, "wx", 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(store, null, 2));
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    if (initialize) {
+      await fsPromises.link(file, ADMIN_DB);
+    } else {
+      await fsPromises.rename(file, ADMIN_DB);
+    }
+  } finally {
+    await fsPromises.rm(staging, { recursive: true, force: true });
+  }
 }
 
 async function logAdminEvent(event) {
   const entry = { ...event, timestamp: new Date().toISOString() };
   const dir = path.dirname(ADMIN_AUDIT_LOG);
-  await fsPromises.mkdir(dir, { recursive: true });
-  await fsPromises.appendFile(ADMIN_AUDIT_LOG, `${JSON.stringify(entry)}\n`);
+  try {
+    await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
+    await fsPromises.appendFile(ADMIN_AUDIT_LOG, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  } catch (err) {
+    console.warn("Failed to append admin audit event:", err.code || "unknown", JSON.stringify(entry));
+  }
 }
 
 function buildAdminAuditContext(req) {
@@ -518,7 +584,7 @@ function createAdminSession(username) {
   return id;
 }
 
-function getAdminSession(req) {
+function getAdminSession(req, users) {
   const cookies = parseCookies(req.headers.cookie);
   const sessionId = cookies[ADMIN_SESSION_COOKIE];
   if (!sessionId) {
@@ -528,11 +594,20 @@ function getAdminSession(req) {
   if (!session) {
     return null;
   }
-  if (session.expiresAt && session.expiresAt <= Date.now()) {
+  if ((session.expiresAt && session.expiresAt <= Date.now()) ||
+      !Object.hasOwn(users, session.username) || users[session.username].enabled === false) {
     adminSessions.delete(sessionId);
     return null;
   }
   return session;
+}
+
+function revokeAdminSessions(username, except) {
+  for (const [id, session] of adminSessions) {
+    if (session.username === username && session !== except) {
+      adminSessions.delete(id);
+    }
+  }
 }
 
 function clearAdminSession(req) {
@@ -564,9 +639,6 @@ function clearAdminSessionCookie(res) {
 }
 
 async function ensureAdminAuthorized(req, res) {
-  if (!ADMIN_ENABLED) {
-    return true;
-  }
   const store = await loadAdminStore();
   if (store._error) {
     res.status(500).json({ error: store._error, admin_db: ADMIN_DB });
@@ -584,7 +656,7 @@ async function ensureAdminAuthorized(req, res) {
     });
     return false;
   }
-  const session = getAdminSession(req);
+  const session = getAdminSession(req, users);
   if (!session) {
     res.status(401).json({ error: "Admin session required." });
     return false;
@@ -979,433 +1051,398 @@ function sanitizeAdminUser(user) {
     last_login: user.last_login || null,
     totp_enabled: user.totp_enabled === true,
     totp_pending: Boolean(user.totp_pending),
+    recovery_codes_remaining: user.recovery_code_hashes?.length || 0,
     created_at: user.created_at || null,
     updated_at: user.updated_at || null,
   };
 }
 
-app.get(
-  "/api/admin/session",
-  asyncHandler(async (req, res) => {
-    const store = await loadAdminStore();
-    if (store._error) {
-      res.json({ active: false, bootstrap_required: false, error: store._error, admin_db: ADMIN_DB });
-      return;
-    }
-    const users = store.users || {};
-    if (Object.keys(users).length === 0) {
-      const tokenSession = Boolean(getSessionToken(req));
-      res.json({
-        active: tokenSession,
-        bootstrap_required: true,
-        token_session: tokenSession,
-        admin_db: ADMIN_DB,
-      });
-      return;
-    }
-    const session = getAdminSession(req);
-    res.json({
-      active: Boolean(session),
-      username: session ? session.username : null,
-      bootstrap_required: false,
-      token_session: false,
-      admin_db: ADMIN_DB,
-    });
-  })
-);
+function adminInput(req, field) {
+  const value = req.body?.[field];
+  return typeof value === "string" ? value : "";
+}
 
-app.post(
-  "/api/admin/bootstrap",
-  asyncHandler(async (req, res) => {
+function adminRecord(users, username) {
+  return Object.hasOwn(users, username) ? users[username] : null;
+}
+
+function adminRoute(handler, { sessionRequired = true, write = true } = {}) {
+  const run = async (req, res) => {
     const store = await loadAdminStore();
     if (store._error) {
       res.status(500).json({ error: store._error, admin_db: ADMIN_DB });
       return;
     }
-    const users = store.users || {};
-    if (Object.keys(users).length > 0) {
-      res.status(409).json({ error: "Admin already initialized." });
-      return;
-    }
-    const username = req.body && typeof req.body.username === "string" ? req.body.username.trim() : "";
-    const password = req.body && typeof req.body.password === "string" ? req.body.password : "";
-    if (!username) {
-      res.status(400).json({ error: "Username is required." });
-      return;
-    }
-    const errors = passwordPolicyErrors(password);
-    if (errors.length) {
-      res.status(400).json({ error: `Password policy failed: ${errors.join(",")}` });
-      return;
-    }
-    const record = {
-      username,
-      password: hashPassword(password),
-      enabled: true,
-      failed_attempts: 0,
-      locked_until: null,
-      totp_enabled: false,
-      totp_secret: null,
-      totp_pending: null,
-      totp_last_step: null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
-    users[username] = record;
-    try {
-      await saveAdminStore({ users });
-    } catch (err) {
-      res.status(500).json({ error: `Failed to save admin store at ${ADMIN_DB}: ${err.message}` });
-      return;
-    }
-    await logAdminEvent({ action: "bootstrap", username, status: "success", ...buildAdminAuditContext(req) });
-    res.json({ message: "Admin bootstrap complete", user: sanitizeAdminUser(record) });
-  })
-);
-
-app.post(
-  "/api/admin/login",
-  asyncHandler(async (req, res) => {
-    const username = req.body && typeof req.body.username === "string" ? req.body.username.trim() : "";
-    const password = req.body && typeof req.body.password === "string" ? req.body.password : "";
-    const totp = req.body && typeof req.body.totp === "string" ? req.body.totp.trim() : "";
-    const store = await loadAdminStore();
-    const users = store.users || {};
-    const record = users[username];
-    if (!record || record.enabled === false) {
-      await logAdminEvent({ action: "login", username, status: "error", ...buildAdminAuditContext(req) });
-      res.status(403).json({ error: "Invalid credentials." });
-      return;
-    }
-    if (record.locked_until && new Date(record.locked_until).getTime() > Date.now()) {
-      res.status(429).json({ error: "Account locked. Try later." });
-      return;
-    }
-    const ok = verifyPassword(password, record.password);
-    if (!ok) {
-      record.failed_attempts = (record.failed_attempts || 0) + 1;
-      if (record.failed_attempts >= ADMIN_LOCKOUT_THRESHOLD) {
-        const lockedUntil = new Date(Date.now() + ADMIN_LOCKOUT_MINUTES * 60000);
-        record.locked_until = lockedUntil.toISOString();
-        record.failed_attempts = 0;
-      }
-      record.updated_at = new Date().toISOString();
-      await saveAdminStore({ users });
-      await logAdminEvent({ action: "login", username, status: "error", ...buildAdminAuditContext(req) });
-      res.status(403).json({ error: "Invalid credentials." });
-      return;
-    }
-    if (record.totp_enabled) {
-      const result = verifyTotp(totp, record.totp_secret, record.totp_last_step);
-      if (!result.ok) {
-        record.failed_attempts = (record.failed_attempts || 0) + 1;
-        if (record.failed_attempts >= ADMIN_LOCKOUT_THRESHOLD) {
-          const lockedUntil = new Date(Date.now() + ADMIN_LOCKOUT_MINUTES * 60000);
-          record.locked_until = lockedUntil.toISOString();
-          record.failed_attempts = 0;
-        }
-        record.updated_at = new Date().toISOString();
-        await saveAdminStore({ users });
-        await logAdminEvent({
-          action: "login",
-          username,
-          status: "error",
-          error: result.error,
-          ...buildAdminAuditContext(req),
-        });
-        res.status(403).json({ error: result.error });
-        return;
-      }
-      record.totp_last_step = result.step;
-    }
-    record.failed_attempts = 0;
-    record.locked_until = null;
-    record.last_login = new Date().toISOString();
-    record.updated_at = record.last_login;
-    await saveAdminStore({ users });
-    const sessionId = createAdminSession(username);
-    setAdminSessionCookie(res, sessionId);
-    await logAdminEvent({
-      action: "login",
-      username,
-      status: "success",
-      mfa: record.totp_enabled === true,
-      ...buildAdminAuditContext(req),
-    });
-    res.json({ message: "Admin session established.", username });
-  })
-);
-
-app.post(
-  "/api/admin/logout",
-  asyncHandler(async (req, res) => {
-    clearAdminSession(req);
-    clearAdminSessionCookie(res);
-    res.json({ message: "Admin session cleared." });
-  })
-);
-
-app.post(
-  "/api/admin/totp/enroll",
-  asyncHandler(async (req, res) => {
-    const authorized = await ensureAdminAuthorized(req, res);
-    if (!authorized) {
-      return;
-    }
-    const session = getAdminSession(req);
-    if (!session) {
+    const session = getAdminSession(req, store.users);
+    if (sessionRequired && !session) {
       res.status(401).json({ error: "Admin session required." });
       return;
     }
-    const requested = req.body && typeof req.body.username === "string" ? req.body.username.trim() : "";
-    const username = requested || session.username;
-    if (username !== session.username) {
-      res.status(403).json({ error: "TOTP enrollment is limited to your own account." });
+    await handler(req, res, store, session);
+  };
+  return asyncHandler(async (req, res) => {
+    if (!write) {
+      await run(req, res);
       return;
     }
-    const store = await loadAdminStore();
-    const users = store.users || {};
-    const record = users[username];
-    if (!record) {
-      res.status(404).json({ error: "Admin not found." });
-      return;
-    }
-    if (record.totp_enabled) {
-      res.status(409).json({ error: "TOTP already enabled." });
-      return;
-    }
-    const secret = generateTotpSecret();
-    record.totp_pending = secret;
-    record.updated_at = new Date().toISOString();
-    await saveAdminStore({ users });
-    await logAdminEvent({ action: "totp_enroll", username, status: "success", ...buildAdminAuditContext(req) });
-    res.json({
-      message: "TOTP enrollment started.",
-      secret,
-      otpauth_url: buildOtpAuthUrl(username, secret),
-    });
-  })
-);
+    // Serialize the entire read, check and write within the UI server process.
+    const mutation = adminStoreWrites.then(() => run(req, res));
+    adminStoreWrites = mutation.catch(() => {});
+    await mutation;
+  });
+}
 
-app.post(
-  "/api/admin/totp/verify",
-  asyncHandler(async (req, res) => {
-    const authorized = await ensureAdminAuthorized(req, res);
-    if (!authorized) {
-      return;
-    }
-    const session = getAdminSession(req);
-    if (!session) {
-      res.status(401).json({ error: "Admin session required." });
-      return;
-    }
-    const username = session.username;
-    const code = req.body && typeof req.body.code === "string" ? req.body.code.trim() : "";
-    const store = await loadAdminStore();
-    const users = store.users || {};
-    const record = users[username];
-    if (!record) {
-      res.status(404).json({ error: "Admin not found." });
-      return;
-    }
-    if (!record.totp_pending) {
-      res.status(409).json({ error: "No pending TOTP enrollment." });
-      return;
-    }
-    const result = verifyTotp(code, record.totp_pending, record.totp_last_step);
-    if (!result.ok) {
-      await logAdminEvent({
-        action: "totp_verify",
-        username,
-        status: "error",
-        error: result.error,
-        ...buildAdminAuditContext(req),
-      });
-      res.status(403).json({ error: result.error });
-      return;
-    }
-    record.totp_secret = record.totp_pending;
-    record.totp_pending = null;
-    record.totp_enabled = true;
-    record.totp_last_step = result.step;
-    record.updated_at = new Date().toISOString();
-    await saveAdminStore({ users });
-    await logAdminEvent({ action: "totp_verify", username, status: "success", ...buildAdminAuditContext(req) });
-    res.json({ message: "TOTP enabled.", user: sanitizeAdminUser(record) });
-  })
-);
+function auditAdmin(req, action, username, status, extra = {}) {
+  return logAdminEvent({ action, username, status, ...extra, ...buildAdminAuditContext(req) });
+}
 
-app.post(
-  "/api/admin/totp/disable",
-  asyncHandler(async (req, res) => {
-    const authorized = await ensureAdminAuthorized(req, res);
-    if (!authorized) {
-      return;
-    }
-    const session = getAdminSession(req);
-    if (!session) {
-      res.status(401).json({ error: "Admin session required." });
-      return;
-    }
-    const username = session.username;
-    const code = req.body && typeof req.body.code === "string" ? req.body.code.trim() : "";
-    const store = await loadAdminStore();
-    const users = store.users || {};
-    const record = users[username];
-    if (!record) {
-      res.status(404).json({ error: "Admin not found." });
-      return;
-    }
-    if (!record.totp_enabled || !record.totp_secret) {
-      res.status(409).json({ error: "TOTP not enabled." });
-      return;
-    }
-    const result = verifyTotp(code, record.totp_secret, record.totp_last_step);
-    if (!result.ok) {
-      await logAdminEvent({
-        action: "totp_disable",
-        username,
-        status: "error",
-        error: result.error,
-        ...buildAdminAuditContext(req),
-      });
-      res.status(403).json({ error: result.error });
-      return;
-    }
-    record.totp_enabled = false;
-    record.totp_secret = null;
-    record.totp_pending = null;
-    record.totp_last_step = null;
-    record.updated_at = new Date().toISOString();
-    await saveAdminStore({ users });
-    await logAdminEvent({ action: "totp_disable", username, status: "success", ...buildAdminAuditContext(req) });
-    res.json({ message: "TOTP disabled.", user: sanitizeAdminUser(record) });
-  })
-);
+function newAdmin(username, password) {
+  const now = new Date().toISOString();
+  const record = {
+    username,
+    password: hashPassword(password),
+    enabled: true,
+    failed_attempts: 0,
+    locked_until: null,
+    created_at: now,
+    updated_at: now,
+  };
+  clearAdminMfa(record);
+  return record;
+}
 
-app.get(
-  "/api/admin/users",
-  asyncHandler(async (req, res) => {
-    const authorized = await ensureAdminAuthorized(req, res);
-    if (!authorized) {
-      return;
-    }
-    const store = await loadAdminStore();
-    const users = Object.values(store.users || {}).map(sanitizeAdminUser);
-    res.json({ users });
-  })
-);
+function adminLocked(record) {
+  return Date.parse(record.locked_until) > Date.now();
+}
 
-app.post(
-  "/api/admin/users",
-  asyncHandler(async (req, res) => {
-    const authorized = await ensureAdminAuthorized(req, res);
-    if (!authorized) {
-      return;
-    }
-    const username = req.body && typeof req.body.username === "string" ? req.body.username.trim() : "";
-    const password = req.body && typeof req.body.password === "string" ? req.body.password : "";
-    if (!username) {
-      res.status(400).json({ error: "Username is required." });
-      return;
-    }
-    const errors = passwordPolicyErrors(password);
-    if (errors.length) {
-      res.status(400).json({ error: `Password policy failed: ${errors.join(",")}` });
-      return;
-    }
-    const store = await loadAdminStore();
-    const users = store.users || {};
-    if (users[username]) {
-      res.status(409).json({ error: "Admin already exists." });
-      return;
-    }
-    const record = {
-      username,
-      password: hashPassword(password),
-      enabled: true,
-      failed_attempts: 0,
-      locked_until: null,
-      totp_enabled: false,
-      totp_secret: null,
-      totp_pending: null,
-      totp_last_step: null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
-    users[username] = record;
-    await saveAdminStore({ users });
-    await logAdminEvent({ action: "create_user", username, status: "success", ...buildAdminAuditContext(req) });
-    res.json({ message: "Admin user created", user: sanitizeAdminUser(record) });
-  })
-);
-
-app.put(
-  "/api/admin/users/:username",
-  asyncHandler(async (req, res) => {
-    const authorized = await ensureAdminAuthorized(req, res);
-    if (!authorized) {
-      return;
-    }
-    const store = await loadAdminStore();
-    const users = store.users || {};
-    const record = users[req.params.username];
-    if (!record) {
-      res.status(404).json({ error: "Admin not found." });
-      return;
-    }
-    const password = req.body && typeof req.body.password === "string" ? req.body.password : null;
-    if (password) {
-      const errors = passwordPolicyErrors(password);
-      if (errors.length) {
-        res.status(400).json({ error: `Password policy failed: ${errors.join(",")}` });
-        return;
-      }
-      record.password = hashPassword(password);
-    }
-    if (typeof req.body.enabled === "boolean") {
-      record.enabled = req.body.enabled;
-    }
-    if (req.body.unlock) {
-      record.locked_until = null;
+async function rejectAdminProof(req, res, store, record, { action, username, error, actor }) {
+  const locked = record && adminLocked(record);
+  if (record && !locked) {
+    record.failed_attempts = (record.failed_attempts || 0) + 1;
+    if (record.failed_attempts >= ADMIN_LOCKOUT_THRESHOLD) {
+      record.locked_until = new Date(Date.now() + ADMIN_LOCKOUT_MINUTES * 60_000).toISOString();
       record.failed_attempts = 0;
     }
     record.updated_at = new Date().toISOString();
-    await saveAdminStore({ users });
-    await logAdminEvent({
-      action: "update_user",
-      username: record.username,
-      status: "success",
-      ...buildAdminAuditContext(req),
-    });
-    res.json({ message: "Admin updated", user: sanitizeAdminUser(record) });
-  })
-);
+    await saveAdminStore(store);
+  }
+  await auditAdmin(req, action, username, "error", actor ? { actor } : {});
+  res.status(locked ? 429 : 403).json({ error: locked ? "Account locked. Try later." : error });
+}
 
-app.delete(
-  "/api/admin/users/:username",
-  asyncHandler(async (req, res) => {
-    const authorized = await ensureAdminAuthorized(req, res);
-    if (!authorized) {
-      return;
+function resetAdminLockout(record) {
+  record.failed_attempts = 0;
+  record.locked_until = null;
+  record.updated_at = new Date().toISOString();
+}
+
+app.get("/api/admin/session", asyncHandler(async (req, res) => {
+  const store = await loadAdminStore();
+  if (store._error) {
+    res.json({ active: false, bootstrap_required: false, error: store._error, admin_db: ADMIN_DB });
+    return;
+  }
+  const users = store.users;
+  const bootstrap = Object.keys(users).length === 0;
+  const tokenSession = bootstrap && Boolean(getSessionToken(req));
+  const session = getAdminSession(req, users);
+  res.json({
+    active: Boolean(session) || tokenSession,
+    username: session?.username || null,
+    bootstrap_required: bootstrap,
+    token_session: tokenSession,
+    admin_db: ADMIN_DB,
+  });
+}));
+
+function createAdmin(req, res, store) {
+  const username = adminInput(req, "username").trim();
+  const password = adminInput(req, "password");
+  const errors = passwordPolicyErrors(password);
+  if (!username || errors.length) {
+    const error = username ? `Password policy failed: ${errors.join(",")}` : "Username is required.";
+    res.status(400).json({ error });
+    return null;
+  }
+  if (adminRecord(store.users, username)) {
+    res.status(409).json({ error: "Admin already exists." });
+    return null;
+  }
+  const record = newAdmin(username, password);
+  // A computed property also preserves legacy admin names that match Object prototype keys.
+  store.users = { ...store.users, [username]: record };
+  return record;
+}
+
+app.post("/api/admin/bootstrap", adminRoute(async (req, res, store) => {
+  if (Object.keys(store.users).length) {
+    res.status(409).json({ error: "Admin already initialized." });
+    return;
+  }
+  const record = createAdmin(req, res, store);
+  if (!record) {
+    return;
+  }
+  await saveAdminStore(store);
+  await auditAdmin(req, "bootstrap", record.username, "success");
+  res.json({ message: "Admin bootstrap complete", user: sanitizeAdminUser(record) });
+}, { sessionRequired: false }));
+
+app.post("/api/admin/login", adminRoute(async (req, res, store) => {
+  const username = adminInput(req, "username").trim();
+  const password = adminInput(req, "password");
+  const totp = adminInput(req, "totp").trim();
+  const recoveryCode = adminInput(req, "recovery_code").trim();
+  const record = adminRecord(store.users, username);
+  const proof = { action: "login", username, error: "Invalid credentials." };
+  if (!record || record.enabled === false || adminLocked(record) || !verifyPassword(password, record.password)) {
+    await rejectAdminProof(req, res, store, record?.enabled === false ? null : record, proof);
+    return;
+  }
+  let mfaMethod;
+  if (record.totp_enabled) {
+    if (recoveryCode) {
+      const index = recoveryCodeIndex(record, recoveryCode);
+      if (totp || index < 0) {
+        proof.error = "Invalid recovery code.";
+        await rejectAdminProof(req, res, store, record, proof);
+        return;
+      }
+      record.recovery_code_hashes.splice(index, 1);
+      mfaMethod = "recovery_code";
+    } else {
+      const result = verifyTotp(totp, record.totp_secret, record.totp_last_step);
+      if (!result.ok) {
+        proof.error = result.error;
+        await rejectAdminProof(req, res, store, record, proof);
+        return;
+      }
+      record.totp_last_step = result.step;
+      mfaMethod = "totp";
     }
-    const store = await loadAdminStore();
-    const users = store.users || {};
-    if (!users[req.params.username]) {
-      res.status(404).json({ error: "Admin not found." });
-      return;
-    }
-    delete users[req.params.username];
-    await saveAdminStore({ users });
-    await logAdminEvent({
-      action: "delete_user",
-      username: req.params.username,
-      status: "success",
-      ...buildAdminAuditContext(req),
+  } else if (recoveryCode) {
+    await rejectAdminProof(req, res, store, record, { ...proof, error: "Invalid recovery code." });
+    return;
+  }
+  resetAdminLockout(record);
+  record.last_login = record.updated_at;
+  await saveAdminStore(store);
+  if (mfaMethod === "recovery_code") {
+    revokeAdminSessions(username);
+  }
+  clearAdminSession(req);
+  setAdminSessionCookie(res, createAdminSession(username));
+  await auditAdmin(req, "login", username, "success", { mfa: Boolean(mfaMethod), mfa_method: mfaMethod });
+  res.json({ message: "Admin session established.", username });
+}, { sessionRequired: false }));
+
+app.post("/api/admin/logout", asyncHandler(async (req, res) => {
+  clearAdminSession(req);
+  clearAdminSessionCookie(res);
+  res.json({ message: "Admin session cleared." });
+}));
+
+app.post("/api/admin/totp/enroll", adminRoute(async (req, res, store, session) => {
+  const username = session.username;
+  const requested = adminInput(req, "username").trim();
+  const record = store.users[username];
+  if (requested && requested !== username) {
+    res.status(403).json({ error: "TOTP enrollment is limited to your own account." });
+    return;
+  }
+  if (record.totp_enabled) {
+    res.status(409).json({ error: "TOTP already enabled." });
+    return;
+  }
+  const secret = generateTotpSecret();
+  record.totp_pending = secret;
+  record.updated_at = new Date().toISOString();
+  await saveAdminStore(store);
+  await auditAdmin(req, "totp_enroll", username, "success");
+  res.json({ message: "TOTP enrollment started.", secret, otpauth_url: buildOtpAuthUrl(username, secret) });
+}));
+
+app.post("/api/admin/totp/verify", adminRoute(async (req, res, store, session) => {
+  const username = session.username;
+  const record = store.users[username];
+  if (!record.totp_pending || record.totp_enabled) {
+    res.status(409).json({ error: "No pending TOTP enrollment." });
+    return;
+  }
+  const result = verifyTotp(adminInput(req, "code"), record.totp_pending, record.totp_last_step);
+  if (adminLocked(record) || !result.ok) {
+    await rejectAdminProof(req, res, store, record, {
+      action: "totp_verify", username, error: result.error,
     });
-    res.json({ message: "Admin removed." });
-  })
-);
+    return;
+  }
+  record.totp_secret = record.totp_pending;
+  record.totp_pending = null;
+  record.totp_enabled = true;
+  record.totp_last_step = result.step;
+  resetAdminLockout(record);
+  const recoveryCodes = issueRecoveryCodes(record);
+  await saveAdminStore(store);
+  revokeAdminSessions(username, session);
+  await auditAdmin(req, "totp_verify", username, "success");
+  res.json({ message: "TOTP enabled.", user: sanitizeAdminUser(record), recovery_codes: recoveryCodes });
+}));
+
+function adminTotpProof(req, record, { passwordRequired = true } = {}) {
+  if (adminLocked(record)) {
+    return { ok: false };
+  }
+  if (passwordRequired && !verifyPassword(adminInput(req, "password"), record.password)) {
+    return { ok: false, error: "Invalid credentials." };
+  }
+  return verifyTotp(adminInput(req, "code"), record.totp_secret, record.totp_last_step);
+}
+
+app.post("/api/admin/totp/recovery-codes", adminRoute(async (req, res, store, session) => {
+  const username = session.username;
+  const record = store.users[username];
+  if (!record.totp_enabled) {
+    res.status(409).json({ error: "TOTP not enabled." });
+    return;
+  }
+  const action = "recovery_codes_rotate";
+  const result = adminTotpProof(req, record);
+  if (!result.ok) {
+    await rejectAdminProof(req, res, store, record, { action, username, error: result.error });
+    return;
+  }
+  record.totp_last_step = result.step;
+  resetAdminLockout(record);
+  const recoveryCodes = issueRecoveryCodes(record);
+  await saveAdminStore(store);
+  await auditAdmin(req, action, username, "success");
+  res.json({ message: "Recovery codes replaced.", user: sanitizeAdminUser(record), recovery_codes: recoveryCodes });
+}));
+
+app.post("/api/admin/totp/disable", adminRoute(async (req, res, store, session) => {
+  const username = session.username;
+  const record = store.users[username];
+  if (!record.totp_enabled || !record.totp_secret) {
+    res.status(409).json({ error: "TOTP not enabled." });
+    return;
+  }
+  const action = "totp_disable";
+  const recoveryCode = adminInput(req, "recovery_code").trim();
+  const result = recoveryCode
+    ? {
+        ok: !adminLocked(record) && !adminInput(req, "code").trim() &&
+          verifyPassword(adminInput(req, "password"), record.password) && recoveryCodeIndex(record, recoveryCode) >= 0,
+        error: "Invalid password or recovery code.",
+      }
+    : adminTotpProof(req, record, { passwordRequired: false });
+  if (!result.ok) {
+    await rejectAdminProof(req, res, store, record, { action, username, error: result.error });
+    return;
+  }
+  clearAdminMfa(record);
+  resetAdminLockout(record);
+  await saveAdminStore(store);
+  revokeAdminSessions(username, session);
+  await auditAdmin(req, action, username, "success", { mfa_method: recoveryCode ? "recovery_code" : "totp" });
+  res.json({ message: "TOTP disabled.", user: sanitizeAdminUser(record) });
+}));
+
+app.post("/api/admin/users/:username/mfa-reset", adminRoute(async (req, res, store, session) => {
+  const username = req.params.username;
+  const actor = session.username;
+  const operator = store.users[actor];
+  const target = adminRecord(store.users, username);
+  const action = "mfa_reset";
+  if (username === actor || !operator.totp_enabled || !target?.totp_enabled) {
+    const status = !target ? 404 : username === actor || !operator.totp_enabled ? 403 : 409;
+    await auditAdmin(req, action, username, "error", { actor });
+    res.status(status).json({ error: "MFA reset requires another admin with TOTP enabled and a target with active TOTP." });
+    return;
+  }
+  const result = adminTotpProof(req, operator);
+  if (!result.ok) {
+    await rejectAdminProof(req, res, store, operator, { action, username, error: result.error, actor });
+    return;
+  }
+  operator.totp_last_step = result.step;
+  resetAdminLockout(operator);
+  clearAdminMfa(target);
+  target.updated_at = operator.updated_at;
+  await saveAdminStore(store);
+  revokeAdminSessions(username);
+  await auditAdmin(req, action, username, "success", { actor });
+  res.json({ message: "MFA reset and admin sessions revoked.", user: sanitizeAdminUser(target) });
+}));
+
+app.get("/api/admin/users", adminRoute(async (req, res, store) => {
+  res.json({ users: Object.values(store.users).map(sanitizeAdminUser) });
+}, { write: false }));
+
+app.post("/api/admin/users", adminRoute(async (req, res, store) => {
+  const record = createAdmin(req, res, store);
+  if (!record) {
+    return;
+  }
+  await saveAdminStore(store);
+  await auditAdmin(req, "create_user", record.username, "success");
+  res.json({ message: "Admin user created", user: sanitizeAdminUser(record) });
+}));
+
+function isLastEnabledAdmin(users, username) {
+  return !Object.values(users).some((record) => record.username !== username && record.enabled !== false);
+}
+
+app.put("/api/admin/users/:username", adminRoute(async (req, res, store) => {
+  const record = adminRecord(store.users, req.params.username);
+  if (!record) {
+    res.status(404).json({ error: "Admin not found." });
+    return;
+  }
+  const enabled = req.body?.enabled;
+  if (enabled === false && isLastEnabledAdmin(store.users, record.username)) {
+    res.status(409).json({ error: "Keep at least one enabled admin." });
+    return;
+  }
+  const password = adminInput(req, "password");
+  if (password) {
+    const errors = passwordPolicyErrors(password);
+    if (errors.length) {
+      res.status(400).json({ error: `Password policy failed: ${errors.join(",")}` });
+      return;
+    }
+    record.password = hashPassword(password);
+  }
+  if (typeof enabled === "boolean") {
+    record.enabled = enabled;
+  }
+  if (req.body?.unlock) {
+    resetAdminLockout(record);
+  }
+  record.updated_at = new Date().toISOString();
+  await saveAdminStore(store);
+  if (password || enabled === false) {
+    revokeAdminSessions(record.username);
+  }
+  await auditAdmin(req, "update_user", record.username, "success");
+  res.json({ message: "Admin updated", user: sanitizeAdminUser(record) });
+}));
+
+app.delete("/api/admin/users/:username", adminRoute(async (req, res, store) => {
+  const username = req.params.username;
+  if (!adminRecord(store.users, username)) {
+    res.status(404).json({ error: "Admin not found." });
+    return;
+  }
+  if (isLastEnabledAdmin(store.users, username)) {
+    res.status(409).json({ error: "Keep at least one enabled admin." });
+    return;
+  }
+  delete store.users[username];
+  await saveAdminStore(store);
+  revokeAdminSessions(username);
+  await auditAdmin(req, "delete_user", username, "success");
+  res.json({ message: "Admin removed." });
+}));
 
 app.get(
   "/api/health",
@@ -2353,8 +2390,8 @@ app.get("*", (req, res) => {
 
 async function start() {
   await initHttpClient();
-  app.listen(PORT, HOST, () => {
-    console.log(`Lizard UI listening on http://${HOST}:${PORT}`);
+  const listener = app.listen(PORT, HOST, () => {
+    console.log(`Lizard UI listening on http://${HOST}:${listener.address().port}`);
   });
 }
 

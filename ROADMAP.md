@@ -178,8 +178,9 @@ Acceptance criteria:
 - Admin sessions can be revoked and have explicit TTLs.
 Done:
 - Add optional TOTP MFA enrollment and verification for admin accounts.
-Next:
-- Add recovery codes and admin-side MFA reset workflow.
+- Manage TOTP and one-time recovery codes in Lizard UI Settings. Support replacing a lost authenticator with a password and an unused recovery code, and let another TOTP-enabled admin reset MFA with fresh proof. Revoke affected sessions and audit the change.
+- Serialize UI admin-store writes and publish them atomically. Cover concurrent code use, replay after restart, lockout, malformed-store redaction, and bootstrap and session safeguards.
+- Verify desktop enrollment and phone recovery, code replacement, and MFA reset on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing. Use the real Fortress API and scoped LXD inventory.
 
 ### Path 10.4: Website lifecycle management for PHP sites
 Milestones:

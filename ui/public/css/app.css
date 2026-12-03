@@ -2124,6 +2124,60 @@ body {
   margin: 6px 0 18px;
 }
 
+.admin-security-dialog {
+  --action-ghost-bg: rgb(235 248 219 / 8%);
+  --action-ghost-border: rgb(235 248 219 / 26%);
+  --action-ghost-fg: #e8f3d1;
+  --action-danger-ghost-fg: #ffe4df;
+  box-sizing: border-box;
+  width: min(460px, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+}
+
+.admin-security-dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.admin-security-dialog header {
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.75rem;
+}
+
+.admin-security-dialog h2 {
+  margin: 0;
+}
+
+.admin-security-dialog .auth-label > .auth-input {
+  display: block;
+  margin-top: 0.25rem;
+}
+
+.admin-security-dialog .auth-form + .auth-form {
+  margin-top: 1rem;
+}
+
+.admin-security-dialog .admin-lost-authenticator {
+  --event-item-summary: #e8f3d1;
+  margin: 1rem 0;
+}
+
+.admin-security-dialog .auth-input {
+  min-width: 0;
+  width: 100%;
+}
+
+.admin-security-dialog .admin-recovery-codes {
+  display: grid;
+  width: max-content;
+  max-width: 100%;
+  margin: 0.75rem 0;
+  gap: 0.25rem 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  overflow-wrap: anywhere;
+}
+
 .auth-form {
   display: flex;
   flex-direction: column;

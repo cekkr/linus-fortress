@@ -20,6 +20,31 @@ servers:
 security:
   - ApiKeyAuth: []
   - UserTokenAuth: []
+x-lizard-ui-admin:
+  description: |
+    These routes are hosted by the separate Lizard UI service. Protected routes use
+    the UI-local admin session cookie and responses are marked Cache-Control no-store.
+  operations:
+    POST /api/admin/login:
+      required: [username, password]
+      description: An account with TOTP enabled also requires either totp or recovery_code. Recovery consumes the code and revokes previous admin sessions.
+    GET /api/admin/users:
+      description: Returns account metadata including recovery_codes_remaining.
+    PUT /api/admin/users/{username}:
+      description: Credential changes and disabling an account revoke its sessions. At least one enabled admin must remain.
+    DELETE /api/admin/users/{username}:
+      description: Deletion revokes the account's sessions. At least one enabled admin must remain.
+    POST /api/admin/totp/verify:
+      required: [code]
+      description: Enables TOTP and returns ten one-time recovery_codes.
+    POST /api/admin/totp/disable:
+      description: Disables the signed-in admin's TOTP and clears recovery codes. Supply code, or password and an unused recovery_code.
+    POST /api/admin/totp/recovery-codes:
+      required: [password, code]
+      description: Requires the signed-in admin's password and fresh TOTP. Replaces all existing recovery codes and returns the new recovery_codes.
+    POST /api/admin/users/{username}/mfa-reset:
+      required: [password, code]
+      description: Requires the acting admin's password and fresh TOTP. Clears another admin's MFA and revokes their UI admin sessions.
 paths:
   /status:
     get:

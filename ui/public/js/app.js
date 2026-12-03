@@ -287,6 +287,9 @@ const elements = {
   adminBootstrapConfirm: document.getElementById("admin-bootstrap-confirm"),
   adminMessage: document.getElementById("admin-message"),
   adminBootstrapButton: document.getElementById("admin-bootstrap"),
+  adminSecurity: document.getElementById("admin-security"),
+  adminSecurityContent: document.getElementById("admin-security-content"),
+  adminSecurityMessage: document.getElementById("admin-security-message"),
   logoutButton: document.getElementById("logout"),
 };
 
@@ -2437,7 +2440,10 @@ function buildAppHomeModel(node) {
         pills: [{ label: option.variant || "action" }],
       }));
     model.emptyText = "No fast actions selected.";
-    model.actions = normalizeHomeActions(defaultNode, [{ id: "settings-fast-actions-default", label: "Reset Fast Actions", variant: "ghost" }]);
+    model.actions = normalizeHomeActions(defaultNode, [
+      { id: "settings-fast-actions-default", label: "Reset Fast Actions", variant: "ghost" },
+      ...(state.admin.active && state.admin.username ? [{ id: "admin-security", label: "Admin security", variant: "ghost" }] : []),
+    ]);
     return model;
   }
 
@@ -7266,7 +7272,7 @@ function buildDebugExport(scope = "all") {
   });
 }
 
-async function copyTextToClipboard(text) {
+async function copyTextToClipboard(text, container = document.body) {
   try {
     if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
@@ -7275,19 +7281,19 @@ async function copyTextToClipboard(text) {
   } catch (err) {
     // Fall back to execCommand below.
   }
+  const area = document.createElement("textarea");
   try {
-    const area = document.createElement("textarea");
     area.value = text;
     area.setAttribute("readonly", "");
     area.style.position = "fixed";
     area.style.opacity = "0";
-    document.body.appendChild(area);
+    container.appendChild(area);
     area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return Boolean(ok);
+    return Boolean(document.execCommand("copy"));
   } catch (err) {
     return false;
+  } finally {
+    area.remove();
   }
 }
 
@@ -7436,6 +7442,7 @@ function setAdminState(payload) {
   state.admin.storePath = payload && payload.admin_db ? payload.admin_db : null;
   state.admin.error = payload && payload.error ? payload.error : null;
   if (!state.admin.active) {
+    closeAdminSecurity();
     clearUpgradeHistory();
     clearPackageInventories();
     clearRecipeViews();
@@ -7494,6 +7501,7 @@ function updateAdminUI() {
 
 function showAdminOverlay(message) {
   state.admin.active = false;
+  closeAdminSecurity();
   clearUpgradeHistory();
   clearPackageInventories();
   clearRecipeViews();
@@ -7507,6 +7515,154 @@ function showAdminOverlay(message) {
   updateAuthUI();
   if (elements.adminMessage && !state.admin.bootstrapRequired && !state.admin.error) {
     elements.adminMessage.textContent = message || "";
+  }
+}
+
+function closeAdminSecurity() {
+  if (elements.adminSecurity.open) {
+    elements.adminSecurity.close();
+  }
+  elements.adminSecurityContent.replaceChildren();
+  elements.adminSecurityMessage.textContent = "";
+}
+
+function renderAdminSecurity(users, { secret, recoveryCodes } = {}) {
+  const self = users.find(({ username }) => username === state.admin.username);
+  if (!self) {
+    elements.adminSecurityContent.textContent = "Admin account unavailable.";
+    return;
+  }
+  const passwordInput = `<label class="auth-label">Your admin password
+    <input class="auth-input" name="password" type="password" autocomplete="current-password" required />
+  </label>`;
+  const codeInput = `<label class="auth-label">Authenticator code
+    <input class="auth-input" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
+           autocomplete="one-time-code" required />
+  </label>`;
+  const peers = users.filter((user) => user.username !== self.username && user.totp_enabled);
+  const available = self.recovery_codes_remaining || 0;
+  const peerReset = self.totp_enabled && peers.length ? `
+    <form class="auth-form" data-admin-security-action="reset">
+      <label class="auth-label">Admin to reset
+        <select class="auth-input" name="username" required>
+          <option value="">Select an admin</option>
+          ${peers.map(({ username }) => `<option value="${escapeHtml(username)}">${escapeHtml(username)}</option>`).join("")}
+        </select>
+      </label>
+      ${passwordInput}
+      ${codeInput}
+      <p>Reset removes the selected admin’s authenticator and recovery codes and signs them out.</p>
+      <button class="action danger ghost" type="submit">Reset selected admin’s MFA</button>
+    </form>` : "";
+  const recovery = recoveryCodes ? `
+    <section class="event-item" aria-label="New recovery codes">
+      <p>Save these codes now. Each code can sign in once with your password.</p>
+      <div class="admin-recovery-codes">${recoveryCodes.map((code) => `<code>${escapeHtml(code)}</code>`).join("")}</div>
+      <button class="action ghost" type="button" data-copy-admin-recovery>Copy recovery codes</button>
+    </section>` : "";
+  let controls;
+  if (secret) {
+    controls = `<form class="auth-form" data-admin-security-action="verify">
+      <p>Add this setup key to your authenticator as a time-based account.</p>
+      <code class="auth-input" data-admin-setup-key>${escapeHtml(secret)}</code>
+      ${codeInput}
+      <button class="action" type="submit">Enable authenticator</button>
+    </form>`;
+  } else if (self.totp_enabled) {
+    controls = `<form class="auth-form" data-admin-security-action="rotate">
+      ${passwordInput}
+      ${codeInput}
+      <button class="action" type="submit">Replace recovery codes</button>
+    </form>
+    <form class="auth-form" data-admin-security-action="disable">
+      ${codeInput}
+      <button class="action danger ghost" type="submit">Disable authenticator and recovery codes</button>
+    </form>
+    ${available ? `<details class="event-item admin-lost-authenticator">
+      <summary>Lost your authenticator?</summary>
+      <p>Use your password and an unused recovery code to remove this authenticator and its recovery codes. Then set up a new authenticator.</p>
+      <form class="auth-form" data-admin-security-action="recover">
+        ${passwordInput}
+        <label class="auth-label">Unused recovery code
+          <input class="auth-input" name="recovery_code" autocomplete="off" spellcheck="false" maxlength="27" required />
+        </label>
+        <button class="action danger ghost" type="submit">Remove lost authenticator</button>
+      </form>
+    </details>` : ""}`;
+  } else {
+    controls = `<form class="auth-form" data-admin-security-action="enroll">
+      <button class="action" type="submit">Set up authenticator</button>
+    </form>`;
+  }
+  elements.adminSecurityContent.innerHTML = `
+    <p>${self.totp_enabled ? `Authenticator enabled · ${available} recovery codes remaining` : "Authenticator disabled"}</p>
+    ${recovery}${controls}${peerReset}`;
+  // Keep the account list with the open dialog, alongside its short-lived form state.
+  elements.adminSecurityContent.querySelectorAll("form").forEach((form) => {
+    form.addEventListener("submit", (event) => submitAdminSecurity(event, users));
+  });
+  elements.adminSecurityContent.querySelector("[data-copy-admin-recovery]")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const copied = await copyTextToClipboard(recoveryCodes.join("\n"), elements.adminSecurityContent);
+    if (button.isConnected) {
+      elements.adminSecurityMessage.textContent = copied ? "Recovery codes copied." : "Select and copy the codes above.";
+    }
+  });
+}
+
+async function openAdminSecurity() {
+  const { adminSecurity, adminSecurityContent, adminSecurityMessage } = elements;
+  if (adminSecurity.open) {
+    return;
+  }
+  const loading = document.createElement("p");
+  loading.textContent = "Loading admin security…";
+  adminSecurityContent.replaceChildren(loading);
+  adminSecurity.showModal();
+  try {
+    const { users } = await apiRequest("/api/admin/users");
+    if (loading.isConnected) {
+      renderAdminSecurity(users);
+    }
+  } catch (error) {
+    if (loading.isConnected) {
+      loading.remove();
+      adminSecurityMessage.textContent = error.message;
+    }
+  }
+}
+
+async function submitAdminSecurity(event, users) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const action = form.dataset.adminSecurityAction;
+  const { username, ...proof } = Object.fromEntries(new FormData(form));
+  const paths = { enroll: "enroll", verify: "verify", rotate: "recovery-codes", disable: "disable", recover: "disable" };
+  const path = action === "reset" ? `/api/admin/users/${encodeURIComponent(username)}/mfa-reset` :
+    `/api/admin/totp/${paths[action]}`;
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) {
+    return;
+  }
+  const buttons = elements.adminSecurityContent.querySelectorAll('form button[type="submit"]');
+  buttons.forEach((item) => { item.disabled = true; });
+  form.querySelectorAll("input").forEach((input) => { input.value = ""; });
+  elements.adminSecurityMessage.textContent = "";
+  try {
+    const payload = await apiRequest(path, { method: "POST", body: JSON.stringify(proof) });
+    if (form.isConnected) {
+      const updated = users.map((user) => payload.user?.username === user.username ? payload.user : user);
+      renderAdminSecurity(updated, { secret: payload.secret, recoveryCodes: payload.recovery_codes });
+      elements.adminSecurityMessage.textContent = payload.message;
+      elements.adminSecurityContent.querySelector(action === "enroll" ? "input" : "button")?.focus();
+    }
+  } catch (error) {
+    if (form.isConnected) {
+      elements.adminSecurityMessage.textContent = error.message;
+      form.querySelector("input")?.focus();
+    }
+  } finally {
+    buttons.forEach((item) => { item.disabled = false; });
   }
 }
 
@@ -7625,7 +7781,7 @@ async function handleAdminLogin(event) {
   }
   const username = elements.adminUsername.value.trim();
   const password = elements.adminPassword.value;
-  const totp = elements.adminTotp ? elements.adminTotp.value.trim() : "";
+  const code = elements.adminTotp ? elements.adminTotp.value.trim() : "";
   if (!username || !password) {
     if (elements.adminMessage) {
       elements.adminMessage.textContent = "Username and password are required.";
@@ -7636,9 +7792,14 @@ async function handleAdminLogin(event) {
     elements.adminMessage.textContent = "Authenticating...";
   }
   try {
+    const body = { username, password };
+    if (code) {
+      const field = /^[0-9a-f]{24}$/i.test(code.replaceAll("-", "")) ? "recovery_code" : "totp";
+      body[field] = code;
+    }
     await apiRequest("/api/admin/login", {
       method: "POST",
-      body: JSON.stringify(totp ? { username, password, totp } : { username, password }),
+      body: JSON.stringify(body),
     });
     elements.adminPassword.value = "";
     if (elements.adminTotp) {
@@ -7741,6 +7902,7 @@ async function handleLogin(event) {
 }
 
 async function handleLogout() {
+  closeAdminSecurity();
   clearUpgradeHistory();
   clearPackageInventories();
   clearRecipeViews();
@@ -8735,6 +8897,10 @@ async function deleteHost(name) {
 }
 
 async function handleAction(actionId, node, params = {}) {
+  if (actionId === "admin-security" && node?.id === "settings") {
+    await openAdminSecurity();
+    return;
+  }
   if (isBackupNode(node) && actionId === "container-backups-refresh") {
     await loadContainerBackups(node.context?.container);
     return;
@@ -10507,6 +10673,11 @@ window.addEventListener("DOMContentLoaded", () => {
   if (elements.adminForm) {
     elements.adminForm.addEventListener("submit", handleAdminLogin);
   }
+  elements.adminSecurity.addEventListener("close", () => {
+    if (!elements.adminSecurity.open) {
+      closeAdminSecurity();
+    }
+  });
   if (elements.adminBootstrapForm) {
     elements.adminBootstrapForm.addEventListener("submit", handleAdminBootstrap);
   }
