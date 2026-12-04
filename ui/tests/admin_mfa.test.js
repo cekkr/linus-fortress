@@ -24,7 +24,7 @@ function totp(secret, step) {
   return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
-async function setup(t, { enabled = "1", apiUrl = "http://127.0.0.1:1" } = {}) {
+async function setup(t, { enabled = "1", apiUrl = "http://127.0.0.1:1", adminTtl = "43200" } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "fortress-mfa-"));
   const db = path.join(dir, "admins.json");
   const log = path.join(dir, "audit.jsonl");
@@ -60,6 +60,9 @@ async function setup(t, { enabled = "1", apiUrl = "http://127.0.0.1:1" } = {}) {
         FORTRESS_UI_ADMIN_DB: db,
         FORTRESS_UI_ADMIN_AUDIT_LOG: log,
         FORTRESS_UI_ADMIN_ENABLED: enabled,
+        FORTRESS_UI_ADMIN_SESSION_TTL: adminTtl,
+        FORTRESS_UI_ADMIN_SESSION_COOKIE: "fortress_admin_session",
+        FORTRESS_UI_SESSION_COOKIE: "fortress_session",
         FORTRESS_UI_COOKIE_SECURE: "0",
         FORTRESS_UI_LOCKOUT_THRESHOLD: "3",
         FORTRESS_UI_LOCKOUT_MINUTES: "1",
@@ -211,6 +214,9 @@ test("rotation and peer reset require fresh proof, invalidate old codes and revo
 test("admin mutations guard bootstrap, account ownership and legacy store reads", { timeout: 90_000 }, async (t) => {
   const { db, post, login, request } = await setup(t, { enabled: "0" });
   assert.equal((await post("/users", { username: "guest", password })).status, 401);
+  assert.equal((await request("/sessions")).status, 401);
+  assert.equal((await request("/sessions/others", { method: "DELETE" })).status, 401);
+  assert.equal((await request("/audit")).status, 401);
   const bootstraps = await Promise.all([
     post("/bootstrap", { username: "__proto__", password }),
     post("/bootstrap", { username: "constructor", password }),
@@ -236,16 +242,134 @@ test("admin mutations guard bootstrap, account ownership and legacy store reads"
   assert.ok(!JSON.stringify(session.body).includes("malformed-secret-fixture"));
 });
 
-test("Settings enrollment keeps secrets in the dialog and phone login accepts a recovery code", { timeout: 40_000 }, async (t) => {
-  let browser;
+test("admin session inventory and revocation keep delegated sign-ins paired with their own admin session", async (t) => {
+  const { server } = await startDemoApi(0);
+  t.after(() => server.close());
+  const { db, url, addAdmin, login, post, request, setStep } = await setup(t, {
+    apiUrl: `http://127.0.0.1:${server.address().port}`,
+    adminTtl: "60",
+  });
+  const token = "user-token:demo-admin-activity";
+  async function delegated(cookie, method = "GET") {
+    const response = await fetch(url + "/api/session", {
+      method,
+      headers: { "Content-Type": "application/json", Cookie: cookie || "" },
+      body: method === "POST" ? JSON.stringify({ user_token: token }) : undefined,
+    });
+    return {
+      status: response.status,
+      body: await response.json(),
+      cookie: response.headers.get("set-cookie")?.split(";")[0],
+    };
+  }
+  const bootstrapToken = (await delegated(null, "POST")).cookie;
+  const old = await addAdmin("operator");
+  assert.equal((await delegated(`${old}; ${bootstrapToken}`)).body.session, false);
+  const abandonedToken = (await delegated(old, "POST")).cookie;
+  await setStep(initialStep + 1);
+  const self = (await login("operator")).cookie;
+  const ownToken = (await delegated(self, "POST")).cookie;
+  const peer = await addAdmin("peer", self);
+  const peerToken = (await delegated(peer, "POST")).cookie;
+  const listing = await request("/sessions", { cookie: self });
+  assert.equal(listing.status, 200);
+  assert.equal(listing.cache, "no-store");
+  assert.deepEqual(listing.body.sessions.map(({ current }) => current), [true, false]);
+  assert.equal(Date.parse(listing.body.sessions[0].expires_at) - Date.parse(listing.body.sessions[0].created_at), 60_000);
+  assert.deepEqual(Object.keys(listing.body.sessions[0]).sort(), ["created_at", "current", "expires_at", "ip", "user_agent"]);
+  const authMode = async (cookie) => {
+    const response = await fetch(url + "/api/health", { headers: { Cookie: cookie } });
+    return (await response.json()).fortress.auth_mode;
+  };
+  assert.equal(await authMode(`${self}; ${ownToken}`), "session");
+  assert.equal(await authMode(ownToken), "none");
+  assert.equal((await delegated(`${peer}; ${ownToken}`)).body.session, false);
+  const revoke = await request("/sessions/others", { method: "DELETE", cookie: self, body: { username: "peer" } });
+  assert.deepEqual(revoke.body, { revoked: 1 });
+  assert.equal(revoke.cache, "no-store");
+  assert.equal((await delegated(`${old}; ${abandonedToken}`)).status, 401);
+  assert.equal((await delegated(`${self}; ${ownToken}`)).body.session, true);
+  assert.equal((await delegated(`${peer}; ${peerToken}`)).body.session, true);
+  assert.deepEqual((await request("/sessions/others", { method: "DELETE", cookie: self })).body, { revoked: 0 });
+  assert.equal((await post("/logout", {}, `${peer}; ${peerToken}`)).status, 200);
+  const renewedPeer = (await login("peer")).cookie;
+  assert.equal((await delegated(`${renewedPeer}; ${peerToken}`)).body.session, false);
+  await setStep(initialStep + 3);
+  assert.equal((await request("/sessions", { cookie: self })).status, 401);
+  const fresh = (await login("operator")).cookie;
+  assert.deepEqual((await request("/sessions", { cookie: fresh })).body.sessions.map(({ current }) => current), [true]);
+  assert.equal((await delegated(`${fresh}; ${ownToken}`)).body.session, false);
+  const audit = (await request("/audit", { cookie: fresh })).body.events;
+  assert.ok(audit.some(({ action, username, revoked }) =>
+    action === "revoke_other_sessions" && username === "operator" && revoked === 1));
+  assert.ok(audit.some(({ action, username }) => action === "logout" && username === "peer"));
+  const serialized = JSON.stringify(audit);
+  assert.ok([self, ownToken, password, token].every((value) => !serialized.includes(value)));
+  await fs.writeFile(db, '{"users":{}}');
+  await addAdmin("operator");
+  assert.equal((await request("/sessions", { cookie: fresh })).status, 401);
+});
+
+test("admin audit history bounds the tail and exposes only projected event fields", async (t) => {
+  const { log, addAdmin, request, post } = await setup(t);
+  const session = await addAdmin("operator");
+  const event = { action: "login", username: "operator", status: "success", timestamp: "2026-01-02T03:04:05Z" };
+  const line = (fields) => JSON.stringify({ ...event, ...fields }) + "\n";
+  const unknown = "private-unknown-login-fixture";
+  await fs.writeFile(log, line({ username: "outside-window" }) + "x".repeat(130 * 1024) + "\n" +
+    Array.from({ length: 34 }, (_, index) => line({ actor: `entry-${index}` })).join("") +
+    line({ username: unknown, status: "error", password: "private-legacy-field" }) +
+    line({ username: { toString: "invalid" }, status: "error" }) + line({ action: "unrecognized" }) +
+    line({ timestamp: { toString: "invalid" } }) +
+    "malformed\n" + line({ actor: "incomplete" }).trimEnd());
+  const response = await request("/audit", { cookie: session });
+  assert.equal(response.cache, "no-store");
+  assert.equal(response.body.events.length, 30);
+  assert.deepEqual(response.body.events.slice(0, 3).map(({ username }) => username), [null, null, "operator"]);
+  assert.equal(response.body.events[2].actor, "entry-33");
+  const serialized = JSON.stringify(response.body);
+  for (const hidden of [unknown, "private-legacy-field", "outside-window", "incomplete", "unrecognized"]) {
+    assert.ok(!serialized.includes(hidden));
+  }
+  await fs.writeFile(log, line({ username: "outside-window" }) + "x".repeat(130 * 1024) + "\n" +
+    line({ actor: "inside-window", user_agent: "a".repeat(600) }));
+  const tail = (await request("/audit", { cookie: session })).body.events;
+  assert.equal(tail.length, 1);
+  assert.equal(tail[0].user_agent.length, 300);
+  assert.equal((await post("/login", { username: unknown, password })).status, 403);
+  assert.ok(!(await fs.readFile(log, "utf8")).includes(unknown));
+  await fs.unlink(log);
+  assert.deepEqual((await request("/audit", { cookie: session })).body, { events: [] });
+});
+
+async function adminBrowser(t) {
   try {
     const { default: puppeteer } = await import("puppeteer");
-    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    t.after(() => browser.close());
+    return browser;
   } catch (error) {
     t.skip(`Chromium unavailable: ${error.message}`);
-    return;
+    return null;
   }
-  t.after(() => browser.close());
+}
+
+async function openAdminSettings(page, url, factor) {
+  await page.goto(url);
+  await page.waitForSelector("#admin-overlay", { visible: true });
+  await page.locator("#admin-username").fill("operator");
+  await page.locator("#admin-password").fill(password);
+  if (factor) await page.locator("#admin-totp").fill(factor);
+  await page.locator('#admin-form button[type="submit"]').click();
+  await page.waitForSelector("#auth-overlay", { visible: true });
+  await page.locator("#auth-token").fill("user-token:demo-mfa");
+  await page.locator('#auth-form button[type="submit"]').click();
+  await page.locator('.app-card[data-node-id="settings"] .card-icon-button').click();
+}
+
+test("Settings enrollment keeps secrets in the dialog and phone login accepts a recovery code", { timeout: 40_000 }, async (t) => {
+  const browser = await adminBrowser(t);
+  if (!browser) return;
   const { server } = await startDemoApi(0);
   t.after(() => server.close());
   const { url, addAdmin, login, request } = await setup(t, {
@@ -254,20 +378,8 @@ test("Settings enrollment keeps secrets in the dialog and phone login accepts a 
   await addAdmin("operator");
   const desktop = await browser.newPage();
   await desktop.setViewport({ width: 1440, height: 900 });
-  async function signIn(page, factor) {
-    await page.goto(url);
-    await page.waitForSelector("#admin-overlay", { visible: true });
-    await page.locator("#admin-username").fill("operator");
-    await page.locator("#admin-password").fill(password);
-    if (factor) await page.locator("#admin-totp").fill(factor);
-    await page.locator('#admin-form button[type="submit"]').click();
-    await page.waitForSelector("#auth-overlay", { visible: true });
-    await page.locator("#auth-token").fill("user-token:demo-mfa");
-    await page.locator('#auth-form button[type="submit"]').click();
-    await page.locator('.app-card[data-node-id="settings"] .card-icon-button').click();
-    await page.locator('[data-action-id="admin-security"]').click();
-  }
-  await signIn(desktop);
+  await openAdminSettings(desktop, url);
+  await desktop.locator('[data-action-id="admin-security"]').click();
   const enroll = '[data-admin-security-action="enroll"] button';
   await desktop.locator(enroll).click();
   await desktop.waitForSelector("[data-admin-setup-key]", { visible: true });
@@ -286,7 +398,8 @@ test("Settings enrollment keeps secrets in the dialog and phone login accepts a 
   const context = await browser.createBrowserContext();
   const phone = await context.newPage();
   await phone.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
-  await signIn(phone, recoveryCode);
+  await openAdminSettings(phone, url, recoveryCode);
+  await phone.locator('[data-action-id="admin-security"]').click();
   await phone.waitForFunction(() => document.querySelector("#admin-security-content").textContent.includes("9 recovery codes remaining"));
   const fits = await phone.$eval("#admin-security", (dialog) =>
     dialog.getBoundingClientRect().right <= innerWidth && dialog.clientWidth >= dialog.scrollWidth);
@@ -300,4 +413,42 @@ test("Settings enrollment keeps secrets in the dialog and phone login accepts a 
   await phone.locator(`${recover} input[name="recovery_code"]`).fill(resetCode);
   await phone.locator(`${recover} button`).click();
   await phone.waitForSelector(enroll, { visible: true });
+});
+
+test("Admin activity displays literal audit text and confirms revocation on a phone", { timeout: 45_000 }, async (t) => {
+  const browser = await adminBrowser(t);
+  if (!browser) return;
+  const { server } = await startDemoApi(0);
+  t.after(() => server.close());
+  const { url, log, post } = await setup(t, { apiUrl: `http://127.0.0.1:${server.address().port}` });
+  assert.equal((await post("/bootstrap", { username: "operator", password })).status, 200);
+  const desktop = await browser.newPage();
+  await desktop.setViewport({ width: 1440, height: 900 });
+  const context = await browser.createBrowserContext();
+  const phone = await context.newPage();
+  await phone.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+  await openAdminSettings(desktop, url);
+  await openAdminSettings(phone, url);
+  await fs.appendFile(log, JSON.stringify({
+    action: "login", status: "error", timestamp: "2026-01-02T03:04:05Z",
+    username: "operator", user_agent: "<lab-browser>",
+  }) + "\n");
+  await phone.locator('[data-action-id="admin-activity"]').click();
+  await phone.waitForFunction(() => document.querySelector("#admin-activity-content").textContent.includes("<lab-browser>"));
+  assert.equal(await phone.$("lab-browser"), null);
+  assert.equal(await phone.$eval("#admin-activity", (dialog) =>
+    dialog.getBoundingClientRect().right <= innerWidth && dialog.clientWidth >= dialog.scrollWidth), true);
+  const confirm = "[data-revoke-admin-sessions]";
+  assert.equal(await phone.$eval(".admin-session-revoke", (details) => details.open), false);
+  await phone.locator(".admin-session-revoke summary").click();
+  await phone.locator(confirm).click();
+  await phone.waitForFunction(() => document.querySelector("#admin-activity-message").textContent.includes("1 other session signed out."));
+  await phone.waitForFunction(() => document.querySelector("#admin-activity-content").textContent.includes("Other sessions signed out"));
+  assert.equal(await phone.$(confirm), null);
+  assert.equal(await phone.evaluate(async () => (await fetch("/api/session")).status), 200);
+  await desktop.locator('[data-action-id="admin-activity"]').click();
+  await desktop.waitForSelector("#admin-overlay", { visible: true });
+  assert.equal(await desktop.$eval("#admin-activity-content", (content) => content.textContent), "");
+  await phone.locator('#admin-activity button[type="submit"]').click();
+  await phone.waitForFunction(() => !document.querySelector("#admin-activity-content").textContent);
 });

@@ -84,6 +84,13 @@ const TOTP_WINDOW = Number.parseInt(process.env.FORTRESS_UI_TOTP_WINDOW || "1", 
 const TOTP_STEP_SECONDS = 30;
 const TOTP_DIGITS = 6;
 const RECOVERY_CODE_COUNT = 10;
+const ADMIN_AUDIT_MAX_BYTES = 128 * 1024;
+const ADMIN_AUDIT_MAX_EVENTS = 30;
+const ADMIN_AUDIT_ACTIONS = new Set([
+  "bootstrap", "login", "logout", "create_user", "update_user", "delete_user",
+  "totp_enroll", "totp_verify", "totp_disable", "recovery_codes_rotate", "mfa_reset",
+  "revoke_other_sessions",
+]);
 const DEBUG_ENABLED = !/^(0|false|no)$/i.test(process.env.FORTRESS_DEBUG || "1");
 
 const sessions = new Map();
@@ -408,12 +415,24 @@ function clearAdminMfa(record) {
   delete record.recovery_code_hashes;
 }
 
-function createSession(token, credential) {
+function createSession(req, token, credential) {
+  const { adminSession } = req;
+  clearSession(req);
+  if (adminSession?.tokenSessionId) {
+    sessions.delete(adminSession.tokenSessionId);
+  }
   const id = crypto.randomBytes(24).toString("hex");
   const ttl = Number.isFinite(SESSION_TTL_SECONDS) && SESSION_TTL_SECONDS > 0 ? SESSION_TTL_SECONDS : 0;
   const expiresAt = ttl ? Date.now() + ttl * 1000 : null;
-  sessions.set(id, { token, expiresAt, credential });
+  sessions.set(id, { token, expiresAt, credential, adminSession });
+  if (adminSession) {
+    adminSession.tokenSessionId = id;
+  }
   return id;
+}
+
+function sessionExpired(session) {
+  return session.expiresAt !== null && session.expiresAt <= Date.now();
 }
 
 function getSession(req) {
@@ -426,11 +445,11 @@ function getSession(req) {
   if (!session) {
     return null;
   }
-  if (session.expiresAt && session.expiresAt <= Date.now()) {
+  if (sessionExpired(session)) {
     sessions.delete(sessionId);
     return null;
   }
-  return session;
+  return session.adminSession === req.adminSession ? session : null;
 }
 
 function getSessionToken(req) {
@@ -438,10 +457,8 @@ function getSessionToken(req) {
 }
 
 function clearSession(req) {
-  const cookies = parseCookies(req.headers.cookie);
-  const sessionId = cookies[SESSION_COOKIE];
-  if (sessionId) {
-    sessions.delete(sessionId);
+  if (getSession(req)) {
+    sessions.delete(parseCookies(req.headers.cookie)[SESSION_COOKIE]);
   }
 }
 
@@ -454,7 +471,7 @@ function setSessionCookie(res, sessionId) {
   if (COOKIE_SECURE) {
     cookie += "; Secure";
   }
-  res.setHeader("Set-Cookie", cookie);
+  res.append("Set-Cookie", cookie);
 }
 
 function clearSessionCookie(res) {
@@ -462,7 +479,7 @@ function clearSessionCookie(res) {
   if (COOKIE_SECURE) {
     cookie += "; Secure";
   }
-  res.setHeader("Set-Cookie", cookie);
+  res.append("Set-Cookie", cookie);
 }
 
 async function loadAdminStore() {
@@ -530,8 +547,63 @@ async function logAdminEvent(event) {
 function buildAdminAuditContext(req) {
   return {
     ip: req.ip,
-    user_agent: req.headers["user-agent"] || null,
+    user_agent: auditText(req.headers["user-agent"], 300),
   };
+}
+
+function auditText(value, limit) {
+  return typeof value === "string" ? value.slice(0, limit) || null : null;
+}
+
+async function readAdminAudit(users) {
+  let file;
+  try {
+    file = await fsPromises.open(ADMIN_AUDIT_LOG, "r");
+  } catch (err) {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  }
+  try {
+    const { size } = await file.stat();
+    if (!size) return [];
+    const start = Math.max(0, size - ADMIN_AUDIT_MAX_BYTES);
+    const buffer = Buffer.alloc(size - start);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
+    const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+    // The byte window can start mid-record or end during a concurrent append.
+    lines.pop();
+    if (start) lines.shift();
+    const events = [];
+    for (const line of lines.reverse()) {
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!ADMIN_AUDIT_ACTIONS.has(event?.action) || !["success", "error"].includes(event.status) ||
+          typeof event.timestamp !== "string" || !Number.isFinite(Date.parse(event.timestamp))) {
+        continue;
+      }
+      const username = auditText(event.username, 128);
+      const unknownLogin = event.action === "login" && event.status === "error" &&
+        (typeof event.username !== "string" || !Object.hasOwn(users, event.username));
+      events.push({
+        action: event.action,
+        status: event.status,
+        timestamp: new Date(event.timestamp).toISOString(),
+        username: unknownLogin ? null : username,
+        actor: auditText(event.actor, 128),
+        ip: auditText(event.ip, 64),
+        user_agent: auditText(event.user_agent, 300),
+        revoked: Number.isSafeInteger(event.revoked) && event.revoked >= 0 ? event.revoked : null,
+      });
+      if (events.length === ADMIN_AUDIT_MAX_EVENTS) break;
+    }
+    return events;
+  } finally {
+    await file.close();
+  }
 }
 
 function passwordPolicyErrors(password) {
@@ -576,11 +648,13 @@ function verifyPassword(password, record) {
   return crypto.timingSafeEqual(stored, hash);
 }
 
-function createAdminSession(username) {
+function createAdminSession(req, username) {
+  pruneAdminSessions();
   const id = crypto.randomBytes(24).toString("hex");
   const ttl = Number.isFinite(ADMIN_SESSION_TTL_SECONDS) && ADMIN_SESSION_TTL_SECONDS > 0 ? ADMIN_SESSION_TTL_SECONDS : 0;
-  const expiresAt = ttl ? Date.now() + ttl * 1000 : null;
-  adminSessions.set(id, { username, expiresAt });
+  const createdAt = Date.now();
+  const expiresAt = ttl ? createdAt + ttl * 1000 : null;
+  adminSessions.set(id, { username, createdAt, expiresAt, ...buildAdminAuditContext(req) });
   return id;
 }
 
@@ -594,28 +668,46 @@ function getAdminSession(req, users) {
   if (!session) {
     return null;
   }
-  if ((session.expiresAt && session.expiresAt <= Date.now()) ||
+  if (sessionExpired(session) ||
       !Object.hasOwn(users, session.username) || users[session.username].enabled === false) {
-    adminSessions.delete(sessionId);
+    removeAdminSession(sessionId, session);
     return null;
   }
   return session;
 }
 
-function revokeAdminSessions(username, except) {
+function removeAdminSession(id, session) {
+  adminSessions.delete(id);
+  session.revoked = true;
+  sessions.delete(session.tokenSessionId);
+}
+
+function pruneAdminSessions() {
   for (const [id, session] of adminSessions) {
-    if (session.username === username && session !== except) {
-      adminSessions.delete(id);
+    if (sessionExpired(session)) {
+      removeAdminSession(id, session);
     }
   }
 }
 
-function clearAdminSession(req) {
-  const cookies = parseCookies(req.headers.cookie);
-  const sessionId = cookies[ADMIN_SESSION_COOKIE];
-  if (sessionId) {
-    adminSessions.delete(sessionId);
+function revokeAdminSessions(username, except) {
+  let revoked = 0;
+  for (const [id, session] of adminSessions) {
+    if (session.username === username && session !== except) {
+      removeAdminSession(id, session);
+      revoked += 1;
+    }
   }
+  return revoked;
+}
+
+function clearAdminSession(req) {
+  const id = parseCookies(req.headers.cookie)[ADMIN_SESSION_COOKIE];
+  const session = adminSessions.get(id);
+  if (session) {
+    removeAdminSession(id, session);
+  }
+  return session;
 }
 
 function setAdminSessionCookie(res, sessionId) {
@@ -661,6 +753,7 @@ async function ensureAdminAuthorized(req, res) {
     res.status(401).json({ error: "Admin session required." });
     return false;
   }
+  req.adminSession = session;
   return true;
 }
 
@@ -1184,6 +1277,12 @@ app.post("/api/admin/bootstrap", adminRoute(async (req, res, store) => {
     return;
   }
   await saveAdminStore(store);
+  for (const [id, session] of adminSessions) {
+    removeAdminSession(id, session);
+  }
+  if (ADMIN_ENABLED) {
+    sessions.clear();
+  }
   await auditAdmin(req, "bootstrap", record.username, "success");
   res.json({ message: "Admin bootstrap complete", user: sanitizeAdminUser(record) });
 }, { sessionRequired: false }));
@@ -1194,7 +1293,7 @@ app.post("/api/admin/login", adminRoute(async (req, res, store) => {
   const totp = adminInput(req, "totp").trim();
   const recoveryCode = adminInput(req, "recovery_code").trim();
   const record = adminRecord(store.users, username);
-  const proof = { action: "login", username, error: "Invalid credentials." };
+  const proof = { action: "login", username: record ? username : null, error: "Invalid credentials." };
   if (!record || record.enabled === false || adminLocked(record) || !verifyPassword(password, record.password)) {
     await rejectAdminProof(req, res, store, record?.enabled === false ? null : record, proof);
     return;
@@ -1231,16 +1330,59 @@ app.post("/api/admin/login", adminRoute(async (req, res, store) => {
     revokeAdminSessions(username);
   }
   clearAdminSession(req);
-  setAdminSessionCookie(res, createAdminSession(username));
+  setAdminSessionCookie(res, createAdminSession(req, username));
+  if (ADMIN_ENABLED) {
+    clearSession(req);
+    clearSessionCookie(res);
+  }
   await auditAdmin(req, "login", username, "success", { mfa: Boolean(mfaMethod), mfa_method: mfaMethod });
   res.json({ message: "Admin session established.", username });
 }, { sessionRequired: false }));
 
 app.post("/api/admin/logout", asyncHandler(async (req, res) => {
-  clearAdminSession(req);
+  const session = clearAdminSession(req);
   clearAdminSessionCookie(res);
+  if (ADMIN_ENABLED) {
+    clearSession(req);
+    clearSessionCookie(res);
+  }
+  if (session && !sessionExpired(session)) {
+    await auditAdmin(req, "logout", session.username, "success");
+  }
   res.json({ message: "Admin session cleared." });
 }));
+
+app.get("/api/admin/sessions", adminRoute(async (req, res, store, current) => {
+  pruneAdminSessions();
+  const sessions = Array.from(adminSessions.values()).reverse()
+    .filter((session) => session.username === current.username)
+    .map((session) => ({
+      current: session === current,
+      created_at: new Date(session.createdAt).toISOString(),
+      expires_at: session.expiresAt === null ? null : new Date(session.expiresAt).toISOString(),
+      ip: session.ip,
+      user_agent: session.user_agent,
+    }));
+  sessions.sort((left, right) => Number(right.current) - Number(left.current));
+  res.json({ sessions });
+}, { write: false }));
+
+app.delete("/api/admin/sessions/others", adminRoute(async (req, res, store, current) => {
+  pruneAdminSessions();
+  const revoked = revokeAdminSessions(current.username, current);
+  await auditAdmin(req, "revoke_other_sessions", current.username, "success", { revoked });
+  res.json({ revoked });
+}));
+
+app.get("/api/admin/audit", adminRoute(async (req, res, store) => {
+  try {
+    const events = await readAdminAudit(store.users);
+    res.json({ events });
+  } catch (err) {
+    console.warn("Failed to read admin audit log:", err.code || "unknown");
+    res.status(500).json({ error: "Unable to read admin activity." });
+  }
+}, { write: false }));
 
 app.post("/api/admin/totp/enroll", adminRoute(async (req, res, store, session) => {
   const username = session.username;
@@ -1447,6 +1589,14 @@ app.delete("/api/admin/users/:username", adminRoute(async (req, res, store) => {
 app.get(
   "/api/health",
   asyncHandler(async (req, res) => {
+    // Health is public. Describe a paired token session only when both cookies match.
+    if (ADMIN_ENABLED) {
+      const id = parseCookies(req.headers.cookie)[ADMIN_SESSION_COOKIE];
+      const session = adminSessions.get(id);
+      if (session && !sessionExpired(session)) {
+        req.adminSession = session;
+      }
+    }
     res.json({
       status: "ok",
       ui: {
@@ -1488,7 +1638,11 @@ app.post(
       return;
     }
     const status = await fortressRequest("GET", "/status", null, resolvedToken);
-    const sessionId = createSession(resolvedToken, readCredential(status));
+    if (req.adminSession && (req.adminSession.revoked || sessionExpired(req.adminSession))) {
+      res.status(401).json({ error: "Admin session required." });
+      return;
+    }
+    const sessionId = createSession(req, resolvedToken, readCredential(status));
     setSessionCookie(res, sessionId);
     res.json({ message: "Session established." });
   })
@@ -1506,7 +1660,6 @@ app.delete(
 app.get(
   "/api/apps",
   asyncHandler(async (req, res) => {
-    const modules = await loadModules();
     let containers = [];
     let fortressStatus = "ok";
     let fortressError = null;
@@ -1521,6 +1674,7 @@ app.get(
       fortressStatus = "error";
       fortressError = err.message;
     }
+    const modules = await loadModules();
     const { rootId, nodes } = buildAppGraph(modules, containers);
     res.json({
       rootId,

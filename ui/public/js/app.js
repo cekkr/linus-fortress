@@ -290,6 +290,9 @@ const elements = {
   adminSecurity: document.getElementById("admin-security"),
   adminSecurityContent: document.getElementById("admin-security-content"),
   adminSecurityMessage: document.getElementById("admin-security-message"),
+  adminActivity: document.getElementById("admin-activity"),
+  adminActivityContent: document.getElementById("admin-activity-content"),
+  adminActivityMessage: document.getElementById("admin-activity-message"),
   logoutButton: document.getElementById("logout"),
 };
 
@@ -2442,7 +2445,10 @@ function buildAppHomeModel(node) {
     model.emptyText = "No fast actions selected.";
     model.actions = normalizeHomeActions(defaultNode, [
       { id: "settings-fast-actions-default", label: "Reset Fast Actions", variant: "ghost" },
-      ...(state.admin.active && state.admin.username ? [{ id: "admin-security", label: "Admin security", variant: "ghost" }] : []),
+      ...(state.admin.active && state.admin.username ? [
+        { id: "admin-security", label: "Admin security", variant: "ghost" },
+        { id: "admin-activity", label: "Admin activity", variant: "ghost" },
+      ] : []),
     ]);
     return model;
   }
@@ -7443,6 +7449,7 @@ function setAdminState(payload) {
   state.admin.error = payload && payload.error ? payload.error : null;
   if (!state.admin.active) {
     closeAdminSecurity();
+    closeAdminActivity();
     clearUpgradeHistory();
     clearPackageInventories();
     clearRecipeViews();
@@ -7502,6 +7509,7 @@ function updateAdminUI() {
 function showAdminOverlay(message) {
   state.admin.active = false;
   closeAdminSecurity();
+  closeAdminActivity();
   clearUpgradeHistory();
   clearPackageInventories();
   clearRecipeViews();
@@ -7524,6 +7532,111 @@ function closeAdminSecurity() {
   }
   elements.adminSecurityContent.replaceChildren();
   elements.adminSecurityMessage.textContent = "";
+}
+
+function closeAdminActivity() {
+  if (elements.adminActivity.open) {
+    elements.adminActivity.close();
+  }
+  elements.adminActivityContent.replaceChildren();
+  elements.adminActivityMessage.textContent = "";
+}
+
+function renderAdminActivity(sessions, events, auditError) {
+  const actionLabels = {
+    bootstrap: "Admin setup",
+    login: "Sign-in",
+    logout: "Sign-out",
+    create_user: "Admin added",
+    update_user: "Admin updated",
+    delete_user: "Admin removed",
+    totp_enroll: "Authenticator setup started",
+    totp_verify: "Authenticator enabled",
+    totp_disable: "Authenticator disabled",
+    recovery_codes_rotate: "Recovery codes replaced",
+    mfa_reset: "MFA reset",
+    revoke_other_sessions: "Other sessions signed out",
+  };
+  const origin = ({ ip, user_agent: agent }) => [ip, agent]
+    .filter(Boolean).map(escapeHtml).join(" · ");
+  const time = (value) => escapeHtml(new Date(value).toLocaleString());
+  const sessionRows = sessions.map((session) => `
+    <article class="event-item admin-activity-row">
+      <strong>${session.current ? "Current session" : "Other session"}</strong>
+      <div>Signed in ${time(session.created_at)}</div>
+      <div>${session.expires_at ? `Expires ${time(session.expires_at)}` : "No expiry configured"}</div>
+      <div>${origin(session)}</div>
+    </article>`).join("");
+  const eventRows = events.map((event) => `
+    <article class="event-item admin-activity-row${event.status === "error" ? " error" : ""}">
+      <strong>${escapeHtml(actionLabels[event.action] || "Admin activity")} · ${event.status === "error" ? "Failed" : "Succeeded"}</strong>
+      <div>${[event.username, event.actor ? `by ${event.actor}` : null].filter(Boolean).map(escapeHtml).join(" · ")}</div>
+      <div>${time(event.timestamp)}${Number.isInteger(event.revoked) ? ` · ${event.revoked} signed out` : ""}</div>
+      <div>${origin(event)}</div>
+    </article>`).join("");
+  const { adminActivityContent } = elements;
+  adminActivityContent.innerHTML = `
+    <section aria-labelledby="admin-active-sessions">
+      <h3 id="admin-active-sessions">Your active sessions</h3>
+      ${sessionRows}
+      ${sessions.some(({ current }) => !current) ? `
+        <details class="event-item admin-session-revoke">
+          <summary>Sign out other sessions</summary>
+          <p>Other browsers signed in to your admin account will need to sign in again.</p>
+          <button class="action danger ghost" type="button" data-revoke-admin-sessions>Confirm sign-out</button>
+        </details>` : ""}
+    </section>
+    <section aria-labelledby="admin-recent-events">
+      <h3 id="admin-recent-events">Recent admin activity</h3>
+      ${auditError ? `<p>${escapeHtml(auditError)}</p><button class="action ghost" data-retry-admin-activity>Retry</button>` :
+        eventRows || "<p>No recent activity recorded.</p>"}
+    </section>`;
+  adminActivityContent.querySelector("[data-retry-admin-activity]")?.addEventListener("click", () => loadAdminActivity());
+  adminActivityContent.querySelector("[data-revoke-admin-sessions]")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    elements.adminActivityMessage.textContent = "";
+    try {
+      const { revoked } = await apiRequest("/api/admin/sessions/others", { method: "DELETE" });
+      if (button.isConnected) {
+        await loadAdminActivity(`${revoked} other ${revoked === 1 ? "session" : "sessions"} signed out.`);
+      }
+    } catch (error) {
+      if (button.isConnected) {
+        elements.adminActivityMessage.textContent = error.message;
+        button.disabled = false;
+      }
+    }
+  });
+}
+
+async function loadAdminActivity(message = "") {
+  const { adminActivityContent, adminActivityMessage } = elements;
+  const loading = document.createElement("p");
+  loading.textContent = "Loading admin activity…";
+  adminActivityContent.replaceChildren(loading);
+  adminActivityMessage.textContent = message;
+  try {
+    const [{ sessions }, audit] = await Promise.all([
+      apiRequest("/api/admin/sessions"),
+      apiRequest("/api/admin/audit").catch((error) => ({ events: [], error: error.message })),
+    ]);
+    if (loading.isConnected) {
+      renderAdminActivity(sessions, audit.events, audit.error);
+      if (message) {
+        elements.adminActivity.querySelector("header button").focus();
+      }
+    }
+  } catch (error) {
+    if (loading.isConnected) {
+      loading.textContent = error.message;
+      const retry = document.createElement("button");
+      retry.className = "action ghost";
+      retry.textContent = "Retry";
+      retry.addEventListener("click", () => loadAdminActivity(message));
+      loading.after(retry);
+    }
+  }
 }
 
 function renderAdminSecurity(users, { secret, recoveryCodes } = {}) {
@@ -7903,6 +8016,7 @@ async function handleLogin(event) {
 
 async function handleLogout() {
   closeAdminSecurity();
+  closeAdminActivity();
   clearUpgradeHistory();
   clearPackageInventories();
   clearRecipeViews();
@@ -8899,6 +9013,11 @@ async function deleteHost(name) {
 async function handleAction(actionId, node, params = {}) {
   if (actionId === "admin-security" && node?.id === "settings") {
     await openAdminSecurity();
+    return;
+  }
+  if (actionId === "admin-activity" && node?.id === "settings") {
+    elements.adminActivity.showModal();
+    await loadAdminActivity();
     return;
   }
   if (isBackupNode(node) && actionId === "container-backups-refresh") {
@@ -10676,6 +10795,11 @@ window.addEventListener("DOMContentLoaded", () => {
   elements.adminSecurity.addEventListener("close", () => {
     if (!elements.adminSecurity.open) {
       closeAdminSecurity();
+    }
+  });
+  elements.adminActivity.addEventListener("close", () => {
+    if (!elements.adminActivity.open) {
+      closeAdminActivity();
     }
   });
   if (elements.adminBootstrapForm) {

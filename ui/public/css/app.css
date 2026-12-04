@@ -2178,6 +2178,16 @@ body {
   overflow-wrap: anywhere;
 }
 
+#admin-activity .admin-activity-row,
+#admin-activity .admin-session-revoke {
+  margin: 0.5rem 0;
+  overflow-wrap: anywhere;
+}
+
+#admin-activity .admin-session-revoke summary {
+  color: inherit;
+}
+
 .auth-form {
   display: flex;
   flex-direction: column;

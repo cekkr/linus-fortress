@@ -181,6 +181,8 @@ Done:
 - Manage TOTP and one-time recovery codes in Lizard UI Settings. Support replacing a lost authenticator with a password and an unused recovery code, and let another TOTP-enabled admin reset MFA with fresh proof. Revoke affected sessions and audit the change.
 - Serialize UI admin-store writes and publish them atomically. Cover concurrent code use, replay after restart, lockout, malformed-store redaction, and bootstrap and session safeguards.
 - Verify desktop enrollment and phone recovery, code replacement, and MFA reset on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing. Use the real Fortress API and scoped LXD inventory.
+- Show active sessions and recent admin audit events in Lizard UI Settings. Let an admin sign out their other sessions and retain the current session. Bind delegated UI token sessions to the exact admin session when the gate is enabled. Cover expiry, account isolation, audit redaction, and sign-out in API and browser tests.
+- Validate Admin activity in desktop and phone Chromium against the installed AlmaLinux 10.2 x86_64 QEMU guest with SELinux enforcing and LXD 5.21.10. Verify that phone sign-out ends the desktop admin and delegated sessions while keeping the phone and a peer admin active. Check the revocation and failed sign-in in the UI audit log and correlate the scoped Fortress status request in SQLite.
 
 ### Path 10.4: Website lifecycle management for PHP sites
 Milestones:

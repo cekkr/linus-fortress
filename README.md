@@ -37,6 +37,7 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | ![Container Accounts showing local users and supplementary group membership](docs/screenshots/container-accounts.webp) | ![Review of a shared directory and its mount path in two containers](docs/screenshots/container-shared-mounts.webp) |
 | **Accounts** shows local identities and lets authorized operators review user and group changes. | **Shared Mounts** shows mounted directories and lets operators review attachments and detachments. |
 | ![Admin security settings](docs/screenshots/admin-security.webp) | **Admin security** manages authenticators and one-time recovery codes. |
+| ![Admin activity settings](docs/screenshots/admin-activity.webp) | **Admin activity** shows active sessions and recent sign-ins and account changes. |
 
 </details>
 
@@ -116,6 +117,8 @@ Note: the UI admin store is local to the UI server process (default `/var/lib/fo
 The admin store file is initialized on the first UI request, even before bootstrap, so you can verify the path exists.
 
 Open **Settings → Admin security** to set up a time-based authenticator. Save the ten recovery codes when Lizard UI displays them. Each code works once with your admin password and signs out your previous admin sessions at sign-in. Replace the full set with your password and a fresh authenticator code. If you lose your authenticator, use **Lost your authenticator?** with your password and another unused recovery code, then enroll a replacement. If you also lose the recovery codes, another administrator with TOTP enabled can reset your MFA using their own password and a fresh code.
+
+Open **Settings → Admin activity** to see your sign-in times, expiry times, and browser details. Use **Sign out other sessions** to keep this browser signed in and end your other admin sessions. Recent activity includes successful and failed sign-ins, account and MFA changes, and session revocations. With the admin gate enabled, ending an admin session also clears its delegated-token session in Lizard UI. Enter your delegated token again when signing in without a server-configured API credential, including after first-admin setup.
 
 Delegated token notes:
 - The WebUI validates delegated tokens by calling `GET /status`, so the token must include `read_status`.
@@ -731,10 +734,19 @@ The UI runs its own admin session cookie (see `FORTRESS_UI_ADMIN_SESSION_COOKIE`
 - When TOTP is enabled, supply either `totp` or `recovery_code`. A successful recovery consumes that code and revokes previous admin sessions. Failed second-factor attempts count toward the account lockout.
 
 #### `POST /api/admin/logout`
-- Destroys the current UI admin session.
+- Destroys the current UI admin session and records sign-out. With the admin gate enabled, it also clears the paired UI token session.
 
 #### `GET /api/admin/session`
 - Returns the active UI admin session details.
+
+#### `GET /api/admin/sessions`
+- Lists active sessions for the signed-in admin. Returns `current`, `created_at`, `expires_at`, `ip`, and `user_agent` for each session. `expires_at` is null when the UI admin session TTL is disabled.
+
+#### `DELETE /api/admin/sessions/others`
+- Ends the signed-in admin's other sessions and records the `revoked` count. The current session stays active. Paired UI token sessions also end when the admin gate is enabled.
+
+#### `GET /api/admin/audit`
+- Returns up to 30 recent UI admin events from the last 128 KiB of the local admin audit log, newest first. Available to signed-in UI admins. Responses include event type, outcome, timestamp, admin and actor when available, client IP and user agent, and revocation count when applicable. Admin session and audit responses use `Cache-Control: no-store`.
 
 #### `GET /api/admin/users` / `POST /api/admin/users`
 - Lists or creates UI admin accounts (session required). The listing includes the number of remaining recovery codes.

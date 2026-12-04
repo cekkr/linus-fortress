@@ -28,6 +28,17 @@ x-lizard-ui-admin:
     POST /api/admin/login:
       required: [username, password]
       description: An account with TOTP enabled also requires either totp or recovery_code. Recovery consumes the code and revokes previous admin sessions.
+    POST /api/admin/logout:
+      description: Ends the current admin session and its paired UI token session when the admin gate is enabled.
+    GET /api/admin/sessions:
+      description: Lists only the signed-in admin's active sessions, current first. The expiry may be null when TTL is disabled.
+      session_fields: [current, created_at, expires_at, ip, user_agent]
+    DELETE /api/admin/sessions/others:
+      description: Ends the signed-in admin's other sessions and paired UI token sessions, keeps the current session active, and audits the revoked count.
+      response_fields: [revoked]
+    GET /api/admin/audit:
+      description: Returns up to 30 recent events from the last 128 KiB of the UI-local admin audit log, newest first. Requires an admin session.
+      event_fields: [action, status, timestamp, username, actor, ip, user_agent, revoked]
     GET /api/admin/users:
       description: Returns account metadata including recovery_codes_remaining.
     PUT /api/admin/users/{username}:

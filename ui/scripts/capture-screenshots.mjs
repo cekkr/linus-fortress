@@ -388,6 +388,18 @@ const SHOTS = [
     },
   },
   {
+    id: "admin-activity",
+    title: "Admin activity",
+    caption: "Active sessions and recent activity in Settings.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "settings");
+      await page.locator('[data-action-id="admin-activity"]').click();
+      await page.waitForSelector("#admin-recent-events");
+      await settle(page);
+    },
+  },
+  {
     id: "mobile-deck",
     title: "Mobile layout",
     caption: "The deck at phone width.",
