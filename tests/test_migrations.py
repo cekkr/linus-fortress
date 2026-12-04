@@ -2,11 +2,20 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "py")))
 
-from fortress.migrations import MigrationEngine, load_ledger_entries, migrate_record, migrate_store_payload
+from fortress.migrations import MigrationEngine, load_ledger_entries, load_schema_registry, migrate_record, migrate_store_payload
+from fortress.firewall import get_ddos_policy, update_ddos_policy
+from fortress.storage import json_store_lock
+
+
+SCHEMA_DIR = str(Path(__file__).resolve().parents[1] / "schemas")
 
 
 class MigrationRecordTests(unittest.TestCase):
@@ -68,6 +77,52 @@ class MigrationRecordTests(unittest.TestCase):
 
 
 class MigrationEngineTests(unittest.TestCase):
+    def test_schema_registry_ignores_hidden_and_invalid_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            schemas = Path(tmpdir)
+            (schemas / "valid.json").write_text('{"store": "valid", "fields": ["name"]}')
+            (schemas / "._valid.json").write_text('{"store": "metadata"}')
+            (schemas / "undecodable.json").write_bytes(b"\xff")
+            (schemas / "array.json").write_text("[]")
+            self.assertEqual(list(load_schema_registry(tmpdir)), ["valid"])
+
+    def test_firewall_schema_does_not_create_a_missing_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "ddos_policy.json")
+            store = "firewall_ddos_policy"
+            engine = MigrationEngine(SCHEMA_DIR, tmpdir, {store: path})
+            engine.apply([store])
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(get_ddos_policy(path), {"enabled": False, "profile": "baseline"})
+
+    def test_firewall_migration_reads_after_concurrent_policy_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = str(Path(tmpdir) / "ddos_policy.json")
+            store = "firewall_ddos_policy"
+            engine = MigrationEngine(SCHEMA_DIR, tmpdir, {store: path})
+            update_ddos_policy({"enabled": False, "profile": "baseline", "note": "prior policy"}, path)
+            migration_requested_lock = threading.Event()
+
+            def signal_store_lock(store_path):
+                migration_requested_lock.set()
+                return json_store_lock(store_path)
+
+            with patch("fortress.migrations.json_store_lock", side_effect=signal_store_lock):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with json_store_lock(path):
+                        migration = pool.submit(engine.apply, [store])
+                        self.assertTrue(migration_requested_lock.wait(timeout=5))
+                        update_ddos_policy({"enabled": True, "conn_limit": 15, "note": "new policy"}, path)
+                    result = migration.result(timeout=5)
+
+            self.assertEqual(result["applied"], [store])
+            self.assertEqual(
+                get_ddos_policy(path),
+                {"enabled": True, "conn_limit": 15, "_legacy": {"note": "new policy"}},
+            )
+            update_ddos_policy({"enabled": True, "conn_limit": 25}, path)
+            self.assertEqual(get_ddos_policy(path)["_legacy"], {"note": "new policy"})
+
     def test_apply_updates_versions_even_when_no_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             schema_dir = os.path.join(tmpdir, "schemas")
@@ -166,13 +221,10 @@ class SchemaFieldCoverageTests(unittest.TestCase):
     wiping recipe history from the live record).
     """
 
-    SCHEMA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "schemas"))
     PY_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "py"))
 
     def setUp(self) -> None:
-        from fortress.migrations import load_schema_registry
-
-        self.registry = load_schema_registry(self.SCHEMA_DIR)
+        self.registry = load_schema_registry(SCHEMA_DIR)
 
     def _assert_no_legacy(self, store: str, record: dict) -> None:
         migrated, actions = migrate_record(record, self.registry[store])

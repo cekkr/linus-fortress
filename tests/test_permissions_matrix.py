@@ -598,6 +598,56 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
         self.assertFalse(response["reload"].get("scheduled"))
         self.assertEqual(len(background_tasks.tasks), 0)
 
+    def test_firewall_policy_migration_plans_applies_and_restores_without_host_commands(self) -> None:
+        from fastapi.testclient import TestClient
+
+        store = "firewall_ddos_policy"
+        engine = self.module.MIGRATION_ENGINE
+        self.assertEqual(engine.store_paths[store], os.path.join(self.module.FIREWALL_STATE_DIR, "ddos_policy.json"))
+        path = Path(self.module.FIREWALL_DDOS_POLICY_PATH)
+        engine.migrations_dir = os.path.join(self.tmpdir.name, "migrations")
+        engine.store_paths[store] = str(path)
+        payload = self.module.DdosPolicyRequest(
+            enabled=True, profile="baseline", conn_limit=25, ports=[443], allowlist=["192.0.2.0/24"],
+        ).dict(exclude={"dry_run"})
+        self.assertEqual(set(payload), set(engine._schemas()[store]["fields"]))
+        self._write_json(str(path), {**payload, "operator_note": "keep"})
+        original = path.read_bytes()
+        self._write_json(self.module.API_USERS_DB, {
+            "token-migration": {"username": "migrate", "permissions": ["migration_admin"]},
+            "token-firewall": {"username": "firewall", "permissions": ["firewall_admin"]},
+        })
+        migrations = {"X-User-Token": "token-migration"}
+        firewall = {"X-User-Token": "token-firewall"}
+        with TestClient(self.module.app) as client, mock.patch.object(self.module, "run_command") as command:
+            denied = client.post("/migrations/apply", headers=firewall, json={"stores": [store]})
+            self.assertEqual(denied.status_code, 403)
+            plan = client.post("/migrations/plan", headers=migrations, json={"stores": [store]}).json()["plan"]
+            self.assertEqual([entry["store"] for entry in plan], [store])
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(os.path.exists(engine.migrations_dir))
+            apply = client.post("/migrations/apply", headers=migrations, json={"stores": [store]})
+            self.assertEqual(apply.status_code, 200)
+            backup = Path(apply.json()["backups"][0])
+            self.assertEqual(backup.read_bytes(), original)
+            policy = client.get("/firewall/ddos", headers=firewall).json()["policy"]
+            self.assertEqual(policy, {**payload, "_legacy": {"operator_note": "keep"}})
+            migrated = path.read_bytes()
+            patch_id = apply.json()["patch_id"]
+            self.module.update_ddos_policy({**payload, "conn_limit": 50}, str(path))
+            dry_run = client.post("/migrations/rollback", headers=migrations, json={"patch_id": patch_id, "dry_run": True})
+            self.assertEqual(dry_run.json()["changed_stores"], [store])
+            blocked = client.post("/migrations/rollback", headers=migrations, json={"patch_id": patch_id})
+            self.assertEqual(blocked.status_code, 409)
+            self.assertEqual(blocked.json()["detail"]["changed_stores"], [store])
+            self.assertEqual(json.loads(path.read_bytes())["conn_limit"], 50)
+            path.write_bytes(migrated)
+            rollback = client.post("/migrations/rollback", headers=migrations, json={"patch_id": patch_id})
+            self.assertEqual(rollback.status_code, 200)
+            self.assertEqual(rollback.json()["restored"], [store])
+            self.assertEqual(path.read_bytes(), original)
+            command.assert_not_called()
+
     def test_system_update_reload_applies_migrations_and_schedules_restart(self) -> None:
         payload = self.module.SystemUpdateReloadRequest(apply_migrations=True, restart_mode="screen", auto_stash=False)
         background_tasks = self.module.BackgroundTasks()

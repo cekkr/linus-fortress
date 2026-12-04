@@ -7,11 +7,13 @@ import fs from "fs";
 import fsPromises from "fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { createAppRegistry } from "./app-manifests.js";
 
 let fetchFn;
 let dispatcher;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const loadModules = createAppRegistry(path.join(__dirname, "apps"));
 
 function loadEnvFileSync(filePath, force = false) {
   try {
@@ -972,42 +974,6 @@ function fortressRequestFor(req, method, apiPath, body, { clientResponse, ...opt
   });
 }
 
-async function findAppFiles(dir, collected = []) {
-  const entries = await fsPromises.readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.name.startsWith(".")) {
-      continue;
-    }
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await findAppFiles(fullPath, collected);
-      continue;
-    }
-    if (entry.isFile() && entry.name === "app.json") {
-      collected.push(fullPath);
-    }
-  }
-  return collected;
-}
-
-async function loadModules() {
-  const appsRoot = path.join(__dirname, "apps");
-  const files = await findAppFiles(appsRoot);
-  const modules = [];
-  for (const file of files) {
-    const raw = await fsPromises.readFile(file, "utf8");
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.id && parsed.title) {
-        modules.push(parsed);
-      }
-    } catch (err) {
-      console.warn(`Skipping invalid module ${file}: ${err.message}`);
-    }
-  }
-  return modules;
-}
-
 function buildAppGraph(modules, containers) {
   const rootModule = modules.find((module) => module.root);
   const rootId = rootModule ? rootModule.id : "home";
@@ -1674,13 +1640,15 @@ app.get(
       fortressStatus = "error";
       fortressError = err.message;
     }
-    const modules = await loadModules();
+    const { modules, status: manifestStatus } = await loadModules();
     const { rootId, nodes } = buildAppGraph(modules, containers);
+    res.set("Cache-Control", "no-store");
     res.json({
       rootId,
       nodes,
       containers,
       credential,
+      manifest_status: manifestStatus,
       fortress: {
         status: fortressStatus,
         error: fortressError,

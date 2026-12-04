@@ -1,0 +1,22 @@
+{
+  "store": "firewall_ddos_policy",
+  "schema_version": "1",
+  "record_type": "object",
+  "fields": [
+    "enabled",
+    "profile",
+    "rate_limit_per_sec",
+    "burst",
+    "conn_limit",
+    "ban_minutes",
+    "allowlist",
+    "denylist",
+    "log_only",
+    "ports",
+    "protocol"
+  ],
+  "defaults": {},
+  "aliases": {},
+  "prune_unknown": false,
+  "rollback_requires_unchanged": true
+}

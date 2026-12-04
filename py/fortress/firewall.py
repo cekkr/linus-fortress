@@ -7,7 +7,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from fastapi import HTTPException
 
-from fortress.storage import save_json
+from fortress.storage import json_store_lock, save_json
 from fortress.system import run_command
 
 NFT_DDOS_TABLE_FAMILY = "inet"
@@ -615,7 +615,12 @@ def inspect_connlimit_policy(policy: Optional[Dict[str, Any]]) -> Dict[str, Any]
 
 
 def update_ddos_policy(policy: Dict[str, Any], policy_path: str) -> Dict[str, Any]:
-    save_json(policy_path, policy)
+    with json_store_lock(policy_path):
+        stored = {**policy}
+        legacy = get_ddos_policy(policy_path).get("_legacy")
+        if isinstance(legacy, dict):
+            stored["_legacy"] = legacy
+        save_json(policy_path, stored)
     return policy
 
 

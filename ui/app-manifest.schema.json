@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Lizard UI app manifest v1",
+  "type": "object",
+  "required": ["id", "title"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "const": 1 },
+    "id": { "$ref": "#/definitions/id" },
+    "title": { "type": "string", "pattern": "\\S" },
+    "description": { "type": "string" },
+    "icon": { "$ref": "#/definitions/id" },
+    "order": { "type": "integer" },
+    "root": { "type": "boolean" },
+    "parent": { "$ref": "#/definitions/id" },
+    "type": { "enum": ["app", "container-app"] },
+    "scope": { "const": "container" },
+    "template": { "const": "container" },
+    "stack": { "$ref": "#/definitions/id" },
+    "service": { "$ref": "#/definitions/id" },
+    "badge": { "type": "string" },
+    "install_badge": { "type": "string" },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "$ref": "#/definitions/id" },
+          "label": { "type": "string", "pattern": "\\S" },
+          "variant": { "enum": ["primary", "ghost", "danger"] }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*(?![\\s\\S])"
+    }
+  }
+}

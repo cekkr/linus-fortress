@@ -2,11 +2,13 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 import time
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from fortress.storage import ensure_parent_dir, load_json, save_json
+from fortress.storage import ensure_parent_dir, json_store_lock, load_json, save_json
 
 
 DEFAULT_SCHEMA_VERSION = "1"
@@ -23,6 +25,12 @@ class MigrationPlanEntry:
     actions: List[str]
 
 
+class MigrationRollbackConflict(RuntimeError):
+    def __init__(self, stores: List[str]):
+        self.stores = sorted(set(stores))
+        super().__init__("Migration output changed for " + ", ".join(self.stores))
+
+
 def _sha256_bytes(payload: bytes) -> str:
     digest = hashlib.sha256()
     digest.update(payload)
@@ -34,6 +42,21 @@ def _sha256_file(path: str) -> Optional[str]:
         return None
     with open(path, "rb") as fh:
         return _sha256_bytes(fh.read())
+
+
+def _restore_backup(backup_path: str, target_path: str, store: str, expected: Optional[str]) -> None:
+    with json_store_lock(target_path):
+        directory = os.path.dirname(os.path.abspath(target_path))
+        fd, staging = tempfile.mkstemp(prefix=".migration-restore-", dir=directory)
+        os.close(fd)
+        try:
+            shutil.copy2(backup_path, staging)
+            if expected and _sha256_file(staging) != expected:
+                raise RuntimeError(f"Checksum mismatch restoring {store}")
+            os.replace(staging, target_path)
+        finally:
+            if os.path.exists(staging):
+                os.unlink(staging)
 
 
 def _now_iso() -> str:
@@ -74,13 +97,15 @@ def load_schema_registry(schema_dir: str) -> Dict[str, Dict[str, Any]]:
     if not os.path.isdir(schema_dir):
         return registry
     for filename in sorted(os.listdir(schema_dir)):
-        if not filename.endswith(".json"):
+        if filename.startswith(".") or not filename.endswith(".json"):
             continue
         path = os.path.join(schema_dir, filename)
         try:
-            with open(path, "r") as fh:
+            with open(path, "r", encoding="utf-8") as fh:
                 payload = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
             continue
         store = payload.get("store") or filename[: -len(".json")]
         registry[store] = payload
@@ -354,7 +379,6 @@ class MigrationEngine:
 
     def apply(self, stores: Optional[List[str]] = None, dry_run: bool = False, backup: bool = True) -> Dict[str, Any]:
         schemas = self._schemas()
-        versions = _load_versions(self.migrations_dir)
         lock_path = os.path.join(self.migrations_dir, LOCK_FILENAME)
         lock_fd = None
         if not dry_run:
@@ -364,6 +388,7 @@ class MigrationEngine:
         applied: List[str] = []
         backups: List[str] = []
         try:
+            versions = _load_versions(self.migrations_dir)
             for store, schema in schemas.items():
                 if stores and store not in stores:
                     continue
@@ -372,21 +397,23 @@ class MigrationEngine:
                 if current_schema == target_schema:
                     continue
                 path = self.store_paths.get(store)
-                payload = load_json(path or "", self._default_payload(schema), label=store)
-                migrated, actions, changed_records = migrate_store_payload(payload, schema)
-                summary = _summarize_actions(actions, changed_records)
-                backup_path = None
-                checksum_before = _sha256_file(path) if path else None
-                checksum_after = checksum_before
+                lock = json_store_lock(path) if path and not dry_run else nullcontext()
+                with lock:
+                    payload = load_json(path or "", self._default_payload(schema), label=store)
+                    migrated, actions, changed_records = migrate_store_payload(payload, schema)
+                    summary = _summarize_actions(actions, changed_records)
+                    backup_path = None
+                    checksum_before = _sha256_file(path) if path else None
+                    checksum_after = checksum_before
+                    if not dry_run:
+                        if backup and path and os.path.exists(path):
+                            backup_path = os.path.join(self.migrations_dir, f"{store}-{patch_id}.bak")
+                            shutil.copy2(path, backup_path)
+                            backups.append(backup_path)
+                        if path and migrated != payload:
+                            save_json(path, migrated)
+                            checksum_after = _sha256_file(path)
                 if not dry_run:
-                    if backup and path and os.path.exists(path):
-                        backup_path = os.path.join(self.migrations_dir, f"{store}-{patch_id}.bak")
-                        ensure_parent_dir(backup_path)
-                        shutil.copy2(path, backup_path)
-                        backups.append(backup_path)
-                    if path and migrated != payload:
-                        save_json(path, migrated)
-                        checksum_after = _sha256_file(path)
                     versions[store] = target_schema
                     versions["_global"] = patch_id
                     _save_versions(self.migrations_dir, versions)
@@ -409,9 +436,6 @@ class MigrationEngine:
         return {"message": "Migration apply complete", "patch_id": patch_id, "applied": applied, "backups": backups}
 
     def rollback(self, patch_id: str, dry_run: bool = False) -> Dict[str, Any]:
-        entries = [entry for entry in load_ledger_entries(self.migrations_dir) if entry.get("patch_id") == patch_id]
-        if not entries:
-            raise RuntimeError("Patch id not found in ledger")
         lock_path = os.path.join(self.migrations_dir, LOCK_FILENAME)
         lock_fd = None
         if not dry_run:
@@ -420,13 +444,25 @@ class MigrationEngine:
         restored: List[str] = []
         missing_backups: List[str] = []
         checksum_mismatches: List[str] = []
+        changed_stores: List[str] = []
+        store_locks = ExitStack()
         try:
+            entries = [entry for entry in load_ledger_entries(self.migrations_dir) if entry.get("patch_id") == patch_id]
+            if not entries:
+                raise RuntimeError("Patch id not found in ledger")
+            schemas = self._schemas()
             versions = _load_versions(self.migrations_dir)
             for entry in entries:
                 backup_path = entry.get("backup_path")
                 store = entry.get("store")
                 if not store:
                     continue
+                target_path = self.store_paths.get(store)
+                if target_path and schemas.get(store, {}).get("rollback_requires_unchanged"):
+                    if not dry_run:
+                        store_locks.enter_context(json_store_lock(target_path))
+                    if "checksum_after" not in entry or _sha256_file(target_path) != entry["checksum_after"]:
+                        changed_stores.append(store)
                 expected = entry.get("checksum_before")
                 if not backup_path or not os.path.exists(backup_path):
                     if expected:
@@ -436,14 +472,17 @@ class MigrationEngine:
                     backup_checksum = _sha256_file(backup_path)
                     if backup_checksum != expected:
                         checksum_mismatches.append(store)
-            if missing_backups or checksum_mismatches:
+            if missing_backups or checksum_mismatches or changed_stores:
                 if dry_run:
                     return {
                         "message": "Rollback dry-run",
                         "restored": restored,
                         "missing_backups": sorted(set(missing_backups)),
                         "checksum_mismatch": sorted(set(checksum_mismatches)),
+                        "changed_stores": sorted(set(changed_stores)),
                     }
+                if changed_stores:
+                    raise MigrationRollbackConflict(changed_stores)
                 missing = ", ".join(sorted(set(missing_backups))) if missing_backups else ""
                 mismatched = ", ".join(sorted(set(checksum_mismatches))) if checksum_mismatches else ""
                 raise RuntimeError(f"Rollback blocked (missing_backups={missing} checksum_mismatch={mismatched})")
@@ -456,13 +495,7 @@ class MigrationEngine:
                 if not target_path:
                     continue
                 if not dry_run:
-                    ensure_parent_dir(target_path)
-                    shutil.copy2(backup_path, target_path)
-                    expected = entry.get("checksum_before")
-                    if expected:
-                        restored_checksum = _sha256_file(target_path)
-                        if restored_checksum != expected:
-                            raise RuntimeError(f"Checksum mismatch after restore for {store}")
+                    _restore_backup(backup_path, target_path, store, entry.get("checksum_before"))
                     versions[store] = entry.get("from_schema")
                     versions["_global"] = f"rollback-{patch_id}"
                     _save_versions(self.migrations_dir, versions)
@@ -480,6 +513,9 @@ class MigrationEngine:
                     )
                 restored.append(store)
         finally:
-            if not dry_run:
-                _release_lock(lock_path, lock_fd)
+            try:
+                store_locks.close()
+            finally:
+                if not dry_run:
+                    _release_lock(lock_path, lock_fd)
         return {"message": "Rollback complete", "restored": restored}

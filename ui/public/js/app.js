@@ -61,6 +61,7 @@ const state = {
     history: null,
   },
   fortress: { status: "unknown" },
+  manifestStatus: "ready",
   auth: {
     active: false,
     mode: "none",
@@ -1166,7 +1167,7 @@ const SERVICE_ACTIONS = {
 };
 
 function iconFor(name) {
-  return iconMap[name] || iconMap.compass;
+  return Object.hasOwn(iconMap, name) ? iconMap[name] : iconMap.compass;
 }
 
 function buildNodeIndex(nodes) {
@@ -1597,7 +1598,7 @@ function renderTree() {
       return `
         <button class="tree-item ${active}" data-node-id="${node.id}">
           <span class="tree-index">${index + 1}</span>
-          <span>${node.title}</span>
+          <span>${escapeHtml(node.title)}</span>
         </button>
       `;
     })
@@ -1609,7 +1610,11 @@ function renderStatusLine() {
   const count = state.containers.length;
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const authLabel = state.auth.mode === "none" ? "Auth: locked" : `Auth: ${state.auth.mode}`;
-  elements.statusLine.textContent = `Containers: ${count} | ${authLabel} | Last sync: ${time}`;
+  const manifestLabel = {
+    stale: " | Showing last valid app deck",
+    unavailable: " | App manifests unavailable",
+  }[state.manifestStatus] || "";
+  elements.statusLine.textContent = `Containers: ${count} | ${authLabel} | Last sync: ${time}${manifestLabel}`;
   if (state.fortress.status === "error") {
     elements.fortressStatus.textContent = `Fortress: offline`;
     elements.fortressStatus.classList.add("error");
@@ -1701,7 +1706,7 @@ function renderCard(node, index, useIntroAnimation = false) {
         </div>
         <div class="card-meta">
           ${status ? `<span class="pill ${status}">${status}</span>` : ""}
-          ${badgeClass ? `<span class="pill ${badgeClass}">${node.badge}</span>` : ""}
+          ${badgeClass ? `<span class="pill ${badgeClass}">${escapeHtml(node.badge)}</span>` : ""}
           ${node.meta && node.meta.ip ? `<span class="pill">${node.meta.ip}</span>` : ""}
         </div>
       </div>
@@ -3379,8 +3384,8 @@ function renderRoutingPreview(node) {
       .join("");
   }
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
-    <div>${node.description || ""}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
+    <div>${escapeHtml(node.description || "")}</div>
     ${body}
   `;
 }
@@ -3504,8 +3509,8 @@ function renderSettingsPreview(node) {
     `;
   })();
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
-    <div>${node.description || ""}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
+    <div>${escapeHtml(node.description || "")}</div>
     <div class="event-item">
       Use this page for global operations like <strong>Check Update + Reload</strong>, system upgrade, and dashboard quick-action preferences.
     </div>
@@ -3619,8 +3624,8 @@ function renderPackagesPreview(node) {
         })()
       : "";
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
-    <div>${node.description || ""}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
+    <div>${escapeHtml(node.description || "")}</div>
     <div class="event-item">
       Host-level package management uses apt/dnf/yum. Choose Install, Remove, or Update to run against the host or any container.
     </div>
@@ -3701,12 +3706,12 @@ function renderMonitoringSignals(snapshot) {
 
 function renderMonitoringPreview(node) {
   if (state.monitoringRequest) {
-    elements.preview.innerHTML = `<div class="preview-title">${node.title}</div><div>Loading monitoring snapshot...</div>`;
+    elements.preview.innerHTML = `<div class="preview-title">${escapeHtml(node.title)}</div><div>Loading monitoring snapshot...</div>`;
     return;
   }
   const snapshot = state.monitoring;
   if (!snapshot) {
-    elements.preview.innerHTML = `<div class="preview-title">${node.title}</div><div>No snapshot yet. Click Refresh.</div>`;
+    elements.preview.innerHTML = `<div class="preview-title">${escapeHtml(node.title)}</div><div>No snapshot yet. Click Refresh.</div>`;
     return;
   }
   const host = snapshot.host || {};
@@ -3734,7 +3739,7 @@ function renderMonitoringPreview(node) {
     `
   );
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
     <div>Host CPU ${formatPercentValue(host.cpu_percent)} • RAM ${formatPercentValue(host.memory_percent)} • Disk ${formatPercentValue(host.disk_percent)}</div>
     <div class="card-meta">
       ${hostAlerts ? `<span class="pill danger">${hostAlerts} host alert${hostAlerts === 1 ? "" : "s"}</span>` : `<span class="pill running">host ok</span>`}
@@ -3827,7 +3832,7 @@ function renderConnlimitDiagnostics(report) {
 
 function renderFirewallPreview(node) {
   if (state.firewallLoading) {
-    elements.preview.innerHTML = `<div class="preview-title">${node.title}</div><div>Loading firewall...</div>`;
+    elements.preview.innerHTML = `<div class="preview-title">${escapeHtml(node.title)}</div><div>Loading firewall...</div>`;
     return;
   }
   const fw = state.firewall || {};
@@ -3855,7 +3860,7 @@ function renderFirewallPreview(node) {
           )
           .join("");
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
     <div>Backend: ${fw.backend || "unknown"} • Active: ${fw.active ? "yes" : "no"}</div>
     <div class="card-meta">
       <span class="pill">${rules.length} rules</span>
@@ -3891,7 +3896,7 @@ function vmCanTakeLiveSnapshot(vm) {
 
 function renderVmsPreview(node) {
   if (state.vmsLoading) {
-    elements.preview.innerHTML = `<div class="preview-title">${node.title}</div><div>Loading VMs...</div>`;
+    elements.preview.innerHTML = `<div class="preview-title">${escapeHtml(node.title)}</div><div>Loading VMs...</div>`;
     return;
   }
   const vms = Array.isArray(state.vms) ? state.vms : [];
@@ -3936,8 +3941,8 @@ function renderVmsPreview(node) {
           })
           .join("");
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
-    <div>${node.description || ""}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
+    <div>${escapeHtml(node.description || "")}</div>
     ${body}
   `;
 }
@@ -3976,11 +3981,11 @@ function renderSiteRenewalHistory(history) {
 
 function renderSitesPreview(node) {
   if (state.sitesLoading) {
-    elements.preview.innerHTML = `<div class="preview-title">${node.title}</div><div>Loading sites...</div>`;
+    elements.preview.innerHTML = `<div class="preview-title">${escapeHtml(node.title)}</div><div>Loading sites...</div>`;
     return;
   }
   if (!state.sites.length) {
-    elements.preview.innerHTML = `<div class="preview-title">${node.title}</div><div>No sites yet. Create one to begin.</div>`;
+    elements.preview.innerHTML = `<div class="preview-title">${escapeHtml(node.title)}</div><div>No sites yet. Create one to begin.</div>`;
     return;
   }
   const rows = state.sites
@@ -4116,8 +4121,8 @@ function renderSitesPreview(node) {
     })
     .join("");
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
-    <div>${node.description || ""}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
+    <div>${escapeHtml(node.description || "")}</div>
     ${rows}
   `;
 }
@@ -4154,8 +4159,8 @@ function renderHostsPreview(node) {
       .join("");
   }
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
-    <div>${node.description || ""}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
+    <div>${escapeHtml(node.description || "")}</div>
     ${body}
   `;
 }
@@ -4232,11 +4237,11 @@ function renderPreview() {
       : null;
 
   elements.preview.innerHTML = `
-    <div class="preview-title">${node.title}</div>
-    <div>${node.description || ""}</div>
+    <div class="preview-title">${escapeHtml(node.title)}</div>
+    <div>${escapeHtml(node.description || "")}</div>
     <div class="card-meta">
       ${status ? `<span class="pill ${status}">${status}</span>` : ""}
-      ${badgeClass ? `<span class="pill ${badgeClass}">${node.badge}</span>` : ""}
+      ${badgeClass ? `<span class="pill ${badgeClass}">${escapeHtml(node.badge)}</span>` : ""}
       ${contextContainer ? `<span class="pill">${contextContainer}</span>` : ""}
     </div>
     ${
@@ -4334,7 +4339,7 @@ function renderPreview() {
         ${actions
           .map(
             (action) =>
-              `<button class="action ${action.variant || ""}" data-action-id="${action.id}" data-node-id="${node.id}">${action.label}</button>`
+              `<button class="action ${action.variant || ""}" data-action-id="${action.id}" data-node-id="${node.id}">${escapeHtml(action.label)}</button>`
           )
           .join("")}
       </div>
@@ -10447,6 +10452,7 @@ async function loadGraph(options = {}) {
   state.rootId = response.rootId || "home";
   state.containers = response.containers || [];
   state.fortress = response.fortress || { status: "unknown" };
+  state.manifestStatus = ["stale", "unavailable"].includes(response.manifest_status) ? response.manifest_status : "ready";
   if (state.fortress.status === "ok") {
     const previousInventoryAccess = state.auth.credential?.package_inventory;
     state.auth.credential = response.credential || null;

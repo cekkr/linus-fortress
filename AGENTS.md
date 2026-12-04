@@ -120,7 +120,7 @@ Source-of-truth order (higher wins; report and fix mismatches in the same change
 | `FORTRESS_VM_ROOT/.fortress-qmp/` | `fortress.vms` | Owner-only directory of per-launch Unix monitor sockets; registry basenames are private |
 | `/var/lib/fortress/monitoring_history.json` | `fortress.monitoring` | ring buffer (`history_limit`) |
 | `/var/lib/fortress/container_images.json` | container router | popular image presets |
-| `/var/lib/fortress/firewall/{rollbacks/,ddos_policy.json}` | `fortress.firewall` | |
+| `/var/lib/fortress/firewall/{rollbacks/,ddos_policy.json}` | `fortress.firewall` | The DDoS policy is migration-managed. A policy edit after migration blocks rollback of that patch. |
 | `/var/lib/fortress/migrations/{versions.json,ledger.jsonl,migrations.lock}` | `fortress.migrations` | |
 | `/var/lib/fortress/backups/*.enc` | server.py backup | Encrypted `lxc export`, `<container>_<ts>-<uuidhex>.tar.gz.enc`, `0600`. Readers accept the legacy name without a UUID suffix. Private export/restore staging is transient. |
 | `/var/lib/fortress/command_log.db` | `fortress.audit` | `0600`, includes indexed request IDs. Override with `FORTRESS_COMMAND_LOG_DB`. |
@@ -352,7 +352,7 @@ Styles (dark-surface tokens, unibody card/bridge geometry, wizard slide stage) a
 
 ### [`ui/apps/`](ui/apps/)
 
-One directory per UI app, each containing only an `app.json` manifest (`id`, `title`, `description`, `icon`, `order`, optional `root`, `scope: "container"`, `template`, `actions`, `parent`). Top-level apps: `home` (root), `containers`, `routing`, `recipes`, `packages`, `firewall`, `monitoring`, `sites`, `hosts`, `vms`, `terminal`, `settings`, `backups`. Container-scoped sub-apps: `container-*` (overview, handle, access, network, packages, recipes, backups, terminal, and `container-lamp*` which appear only for LAMP-tagged containers). Behavior for an app lives in `app.js`, not in the manifest. The manifest schema is undocumented beyond existing files (roadmap item).
+One directory per UI app, each containing an `app.json` manifest. The [v1 schema](ui/app-manifest.schema.json) and [README](README.md#lizard-ui-app-manifests) define the authoring format. The [registry](ui/app-manifests.js) validates every deck request, including app ID uniqueness, parent scope, and cycles. It retains the last valid manifest set in memory when an edit fails validation. `GET /api/apps` combines those manifests with live scoped container status and reports `manifest_status`. Browser views must render manifest labels as text.
 
 ### [`ui/package.json`](ui/package.json), [`ui/package-lock.json`](ui/package-lock.json), [`ui/run.sh`](ui/run.sh)
 
@@ -394,7 +394,7 @@ Operator commands for restic backup, snapshot listing, verification, and verifie
 
 ### [`schemas/`](schemas/)
 
-One JSON file per migration-managed store (`api_users`, `container_images`, `hosts`, `monitoring_history`, `recipe_health_history`, `recipes`, `routes`, `sites`, `vms`): `store`, `schema_version`, `record_type` (`mapping`/`list`/object), `fields`, `defaults`, `aliases`, `prune_unknown`. Loaded from `FORTRESS_SCHEMA_DIR` (default repo `schemas/`).
+One JSON file per migration-managed store (`api_users`, `container_images`, `firewall_ddos_policy`, `hosts`, `monitoring_history`, `recipe_health_history`, `recipes`, `routes`, `sites`, `vms`): `store`, `schema_version`, `record_type` (`mapping`/`list`/object), `fields`, `defaults`, `aliases`, `prune_unknown`. Loaded from `FORTRESS_SCHEMA_DIR` (default repo `schemas/`). The firewall policy schema preserves its active settings and leaves missing files absent. Migration writes and policy updates share the JSON store lock.
 
 ### [`api-v1.yaml`](api-v1.yaml)
 
@@ -535,7 +535,7 @@ Reference material only: `lizardim-main/` (legacy Lizardim PHP/jQuery UI, ~1.4k 
 
 - **Behavior:** admin login (password policy, lockout, audit, optional TOTP), token sessions, app deck with wizards (keyboard/swipe step navigation, per-tab resume after refresh), image catalog, Settings (upgrade/update-reload, reorderable fast actions), Debug panel copy/export, Terminal apps, LAMP sub-apps for tagged containers (`user.lizard.stack=lamp`). Screenshots of each screen live in `docs/screenshots/` (README "Screenshots").
 - **Owners:** [`ui/server.js`](ui/server.js), [`ui/public/js/app.js`](ui/public/js/app.js), [`ui/apps/`](ui/apps/).
-- **Tests and gaps:** [`ui/tests/`](ui/tests/); Access Gates and Network support reviewed SSH/FTP gate, host port exposure, and TCP/UDP link operations. The Accounts sub-app lists local users and groups and reviews scoped account changes. The Recipes sub-app shows a scoped catalog, health history, and plan and apply receipts. The Packages app and sub-app show live installed package inventories. The Backups app and sub-app support real archive operations. The manifest schema is undocumented.
+- **Tests and gaps:** [`ui/tests/`](ui/tests/); Access Gates and Network support reviewed SSH/FTP gate, host port exposure, and TCP/UDP link operations. The Accounts sub-app lists local users and groups and reviews scoped account changes. The Recipes sub-app shows a scoped catalog, health history, and plan and apply receipts. The Packages app and sub-app show live installed package inventories. The Backups app and sub-app support real archive operations. [`app_manifests.test.js`](ui/tests/app_manifests.test.js) covers schema validation, reload, and browser rendering.
 
 ### Pitfall: forgetting container scope on a new route
 
@@ -550,7 +550,7 @@ Reference material only: `lizardim-main/` (legacy Lizardim PHP/jQuery UI, ~1.4k 
 - **Symptom:** migrations report the store as unknown, upgrades never transform it.
 - **Cause and invariant:** each store needs an entry in `MIGRATION_ENGINE` (server.py) *and* `schemas/<store>.json`.
 - **Safe pattern / regression check:** add both plus a case in [`tests/test_migrations.py`](tests/test_migrations.py).
-- **Status:** recurring regression risk (firewall state and UI admin store are still unregistered).
+- **Status:** recurring regression risk. The firewall policy is registered. The UI admin store belongs to the separate UI service.
 
 ### Pitfall: partial host mutation without rollback
 
@@ -723,7 +723,7 @@ Detailed sequencing lives in [`ROADMAP.md`](ROADMAP.md). Highest-leverage next s
 1. Close the remaining Known Gaps above (tracked in ROADMAP Path 11).
 2. Path 11: pin `requirements.txt` across the supported Python runtimes.
 3. Path 7 / production checklist: automatic upstream refresh on container IP change.
-4. Path 10.5: register remaining JSON stores (firewall state) in schemas/migrations.
+4. Path 10.5: keep schema coverage current as more JSON stores are adopted.
 
 ## Task Start and Handoff Checklist
 

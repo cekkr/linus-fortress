@@ -149,6 +149,17 @@ Open **Backups** from the control deck to find accessible archives, including ar
 
 The UI shows permission denials as operation errors. If Fortress rejects an expired API token, the session prompt preserves the expiry message.
 
+### Lizard UI app manifests
+
+Put each app's `app.json` in a directory under `ui/apps`. The [v1 JSON Schema](ui/app-manifest.schema.json) is also used by the server. Existing manifests without `schema_version` use v1.
+
+- Use a unique lowercase `id` and a `title`. Use `description`, `icon`, `badge`, and integer `order` for presentation. Unknown icon names use the default compass icon.
+- Set `root: true` on at most one app. Top-level apps default to the deck root. A `parent` points to an existing app in the same scope.
+- Use `template: "container"` once to define the per-container node. Its parent defaults to `containers`. Use `scope: "container"` for its sub-apps. Optional `stack` filters visibility by container stack and optional `service` controls the install badge. Set `install_badge` to override the default label.
+- Each `actions` entry has a unique `id` within its app, a `label`, and an optional `variant` of `primary`, `ghost`, or `danger`. Use IDs already handled by Lizard UI.
+
+Select **Sync** to apply additions, edits, and removals without restarting Lizard UI. Each `GET /api/apps` checks the manifests and returns `manifest_status` as `ready`, `stale`, or `unavailable`. If validation fails, Lizard UI uses the last valid deck or the default root on a cold start. Check the UI server log for the validation error and sync again after correcting it.
+
 ## Run Server Script
 
 `run-server.sh` bootstraps the host, writes `/etc/fortress/fortress.env`, and starts the API (and optional UI) in foreground, `screen`, or systemd service mode.
@@ -1177,9 +1188,11 @@ Body (optional):
 
 #### `POST /migrations/apply`
 - Applies pending migrations, emits a patch id, and records backups.
+- Use `{"stores":["firewall_ddos_policy"]}` to migrate only `/var/lib/fortress/firewall/ddos_policy.json`. The v1 schema preserves active settings and places extra fields under `_legacy`. The migration changes the saved JSON only. A host without a saved policy retains the built-in disabled policy.
 
 #### `POST /migrations/rollback`
 - Body: `{"patch_id": "patch-20240301-120000", "dry_run": false}`.
+- Firewall policy rollback verifies that the saved file still matches the migration output. If a later write changed it, dry run reports the store in `changed_stores` and execution returns `409` before restoring files from that patch.
 
 #### `GET /migrations/ledger`
 - Lists applied patches with timestamps and backup references.

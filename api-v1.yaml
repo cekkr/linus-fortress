@@ -20,6 +20,15 @@ servers:
 security:
   - ApiKeyAuth: []
   - UserTokenAuth: []
+x-lizard-ui:
+  operations:
+    GET /api/apps:
+      description: The separate Lizard UI service validates the on-disk app manifests on each deck request.
+      cache_control: no-store
+      manifest_status:
+        ready: The current manifests passed validation.
+        stale: Validation failed and the service is using the last valid deck.
+        unavailable: Validation failed before a valid deck was loaded and the service is using its default root.
 x-lizard-ui-admin:
   description: |
     These routes are hosted by the separate Lizard UI service. Protected routes use
@@ -2930,6 +2939,10 @@ paths:
     post:
       summary: Apply pending migrations
       tags: [Migrations]
+      description: |
+        The firewall_ddos_policy store covers /var/lib/fortress/firewall/ddos_policy.json.
+        Its v1 migration preserves the active settings and moves extra fields to _legacy.
+        Applying the migration operates on saved JSON. A missing policy file remains absent.
       requestBody:
         required: false
         content:
@@ -2947,6 +2960,7 @@ paths:
     post:
       summary: Roll back migrations using a patch id
       tags: [Migrations]
+      description: Dry runs report firewall policy changes since migration in changed_stores. A rollback with such a conflict leaves the patch files in place.
       requestBody:
         required: true
         content:
@@ -2960,6 +2974,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Message"
+        "409":
+          description: The firewall policy changed after migration. The error detail includes changed_stores.
   /migrations/ledger:
     get:
       summary: List migration ledger entries

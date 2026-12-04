@@ -81,7 +81,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Validate managed mounts on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing and LXD 5.21.10. Verify shared file access in two running Ubuntu containers, detach from phone Chromium, check the scoped CLI, match browser request IDs in SQLite, and verify rollback after LXD rejects a later attachment.
 - Done: Manage saved LXD image presets in Settings, inspect availability, and refresh the latest Ubuntu LTS alias. Validate the browser controls and unrestricted-scope write requirement against the AlmaLinux 10.2 QEMU API with a fixture for LXD remotes.
 - Done: Render live host and container metrics, CPU history, threshold alerts, and anomaly details in Monitoring. Filter current and historical container telemetry by token scope, and clear the browser snapshot on sign-out. Validate the dashboard in desktop and phone Chromium against the AlmaLinux QEMU API with live host metrics and an LXD inventory fixture.
-- Define and document a stable module manifest schema + hot-reload for `ui/apps` modules.
+- Done: Define the v1 `ui/apps` manifest schema and validate app IDs, scope, and hierarchy. Reload changes on Sync and keep the last valid deck when a manifest is invalid. Verify both behaviors in desktop and phone Chromium against the AlmaLinux 10.2 QEMU guest.
 - LAMP module: add opt-in auto-probe toggle, hardening for the file manager credentials flow, and routing wizard validation hints.
 - Done: Add keyboard + touch navigation for wizard step transitions (← / → outside form fields, horizontal swipe on the wizard viewport); gestures never submit the final step.
 - Done: Add an inline wizard step summary/history strip with breadcrumb quick-jump so users can navigate back to Home/sections and prior wizard steps without losing context.
@@ -224,11 +224,11 @@ Done: Auto-stash/restore local changes in `/system/update-reload` (default enabl
 Done:
 - Extend schema coverage to monitoring history.
 - Extend schema coverage to container image presets (`/var/lib/fortress/container_images.json`).
+- Register the saved firewall DDoS policy as a v1 object store. Test plan, backup, apply, and rollback, preserve unknown fields, and block rollback if the policy changed after migration. Verify the migration and its permission checks with a temporary policy file on AlmaLinux 10.2 under QEMU.
 - Show the ten latest System Upgrade preflight and execution outcomes in Lizard UI Settings and the CLI. Use the SQLite audit register, include request IDs, and limit access to unrestricted credentials with `upgrade_history_read`.
 - On AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing, verify DNF preflight, migration execution and lock failure, matching SQLite request IDs in the CLI and desktop and phone Chromium, and scoped access denial. The UI lab uses an empty LXD inventory fixture.
 Next:
-- Extend schema coverage to any new JSON stores (firewall state, UI admin store if adopted server-side).
-- Add migration tests for future object-style JSON stores beyond `container_images`.
+- Extend schema and migration test coverage to new JSON stores, including the UI admin store if adopted server-side.
 - Add optional branch/channel pinning and signed-update verification for update-reload workflows.
 
 Design: migration engine (schema registry + patch tracking)

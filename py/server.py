@@ -98,7 +98,7 @@ from fortress.recipes import (
     validate_recipe_name,
     normalize_parameters,
 )
-from fortress.migrations import MigrationEngine, load_ledger_entries
+from fortress.migrations import MigrationEngine, MigrationRollbackConflict, load_ledger_entries
 from fortress.sites import (
     SiteCreateRequest,
     SiteUpdateRequest,
@@ -287,6 +287,7 @@ MIGRATION_ENGINE = MigrationEngine(
         "monitoring_history": MONITORING_HISTORY_DB,
         "container_images": POPULAR_IMAGES_DB,
         "recipe_health_history": RECIPE_HEALTH_HISTORY_DB,
+        "firewall_ddos_policy": FIREWALL_DDOS_POLICY_PATH,
     },
 )
 
@@ -1917,7 +1918,6 @@ def firewall_ddos_update(
     authorize("firewall_ddos_update", "firewall_admin", x_api_key, x_user_token)
     policy = payload.dict()
     dry_run = bool(policy.pop("dry_run", False))
-    existing = get_ddos_policy(FIREWALL_DDOS_POLICY_PATH)
     effective_rules: List[str] = []
     warnings: List[str] = []
     if dry_run:
@@ -1933,9 +1933,11 @@ def firewall_ddos_update(
         if policy.get("rate_limit_per_sec"):
             effective_rules.append("rate_limit enabled")
     else:
-        remove_ddos_policy(existing)
-        effective_rules, warnings = apply_ddos_policy(policy)
-        update_ddos_policy(policy, FIREWALL_DDOS_POLICY_PATH)
+        with json_store_lock(FIREWALL_DDOS_POLICY_PATH):
+            existing = get_ddos_policy(FIREWALL_DDOS_POLICY_PATH)
+            remove_ddos_policy(existing)
+            effective_rules, warnings = apply_ddos_policy(policy)
+            update_ddos_policy(policy, FIREWALL_DDOS_POLICY_PATH)
     audit_api(
         "firewall_ddos_update",
         details={"enabled": policy.get("enabled"), "dry_run": dry_run, "warnings": warnings},
@@ -4552,7 +4554,12 @@ def migration_apply(payload: Optional[MigrationApplyRequest] = None, x_api_key: 
 @app.post("/migrations/rollback")
 def migration_rollback(payload: MigrationRollbackRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
     authorize("migrations_rollback", "migration_admin", x_api_key, x_user_token)
-    result = MIGRATION_ENGINE.rollback(payload.patch_id, dry_run=payload.dry_run)
+    try:
+        result = MIGRATION_ENGINE.rollback(payload.patch_id, dry_run=payload.dry_run)
+    except MigrationRollbackConflict as exc:
+        details = {"patch_id": payload.patch_id, "changed_stores": exc.stores}
+        audit_api("migrations_rollback", details=details, status="error")
+        raise HTTPException(status_code=409, detail={"message": str(exc), "changed_stores": exc.stores}) from exc
     audit_api("migrations_rollback", details={"patch_id": payload.patch_id, "restored": result.get("restored")})
     return result
 
