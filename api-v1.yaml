@@ -21,6 +21,10 @@ security:
   - ApiKeyAuth: []
   - UserTokenAuth: []
 x-lizard-ui:
+  description: |
+    The separate Lizard UI service marks /api responses Cache-Control no-store. Browser mutations
+    require Sec-Fetch-Site same-origin when present. When a browser sends Origin without Fetch
+    Metadata, it must send X-Fortress-UI-Request with value 1. Keep the UI API same-origin at reverse proxies.
   operations:
     GET /api/apps:
       description: The separate Lizard UI service validates the on-disk app manifests on each deck request.
@@ -41,7 +45,10 @@ x-lizard-ui-admin:
       description: Ends the current admin session and its paired UI token session when the admin gate is enabled.
     GET /api/admin/sessions:
       description: Lists only the signed-in admin's active sessions, current first. The expiry may be null when TTL is disabled.
-      session_fields: [current, created_at, expires_at, ip, user_agent]
+      session_fields: [reference, current, created_at, expires_at, ip, user_agent]
+    DELETE /api/admin/sessions/{reference}:
+      description: Ends one other session belonging to the signed-in admin and its paired token session, and audits the outcome. The inventory reference carries no authentication authority. Returns 404 for an unavailable reference.
+      response_fields: [revoked]
     DELETE /api/admin/sessions/others:
       description: Ends the signed-in admin's other sessions and paired UI token sessions, keeps the current session active, and audits the revoked count.
       response_fields: [revoked]

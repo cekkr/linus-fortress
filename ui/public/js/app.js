@@ -7395,11 +7395,14 @@ async function apiRequest(path, options = {}) {
 
   let response;
   try {
+    const headers = new Headers({ "Content-Type": "application/json" });
+    new Headers(requestOptions.headers).forEach((value, name) => headers.set(name, value));
+    if (!["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) {
+      headers.set("X-Fortress-UI-Request", "1");
+    }
     response = await fetch(path, {
-      headers: {
-        "Content-Type": "application/json",
-      },
       ...requestOptions,
+      headers,
     });
   } catch (fetchErr) {
     const error = new Error(`Network request failed: ${(fetchErr && fetchErr.message) || fetchErr}`);
@@ -7560,6 +7563,7 @@ function renderAdminActivity(sessions, events, auditError) {
     totp_disable: "Authenticator disabled",
     recovery_codes_rotate: "Recovery codes replaced",
     mfa_reset: "MFA reset",
+    revoke_session: "Session sign-out",
     revoke_other_sessions: "Other sessions signed out",
   };
   const origin = ({ ip, user_agent: agent }) => [ip, agent]
@@ -7571,6 +7575,12 @@ function renderAdminActivity(sessions, events, auditError) {
       <div>Signed in ${time(session.created_at)}</div>
       <div>${session.expires_at ? `Expires ${time(session.expires_at)}` : "No expiry configured"}</div>
       <div>${origin(session)}</div>
+      ${session.current ? "" : `
+        <details class="admin-session-revoke">
+          <summary>Sign out this session</summary>
+          <p>This browser will need to sign in again.</p>
+          <button class="action danger ghost" type="button" data-revoke-admin-sessions="${escapeHtml(session.reference)}">Confirm sign-out</button>
+        </details>`}
     </article>`).join("");
   const eventRows = events.map((event) => `
     <article class="event-item admin-activity-row${event.status === "error" ? " error" : ""}">
@@ -7588,7 +7598,7 @@ function renderAdminActivity(sessions, events, auditError) {
         <details class="event-item admin-session-revoke">
           <summary>Sign out other sessions</summary>
           <p>Other browsers signed in to your admin account will need to sign in again.</p>
-          <button class="action danger ghost" type="button" data-revoke-admin-sessions>Confirm sign-out</button>
+          <button class="action danger ghost" type="button" data-revoke-admin-sessions="others">Confirm sign-out</button>
         </details>` : ""}
     </section>
     <section aria-labelledby="admin-recent-events">
@@ -7597,22 +7607,29 @@ function renderAdminActivity(sessions, events, auditError) {
         eventRows || "<p>No recent activity recorded.</p>"}
     </section>`;
   adminActivityContent.querySelector("[data-retry-admin-activity]")?.addEventListener("click", () => loadAdminActivity());
-  adminActivityContent.querySelector("[data-revoke-admin-sessions]")?.addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    button.disabled = true;
-    elements.adminActivityMessage.textContent = "";
-    try {
-      const { revoked } = await apiRequest("/api/admin/sessions/others", { method: "DELETE" });
-      if (button.isConnected) {
-        await loadAdminActivity(`${revoked} other ${revoked === 1 ? "session" : "sessions"} signed out.`);
+  const revokeButtons = adminActivityContent.querySelectorAll("[data-revoke-admin-sessions]");
+  for (const button of revokeButtons) {
+    button.addEventListener("click", async () => {
+      const reference = button.dataset.revokeAdminSessions;
+      revokeButtons.forEach((control) => { control.disabled = true; });
+      elements.adminActivityMessage.textContent = "";
+      try {
+        const { revoked } = await apiRequest(`/api/admin/sessions/${encodeURIComponent(reference)}`, { method: "DELETE" });
+        if (button.isConnected) {
+          await loadAdminActivity(`${revoked} other ${revoked === 1 ? "session" : "sessions"} signed out.`);
+        }
+      } catch (error) {
+        if (button.isConnected) {
+          if (error.status === 404) {
+            await loadAdminActivity(error.message);
+            return;
+          }
+          elements.adminActivityMessage.textContent = error.message;
+          revokeButtons.forEach((control) => { control.disabled = false; });
+        }
       }
-    } catch (error) {
-      if (button.isConnected) {
-        elements.adminActivityMessage.textContent = error.message;
-        button.disabled = false;
-      }
-    }
-  });
+    });
+  }
 }
 
 async function loadAdminActivity(message = "") {

@@ -390,9 +390,16 @@ const SHOTS = [
   {
     id: "admin-activity",
     title: "Admin activity",
-    caption: "Active sessions and recent activity in Settings.",
+    caption: "Session sign-out and recent activity in Settings.",
     viewport: DESKTOP,
     prepare: async (page) => {
+      const login = await fetch(new URL("/api/admin/login", page.url()), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "User-Agent": "Lizard UI demo browser" },
+        body: JSON.stringify(DEMO_ADMIN),
+      });
+      await login.json();
+      if (!login.ok) throw new Error(`Demo session sign-in failed (${login.status})`);
       await openApp(page, "settings");
       await page.locator('[data-action-id="admin-activity"]').click();
       await page.waitForSelector("#admin-recent-events");

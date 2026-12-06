@@ -88,8 +88,8 @@ async function setup(t, { enabled = "1", apiUrl = "http://127.0.0.1:1", adminTtl
     base = `http://127.0.0.1:${port}/api/admin`;
   }
   await start();
-  async function request(route, { method = "GET", cookie, body } = {}) {
-    const headers = { "Content-Type": "application/json" };
+  async function request(route, { method = "GET", cookie, body, headers: extraHeaders } = {}) {
+    const headers = { "Content-Type": "application/json", ...extraHeaders };
     if (cookie) headers.Cookie = cookie;
     const response = await fetch(base + route, { headers, method, body: JSON.stringify(body) });
     return {
@@ -266,6 +266,8 @@ test("admin session inventory and revocation keep delegated sign-ins paired with
   const old = await addAdmin("operator");
   assert.equal((await delegated(`${old}; ${bootstrapToken}`)).body.session, false);
   const abandonedToken = (await delegated(old, "POST")).cookie;
+  const another = (await login("operator")).cookie;
+  const anotherToken = (await delegated(another, "POST")).cookie;
   await setStep(initialStep + 1);
   const self = (await login("operator")).cookie;
   const ownToken = (await delegated(self, "POST")).cookie;
@@ -274,9 +276,17 @@ test("admin session inventory and revocation keep delegated sign-ins paired with
   const listing = await request("/sessions", { cookie: self });
   assert.equal(listing.status, 200);
   assert.equal(listing.cache, "no-store");
-  assert.deepEqual(listing.body.sessions.map(({ current }) => current), [true, false]);
+  assert.deepEqual(listing.body.sessions.map(({ current }) => current), [true, false, false]);
   assert.equal(Date.parse(listing.body.sessions[0].expires_at) - Date.parse(listing.body.sessions[0].created_at), 60_000);
-  assert.deepEqual(Object.keys(listing.body.sessions[0]).sort(), ["created_at", "current", "expires_at", "ip", "user_agent"]);
+  assert.deepEqual(Object.keys(listing.body.sessions[0]).sort(), ["created_at", "current", "expires_at", "ip", "reference", "user_agent"]);
+  const [selfRef, , oldRef] = listing.body.sessions.map(({ reference }) => reference);
+  const peerRef = (await request("/sessions", { cookie: peer })).body.sessions[0].reference;
+  const revokeOne = (reference) => request(`/sessions/${reference}`, { method: "DELETE", cookie: self });
+  assert.equal((await request(`/sessions/${oldRef}`, { method: "DELETE" })).status, 401);
+  assert.ok([self, old, another, peer].every((cookie) => !JSON.stringify(listing.body).includes(cookie.split("=")[1])));
+  for (const reference of [selfRef, peerRef, old.split("=")[1]]) {
+    assert.equal((await revokeOne(reference)).status, 404);
+  }
   const authMode = async (cookie) => {
     const response = await fetch(url + "/api/health", { headers: { Cookie: cookie } });
     return (await response.json()).fortress.auth_mode;
@@ -284,10 +294,15 @@ test("admin session inventory and revocation keep delegated sign-ins paired with
   assert.equal(await authMode(`${self}; ${ownToken}`), "session");
   assert.equal(await authMode(ownToken), "none");
   assert.equal((await delegated(`${peer}; ${ownToken}`)).body.session, false);
+  const individual = await Promise.all([revokeOne(oldRef), revokeOne(oldRef)]);
+  assert.deepEqual(individual.map(({ status }) => status).sort(), [200, 404]);
+  assert.deepEqual(individual.find(({ status }) => status === 200).body, { revoked: 1 });
+  assert.equal((await delegated(`${old}; ${abandonedToken}`)).status, 401);
+  assert.equal((await delegated(`${another}; ${anotherToken}`)).body.session, true);
   const revoke = await request("/sessions/others", { method: "DELETE", cookie: self, body: { username: "peer" } });
   assert.deepEqual(revoke.body, { revoked: 1 });
   assert.equal(revoke.cache, "no-store");
-  assert.equal((await delegated(`${old}; ${abandonedToken}`)).status, 401);
+  assert.equal((await delegated(`${another}; ${anotherToken}`)).status, 401);
   assert.equal((await delegated(`${self}; ${ownToken}`)).body.session, true);
   assert.equal((await delegated(`${peer}; ${peerToken}`)).body.session, true);
   assert.deepEqual((await request("/sessions/others", { method: "DELETE", cookie: self })).body, { revoked: 0 });
@@ -302,12 +317,54 @@ test("admin session inventory and revocation keep delegated sign-ins paired with
   const audit = (await request("/audit", { cookie: fresh })).body.events;
   assert.ok(audit.some(({ action, username, revoked }) =>
     action === "revoke_other_sessions" && username === "operator" && revoked === 1));
+  assert.equal(audit.filter(({ action, status, username, revoked }) =>
+    action === "revoke_session" && status === "success" && username === "operator" && revoked === 1).length, 1);
   assert.ok(audit.some(({ action, username }) => action === "logout" && username === "peer"));
   const serialized = JSON.stringify(audit);
-  assert.ok([self, ownToken, password, token].every((value) => !serialized.includes(value)));
+  assert.ok([self, ownToken, password, token, selfRef, peerRef, oldRef].every((value) => !serialized.includes(value)));
   await fs.writeFile(db, '{"users":{}}');
   await addAdmin("operator");
   assert.equal((await request("/sessions", { cookie: fresh })).status, 401);
+});
+
+test("UI API mutations check browser request metadata and API responses disable caching", async (t) => {
+  const { url, request, addAdmin } = await setup(t, { enabled: "0" });
+  const bootstrap = { method: "POST", body: { username: "operator", password } };
+  const deniedHeaders = [
+    { "Sec-Fetch-Site": "same-site" },
+    { "Sec-Fetch-Site": "cross-site", "X-Fortress-UI-Request": "1" },
+    { "Origin": "null" },
+  ];
+  for (const headers of deniedHeaders) {
+    const result = await request("/bootstrap", { ...bootstrap, headers });
+    assert.equal(result.status, 403);
+    assert.equal(result.cache, "no-store");
+  }
+  assert.equal((await request("/session")).body.bootstrap_required, true);
+  const cookie = await addAdmin("operator");
+  const sameOrigin = await request("/login", { ...bootstrap, headers: { "Sec-Fetch-Site": "same-origin" } });
+  assert.equal(sameOrigin.status, 200);
+  const fallback = await request("/login", {
+    ...bootstrap, headers: { Origin: url, "X-Fortress-UI-Request": "1" },
+  });
+  assert.equal(fallback.status, 200);
+  const deniedLogout = await request("/logout", { method: "POST", cookie, headers: deniedHeaders[0] });
+  assert.equal(deniedLogout.status, 403);
+  assert.equal((await request("/session", { cookie })).body.active, true);
+  const deniedProxy = await fetch(url + "/api/containers/start", { method: "POST", headers: deniedHeaders[1] });
+  assert.equal(deniedProxy.status, 403);
+  const preflight = await fetch(url + "/api/admin/login", {
+    method: "OPTIONS",
+    headers: {
+      Origin: "https://example.invalid",
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers": "x-fortress-ui-request",
+    },
+  });
+  assert.equal(preflight.headers.get("access-control-allow-origin"), null);
+  const publicHealth = await fetch(url + "/api/health");
+  assert.equal(publicHealth.status, 200);
+  assert.equal(publicHealth.headers.get("cache-control"), "no-store");
 });
 
 test("admin audit history bounds the tail and exposes only projected event fields", async (t) => {
@@ -415,13 +472,14 @@ test("Settings enrollment keeps secrets in the dialog and phone login accepts a 
   await phone.waitForSelector(enroll, { visible: true });
 });
 
-test("Admin activity displays literal audit text and confirms revocation on a phone", { timeout: 45_000 }, async (t) => {
+test("Admin activity displays literal audit text and confirms single and bulk revocation on a phone", { timeout: 45_000 }, async (t) => {
   const browser = await adminBrowser(t);
   if (!browser) return;
   const { server } = await startDemoApi(0);
   t.after(() => server.close());
-  const { url, log, post } = await setup(t, { apiUrl: `http://127.0.0.1:${server.address().port}` });
+  const { url, log, post, login, request } = await setup(t, { apiUrl: `http://127.0.0.1:${server.address().port}` });
   assert.equal((await post("/bootstrap", { username: "operator", password })).status, 200);
+  const another = (await login("operator")).cookie;
   const desktop = await browser.newPage();
   await desktop.setViewport({ width: 1440, height: 900 });
   const context = await browser.createBrowserContext();
@@ -438,17 +496,29 @@ test("Admin activity displays literal audit text and confirms revocation on a ph
   assert.equal(await phone.$("lab-browser"), null);
   assert.equal(await phone.$eval("#admin-activity", (dialog) =>
     dialog.getBoundingClientRect().right <= innerWidth && dialog.clientWidth >= dialog.scrollWidth), true);
+  const single = ".admin-activity-row .admin-session-revoke";
   const confirm = "[data-revoke-admin-sessions]";
-  assert.equal(await phone.$eval(".admin-session-revoke", (details) => details.open), false);
-  await phone.locator(".admin-session-revoke summary").click();
-  await phone.locator(confirm).click();
+  assert.equal(await phone.$eval(single, (details) => details.open), false);
+  await phone.locator(`${single} summary`).click();
+  const [revocation] = await Promise.all([
+    phone.waitForRequest((req) => req.method() === "DELETE" && req.url().startsWith(url + "/api/admin/sessions/")),
+    phone.locator(`${single} ${confirm}`).click(),
+  ]);
+  assert.equal(revocation.headers()["x-fortress-ui-request"], "1");
   await phone.waitForFunction(() => document.querySelector("#admin-activity-message").textContent.includes("1 other session signed out."));
-  await phone.waitForFunction(() => document.querySelector("#admin-activity-content").textContent.includes("Other sessions signed out"));
-  assert.equal(await phone.$(confirm), null);
+  await phone.waitForFunction(() => document.querySelector("#admin-activity-content").textContent.includes("Session sign-out"));
+  assert.equal((await phone.$$(`${single} ${confirm}`)).length, 1);
+  assert.equal((await request("/session", { cookie: another })).body.active, true);
   assert.equal(await phone.evaluate(async () => (await fetch("/api/session")).status), 200);
   await desktop.locator('[data-action-id="admin-activity"]').click();
   await desktop.waitForSelector("#admin-overlay", { visible: true });
   assert.equal(await desktop.$eval("#admin-activity-content", (content) => content.textContent), "");
+  const bulk = '[aria-labelledby="admin-active-sessions"] > .admin-session-revoke';
+  await phone.locator(`${bulk} summary`).click();
+  await phone.locator(`${bulk} ${confirm}`).click();
+  await phone.waitForFunction(() => document.querySelector("#admin-activity-content").textContent.includes("Other sessions signed out"));
+  assert.equal(await phone.$(confirm), null);
+  assert.equal((await request("/session", { cookie: another })).body.active, false);
   await phone.locator('#admin-activity button[type="submit"]').click();
   await phone.waitForFunction(() => !document.querySelector("#admin-activity-content").textContent);
 });

@@ -37,7 +37,7 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | ![Container Accounts showing local users and supplementary group membership](docs/screenshots/container-accounts.webp) | ![Review of a shared directory and its mount path in two containers](docs/screenshots/container-shared-mounts.webp) |
 | **Accounts** shows local identities and lets authorized operators review user and group changes. | **Shared Mounts** shows mounted directories and lets operators review attachments and detachments. |
 | ![Admin security settings](docs/screenshots/admin-security.webp) | **Admin security** manages authenticators and one-time recovery codes. |
-| ![Admin activity settings](docs/screenshots/admin-activity.webp) | **Admin activity** shows active sessions and recent sign-ins and account changes. |
+| ![Admin activity settings](docs/screenshots/admin-activity.webp) | **Admin activity** lets you sign out individual sessions and review recent sign-ins and account changes. |
 
 </details>
 
@@ -737,6 +737,8 @@ Body may include:
 
 The UI runs its own admin session cookie (see `FORTRESS_UI_ADMIN_SESSION_COOKIE`) and does not store tokens in the browser.
 
+Lizard UI serves `/api` responses with `Cache-Control: no-store`. Serve its browser and API routes on the same origin. Browser writes must carry `Sec-Fetch-Site: same-origin` when Fetch Metadata is present. If a browser sends `Origin` without Fetch Metadata, it must also send `X-Fortress-UI-Request: 1`, which Lizard UI adds automatically. Keep cross-origin access to the UI API disabled at the reverse proxy.
+
 #### `POST /api/admin/bootstrap`
 - Bootstraps the first UI admin account (only when no admins exist).
 
@@ -751,13 +753,16 @@ The UI runs its own admin session cookie (see `FORTRESS_UI_ADMIN_SESSION_COOKIE`
 - Returns the active UI admin session details.
 
 #### `GET /api/admin/sessions`
-- Lists active sessions for the signed-in admin. Returns `current`, `created_at`, `expires_at`, `ip`, and `user_agent` for each session. `expires_at` is null when the UI admin session TTL is disabled.
+- Lists active sessions for the signed-in admin. Returns `reference`, `current`, `created_at`, `expires_at`, `ip`, and `user_agent` for each session. The reference identifies a session for sign-out and carries no authentication authority. `expires_at` is null when the UI admin session TTL is disabled.
+
+#### `DELETE /api/admin/sessions/{reference}`
+- Ends one other session belonging to the signed-in admin and records the outcome. Returns `{"revoked":1}` on success and `404` if the reference is unavailable to the caller. The current session stays active. The paired UI token session also ends when the admin gate is enabled.
 
 #### `DELETE /api/admin/sessions/others`
 - Ends the signed-in admin's other sessions and records the `revoked` count. The current session stays active. Paired UI token sessions also end when the admin gate is enabled.
 
 #### `GET /api/admin/audit`
-- Returns up to 30 recent UI admin events from the last 128 KiB of the local admin audit log, newest first. Available to signed-in UI admins. Responses include event type, outcome, timestamp, admin and actor when available, client IP and user agent, and revocation count when applicable. Admin session and audit responses use `Cache-Control: no-store`.
+- Returns up to 30 recent UI admin events from the last 128 KiB of the local admin audit log, newest first. Available to signed-in UI admins. Responses include event type, outcome, timestamp, admin and actor when available, client IP and user agent, and revocation count when applicable.
 
 #### `GET /api/admin/users` / `POST /api/admin/users`
 - Lists or creates UI admin accounts (session required). The listing includes the number of remaining recovery codes.
@@ -1344,7 +1349,7 @@ By default TLS certificates are verified; pass `--insecure` during `setup` only 
 ## Testing
 
 - Install Python test dependencies with `python -m pip install -r requirements-test.txt` in your development virtual environment.
-- `python -m unittest discover -s tests`
+- `python -m unittest discover -s tests`. On minimal Linux installations, install GNU tar and gzip for the archive round-trip tests.
 - `python -m unittest discover -s tests -p 'test_permissions_matrix.py'` for route-level permission matrix checks.
 - Permission matrix coverage includes recipes, system upgrade, system update-reload, routing, sites, firewall, and terminal endpoint sequences.
 - Run UI tests with `cd ui && npm ci && npm test -- --test-concurrency=1`. If dependency install scripts are disabled, install Chromium from `ui/` with `npm exec --no -- puppeteer browsers install chrome`. Regenerate visual baselines only intentionally with `UPDATE_VISUAL_BASELINES=1` or `UPDATE_DARK_SURFACE_BASELINES=1`.

@@ -53,6 +53,14 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
         self.addCleanup(self._cleanup_module)
         self.addCleanup(self._restore_env)
 
+        # Update-reload tests mock Git and the restart, so use a separate source directory.
+        source_dir = Path(self.tmpdir.name) / "source"
+        (source_dir / ".git").mkdir(parents=True)
+        restart_script = source_dir / "restart.sh"
+        restart_script.touch()
+        self.module.BASE_DIR = str(source_dir)
+        self.module.RESTART_SCRIPT_PATH = str(restart_script)
+
         self.module.API_USERS_DB = os.path.join(self.tmpdir.name, "api_users.json")
         self.module.RECIPES_DB = os.path.join(self.tmpdir.name, "recipes.json")
         self.module.ROUTING_DB = os.path.join(self.tmpdir.name, "routes.json")
@@ -658,7 +666,6 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
             mock.patch.object(self.module, "_git_head_commit", side_effect=["abc123", "def456"]),
             mock.patch.object(self.module, "_run_local_checked", return_value=pull_result),
             mock.patch.object(self.module, "MIGRATION_ENGINE") as migration_engine,
-            mock.patch.object(self.module.os.path, "isfile", return_value=True),
         ):
             migration_engine.status.return_value = {"pending": True}
             migration_engine.apply.return_value = migration_result

@@ -183,6 +183,9 @@ Done:
 - Verify desktop enrollment and phone recovery, code replacement, and MFA reset on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing. Use the real Fortress API and scoped LXD inventory.
 - Show active sessions and recent admin audit events in Lizard UI Settings. Let an admin sign out their other sessions and retain the current session. Bind delegated UI token sessions to the exact admin session when the gate is enabled. Cover expiry, account isolation, audit redaction, and sign-out in API and browser tests.
 - Validate Admin activity in desktop and phone Chromium against the installed AlmaLinux 10.2 x86_64 QEMU guest with SELinux enforcing and LXD 5.21.10. Verify that phone sign-out ends the desktop admin and delegated sessions while keeping the phone and a peer admin active. Check the revocation and failed sign-in in the UI audit log and correlate the scoped Fortress status request in SQLite.
+- Let admins sign out one other session from Settings, retain bulk sign-out, and audit the outcome. Keep session references separate from cookie credentials, reject references outside the acting admin's other sessions, and end the paired delegated session. Cover concurrent revocation and phone confirmation.
+- Check browser request metadata before processing Lizard UI API writes, including bootstrap and sign-out. Serve UI API responses with `Cache-Control: no-store`. Cover same-origin writes, rejected browser metadata, and the CORS preflight boundary in the UI tests.
+- Install and boot AlmaLinux 10.2 x86_64 from the minimal ISO under QEMU with SELinux enforcing. Verify scoped inventory, single-session sign-out, surviving sessions, and audit outcomes in desktop and phone Chromium against the guest's Fortress and Lizard UI services. Use a scoped LXD inventory fixture and match a browser scope denial to its SQLite request ID.
 
 ### Path 10.4: Website lifecycle management for PHP sites
 Milestones:
@@ -278,3 +281,4 @@ Discovered while rebuilding `AGENTS.md` against the code.
 - Done: Focused tests for `fortress.tls` and `fortress.remote` (`tests/test_remote_tls.py`) and `fortress.monitoring` (`tests/test_monitoring.py`); monitoring history appends moved onto locked `update_json` (concurrent samples were being dropped).
 - Done: Focused tests for `fortress.hosts`/`fortress.vms` lifecycle and VM hardening (`tests/test_hosts_vms.py`).
 - Done: Add focused HTTP tests for scoped container lifecycle, snapshots, logs, exec, and connectivity, with coverage of audit redaction and port-exposure rollback. Use LXD's restart command and snapshot API for those operations.
+- Done: Run mocked update-reload tests against a temporary source directory so they also work from an exported checkout. Document GNU tar and gzip as prerequisites for archive round-trip tests on minimal Linux installations.

@@ -91,7 +91,7 @@ const ADMIN_AUDIT_MAX_EVENTS = 30;
 const ADMIN_AUDIT_ACTIONS = new Set([
   "bootstrap", "login", "logout", "create_user", "update_user", "delete_user",
   "totp_enroll", "totp_verify", "totp_disable", "recovery_codes_rotate", "mfa_reset",
-  "revoke_other_sessions",
+  "revoke_session", "revoke_other_sessions",
 ]);
 const DEBUG_ENABLED = !/^(0|false|no)$/i.test(process.env.FORTRESS_DEBUG || "1");
 
@@ -195,13 +195,28 @@ async function detectApiIdentity() {
 
 const app = express();
 app.disable("x-powered-by");
+app.use("/api", (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+    next();
+    return;
+  }
+  const fetchSite = req.get("Sec-Fetch-Site");
+  // Browsers without Fetch Metadata must send a header that requires CORS preflight.
+  const denied = fetchSite !== undefined ? fetchSite !== "same-origin" :
+    req.get("Origin") !== undefined && req.get("X-Fortress-UI-Request") !== "1";
+  if (denied) {
+    res.status(403).json({ error: "UI API changes require a same-origin request." });
+    return;
+  }
+  next();
+});
 app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 app.use("/vendor/xterm/lib", express.static(path.join(__dirname, "node_modules", "xterm", "lib")));
 app.use("/vendor/xterm/css", express.static(path.join(__dirname, "node_modules", "xterm", "css")));
 app.use("/api", async (req, res, next) => {
   if (req.path.toLowerCase().startsWith("/admin/")) {
-    res.set("Cache-Control", "no-store");
     next();
     return;
   }
@@ -656,7 +671,9 @@ function createAdminSession(req, username) {
   const ttl = Number.isFinite(ADMIN_SESSION_TTL_SECONDS) && ADMIN_SESSION_TTL_SECONDS > 0 ? ADMIN_SESSION_TTL_SECONDS : 0;
   const createdAt = Date.now();
   const expiresAt = ttl ? createdAt + ttl * 1000 : null;
-  adminSessions.set(id, { username, createdAt, expiresAt, ...buildAdminAuditContext(req) });
+  adminSessions.set(id, {
+    reference: crypto.randomUUID(), username, createdAt, expiresAt, ...buildAdminAuditContext(req),
+  });
   return id;
 }
 
@@ -1323,6 +1340,7 @@ app.get("/api/admin/sessions", adminRoute(async (req, res, store, current) => {
   const sessions = Array.from(adminSessions.values()).reverse()
     .filter((session) => session.username === current.username)
     .map((session) => ({
+      reference: session.reference,
       current: session === current,
       created_at: new Date(session.createdAt).toISOString(),
       expires_at: session.expiresAt === null ? null : new Date(session.expiresAt).toISOString(),
@@ -1338,6 +1356,20 @@ app.delete("/api/admin/sessions/others", adminRoute(async (req, res, store, curr
   const revoked = revokeAdminSessions(current.username, current);
   await auditAdmin(req, "revoke_other_sessions", current.username, "success", { revoked });
   res.json({ revoked });
+}));
+
+app.delete("/api/admin/sessions/:reference", adminRoute(async (req, res, store, current) => {
+  pruneAdminSessions();
+  for (const [id, session] of adminSessions) {
+    if (session.reference === req.params.reference && session.username === current.username && session !== current) {
+      removeAdminSession(id, session);
+      await auditAdmin(req, "revoke_session", current.username, "success", { revoked: 1 });
+      res.json({ revoked: 1 });
+      return;
+    }
+  }
+  await auditAdmin(req, "revoke_session", current.username, "error", { revoked: 0 });
+  res.status(404).json({ error: "Other session no longer available." });
 }));
 
 app.get("/api/admin/audit", adminRoute(async (req, res, store) => {
@@ -1642,7 +1674,6 @@ app.get(
     }
     const { modules, status: manifestStatus } = await loadModules();
     const { rootId, nodes } = buildAppGraph(modules, containers);
-    res.set("Cache-Control", "no-store");
     res.json({
       rootId,
       nodes,
@@ -2037,7 +2068,6 @@ app.get(
       }
       query.set(key, req.query[key]);
     }
-    res.setHeader("Cache-Control", "no-store");
     const payload = await fortressRequestFor(req, "GET", `/packages/installed?${query}`, undefined, { clientResponse: res });
     res.json(payload);
   })
@@ -2088,7 +2118,6 @@ app.get(
     res.attachment(req.params.filename);
     res.set({
       "Content-Type": "application/octet-stream",
-      "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
     });
     await pipeline(Readable.fromWeb(upstream.body), res);
@@ -2129,7 +2158,6 @@ app.post(
 app.get(
   "/api/system/upgrade/history",
   asyncHandler(async (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
     const payload = await fortressRequestFor(req, "GET", "/system/upgrade/history", undefined, { clientResponse: res });
     res.json(payload);
   })
@@ -2146,7 +2174,6 @@ app.post(
 app.get(
   "/api/containers/:name/proxies",
   asyncHandler(async (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
     const path = `/containers/${encodeURIComponent(req.params.name)}/proxies`;
     const payload = await fortressRequestFor(req, "GET", path, undefined, { clientResponse: res });
     res.json(payload);
@@ -2156,7 +2183,6 @@ app.get(
 app.get(
   "/api/containers/:name/mounts",
   asyncHandler(async (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
     const path = `/containers/${encodeURIComponent(req.params.name)}/mounts`;
     const payload = await fortressRequestFor(req, "GET", path, undefined, { clientResponse: res });
     res.json(payload);
@@ -2181,7 +2207,6 @@ for (const path of [
 app.get(
   "/api/containers/:name/accounts",
   asyncHandler(async (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
     const path = `/containers/${encodeURIComponent(req.params.name)}/accounts`;
     const payload = await fortressRequestFor(req, "GET", path, undefined, { clientResponse: res });
     res.json(payload);
@@ -2197,7 +2222,6 @@ for (const [method, path] of [
   ["DELETE", "/container/groups"],
 ]) {
   app[method.toLowerCase()](`/api${path}`, asyncHandler(async (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
     const payload = await fortressRequestFor(req, method, path, req.body || {}, { clientResponse: res });
     res.json(payload);
   }));
@@ -2211,7 +2235,6 @@ app.get(
       return res.status(400).json({ error: "Invalid container_name parameter" });
     }
     const query = target === undefined ? "" : `?container_name=${encodeURIComponent(target)}`;
-    if (target !== undefined) res.setHeader("Cache-Control", "no-store");
     const payload = await fortressRequestFor(req, "GET", `/recipes${query}`);
     res.json(payload);
   })
