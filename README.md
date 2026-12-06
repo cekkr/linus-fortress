@@ -25,7 +25,7 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | | |
 | --- | --- |
 | ![Domain routing](docs/screenshots/routing.webp) | ![Firewall rules](docs/screenshots/firewall.webp) |
-| **Domain routing**: nginx routes, TLS modes, wildcard domains. | **Firewall**: backend status and rule inventory. |
+| **Domain routing** shows nginx routes, TLS modes, and the latest scheduled upstream refresh. | **Firewall** shows backend status and rule inventory. |
 | ![VM labs](docs/screenshots/vms.webp) | ![Settings](docs/screenshots/settings.webp) |
 | **VM labs**: QEMU/VirtualBox VMs with start/stop/snapshot and configuration checks. | **Settings** includes upgrade history, image presets, and delegated-token expiry. |
 | ![App card details panel](docs/screenshots/app-card-details.webp) | ![Admin sign-in overlay](docs/screenshots/admin-login.webp) |
@@ -367,10 +367,12 @@ Body:
 - Creates an nginx vhost that proxies to the container IP+port and reloads nginx. Useful for dual-homed hosts or segmented container networks.
 - Routes are tracked in `/var/lib/fortress/routes.json` and written to `/etc/nginx/sites-available` with symlinks in `/etc/nginx/sites-enabled`.
 - Conflicting domains (including wildcard overlaps) return HTTP 409 with conflict details.
+- Replacing a primary domain requires scope for both its current container and the requested container.
 - Let's Encrypt mode requires port 80 reachability and certbot installed on the host.
 
 #### `GET /routing` (permission `manage_routing`)
 - Returns stored routing entries plus an `enabled` flag for the nginx symlink.
+- Credentials with unrestricted container scope also receive `scheduled_refresh` with the latest status, timestamp, run ID and aggregate route counts when available.
 
 #### `POST /routing/refresh` (permission `manage_routing`, container scoped)
 - Rebuilds nginx configs from stored routing entries to pick up updated container IPs.
@@ -378,6 +380,31 @@ Body:
 
 #### `DELETE /routing/{domain}` (permission `manage_routing`, container scoped)
 - Removes the nginx vhost for the given domain and reloads nginx.
+
+#### Scheduled upstream refresh
+
+Fortress ships an opt-in systemd timer that checks generated, enabled nginx routes about once a minute. It looks up each configured container by exact name and keeps an existing address while it remains available on the configured interface. An address change must stay within one approved network and use the same IP family. Disabled routes and custom nginx configurations are left in place. If no eligible address is available, the previous configuration stays in place and the check records an error. For changed routes, the service tests nginx and reloads once per batch. A failed test or reload triggers restoration of the previous configurations.
+
+Use a root-owned installation and Python environment. Install the units from the repository root and add a service drop-in before enabling the timer. If Fortress lives outside `/opt/linus-fortress`, adjust `WorkingDirectory` and `ExecStart` in the drop-in. Set `FORTRESS_ROUTING_REFRESH_NETWORKS` to a comma-separated list of CIDRs belonging to trusted LXD networks where the configured containers may receive new addresses. The service requires that setting.
+
+```bash
+sudo install -m 0644 scripts/systemd/fortress-routing-refresh.{service,timer} /etc/systemd/system/
+sudo systemctl edit fortress-routing-refresh.service
+```
+
+```ini
+[Service]
+Environment=FORTRESS_ROUTING_REFRESH_NETWORKS=10.42.0.0/24,fd42:42::/64
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now fortress-routing-refresh.timer
+sudo systemctl start fortress-routing-refresh.service
+sudo journalctl -u fortress-routing-refresh.service
+```
+
+The service uses the API's SQLite audit register without API credentials. Supply the same `FORTRESS_COMMAND_LOG_DB` in the drop-in if the API overrides it. Lizard UI Routing shows the latest recorded run and its ID to unrestricted routing operators.
 
 #### `POST /tls/renew` (permission `manage_routing`)
 Body:
@@ -1305,6 +1332,7 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 - Configure `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY` as the active signing key for recipe exports; optional `FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS` supports signature verification during key rotation.
 - Set `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY_IDS` to optional comma-separated public labels in verification order. List the active key first, then previous keys in their configured order after removing duplicates. Use an empty position to skip a key. Each label starts with an ASCII letter or digit and can contain letters, digits, periods, underscores, and hyphens up to 64 characters. Use unique labels such as `release-2026-11,release-2026-08`.
 - Optional runtime paths: `FORTRESS_LOG_PATH` overrides the API log file target and `FORTRESS_COMMAND_LOG_DB` overrides the SQLite audit DB path.
+- `FORTRESS_ROUTING_REFRESH_NETWORKS` configures the opt-in routing refresh service with a comma-separated list of eligible LXD CIDRs. Set it in the service drop-in.
 - `FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK` enables recipe health alerts in Monitoring. Set a positive run count such as `3`, or use the default `0` to disable them.
 - `FORTRESS_RESTORE_MAX_BYTES` checks `POST /restore` uploads in bytes (default `0` = unlimited). V2 decryption reads bounded chunks while legacy Fernet decryption reads the whole archive into memory.
 - `FORTRESS_VM_ROOT` (default `/var/lib/fortress/vms`) is the directory that must contain every VM `vm_dir`/`disk_path`; it is read per request.

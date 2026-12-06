@@ -1106,12 +1106,19 @@ def monitoring_resources(
 
 @app.post("/routing/add")
 def add_domain_routing(route: DomainRoute, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
-    authorize("routing_add", "manage_routing", x_api_key, x_user_token, containers=route.container_name)
+    auth_context = authorize("routing_add", "manage_routing", x_api_key, x_user_token, containers=route.container_name)
+    with json_store_lock(ROUTING_DB):
+        return _add_domain_routing(route, auth_context)
 
+
+def _add_domain_routing(route: DomainRoute, auth_context: Dict[str, Any]):
     validate_domain(route.domain)
     normalized_domains = normalize_domains(route.domain, route.domains)
     domain_aliases = [name for name in normalized_domains if name != route.domain]
     routes = load_routes()
+    existing = routes.get(route.domain)
+    if existing is not None:
+        enforce_container_scope(auth_context, existing.get("container_name") or "")
     conflicts = find_domain_conflicts(normalized_domains, routes, ignore_domain=route.domain)
     if conflicts:
         raise HTTPException(status_code=409, detail={"message": "Routing domain conflict detected", "conflicts": conflicts})
@@ -1231,6 +1238,11 @@ def refresh_domain_routing(
     x_user_token: Optional[str] = Header(default=None),
 ):
     auth_context = authorize("routing_refresh", "manage_routing", x_api_key, x_user_token)
+    with json_store_lock(ROUTING_DB):
+        return _refresh_domain_routing(domain, auth_context)
+
+
+def _refresh_domain_routing(domain: Optional[str], auth_context: Dict[str, Any]):
     if domain:
         validate_domain(domain)
     routes = load_routes()
@@ -1286,8 +1298,10 @@ def refresh_domain_routing(
         test_nginx_config()
         reload_nginx()
     except Exception as exc:
-        for item in rendered:
-            previous_config = backups.get(item["domain"])
+        for item in reversed(rendered):
+            if item["domain"] not in backups:
+                continue
+            previous_config = backups[item["domain"]]
             config_path = item["config_path"]
             if previous_config is not None:
                 write_nginx_config(item["domain"], previous_config, NGINX_CONFIG_DIR)
@@ -1323,12 +1337,20 @@ def list_domain_routing(x_api_key: Optional[str] = Header(default=None), x_user_
         entry["enabled"] = os.path.exists(enabled_path)
         response.append(entry)
     audit_api("routing_list", details={"count": len(response)})
-    return {"routes": response}
+    payload = {"routes": response}
+    if not allowed_containers:
+        payload["scheduled_refresh"] = command_logger.scheduled_routing_refresh()
+    return payload
 
 
 @app.delete("/routing/{domain}")
 def remove_domain_routing(domain: str, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
     auth_context = authorize("routing_remove", "manage_routing", x_api_key, x_user_token)
+    with json_store_lock(ROUTING_DB):
+        return _remove_domain_routing(domain, auth_context)
+
+
+def _remove_domain_routing(domain: str, auth_context: Dict[str, Any]):
     validate_domain(domain)
     routes = load_routes()
     record = routes.get(domain)
@@ -3889,6 +3911,7 @@ def _remove_nginx_route(domain: str) -> None:
             ensure_nginx_site(domain, config_path, NGINX_ENABLED_DIR)
         raise HTTPException(status_code=500, detail=str(exc))
 
+@_holds_store_lock(lambda: ROUTING_DB)
 def _apply_site_routing(site: Dict[str, Any], previous_domain: Optional[str] = None) -> None:
     tls_config = site.get("tls") or {}
     tls_payload = None
@@ -4327,8 +4350,9 @@ def delete_site(site_id: str, x_api_key: Optional[str] = Header(default=None), x
     auth_context = authorize("sites_delete", "sites_manage", x_api_key, x_user_token)
     with _site_mutation("sites_delete", auth_context, site_id, write_store=True) as (sites, record):
         delete_site_record(site_id, sites)
-        _remove_nginx_route(record["primary_domain"])
-        update_routes(lambda current: current.pop(record["primary_domain"], None))
+        with json_store_lock(ROUTING_DB):
+            _remove_nginx_route(record["primary_domain"])
+            update_routes(lambda current: current.pop(record["primary_domain"], None))
         save_sites(SITES_DB, sites)
         audit_api("sites_delete", target=site_id, details={"domain": record.get("primary_domain")})
         return {"message": "Site removed", "site": sanitize_site_record(record)}

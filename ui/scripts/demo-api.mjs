@@ -287,7 +287,13 @@ export function startDemoApi(port, options = {}) {
       ] });
     }
     if (p === "/containers/images/popular" && method === "GET") return jsonResponse(res, data.images);
-    if (p === "/routing") return jsonResponse(res, { routes: data.routes });
+    if (p === "/routing") return jsonResponse(res, {
+      routes: data.routes,
+      ...(options.scheduledRouting ? { scheduled_refresh: {
+        status: "success", timestamp: "2026-11-11T09:29:00Z", run_id: "demo-routing-refresh",
+        updated: 1, unavailable: 0, custom: 0, failure: null,
+      } } : {}),
+    });
     if (p === "/recipes" && method === "GET") {
       const catalog = { recipes: data.recipes };
       if (url.searchParams.has("container_name")) catalog.can_apply = true;

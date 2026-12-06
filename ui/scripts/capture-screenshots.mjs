@@ -309,7 +309,7 @@ const SHOTS = [
   {
     id: "routing",
     title: "Domain routing",
-    caption: "nginx routes with TLS mode, wildcard domains, and per-route refresh/delete actions.",
+    caption: "nginx routes, per-route controls, and the latest scheduled upstream refresh.",
     viewport: DESKTOP,
     prepare: (page) => openApp(page, "routing"),
   },
@@ -468,7 +468,7 @@ async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lizard-shots-"));
   const apiPort = await getFreePort();
   const uiPort = await getFreePort();
-  const api = await startDemoApi(apiPort);
+  const api = await startDemoApi(apiPort, { scheduledRouting: selected.some((shot) => shot.id === "routing") });
   const proc = spawn(process.execPath, ["server.js"], {
     cwd: UI_DIR,
     env: {

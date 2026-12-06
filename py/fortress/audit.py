@@ -69,6 +69,12 @@ class CommandLogger:
                     WHERE category = 'api' AND action = 'system_upgrade'
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS command_log_routing_refresh ON command_log (id DESC)
+                    WHERE category = 'internal' AND action = 'routing_refresh_scheduled'
+                    """
+                )
         except (OSError, sqlite3.Error) as exc:
             logging.error("Unable to initialize command log database: %s", exc)
 
@@ -137,6 +143,45 @@ class CommandLogger:
                 step for step in ("certbot", "nginx_config", "nginx_reload")
                 if isinstance(steps, list) and step in steps
             ],
+        }
+
+    def scheduled_routing_refresh(self) -> Dict[str, Any]:
+        """Project only the aggregate outcome of the latest periodic routing check."""
+        try:
+            uri = Path(self.db_path).absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                row = conn.execute(
+                    """
+                    SELECT strftime('%Y-%m-%dT%H:%M:%SZ', timestamp), status, details, request_id
+                    FROM command_log
+                    WHERE category = 'internal' AND action = 'routing_refresh_scheduled'
+                    ORDER BY id DESC LIMIT 1
+                    """
+                ).fetchone()
+        except sqlite3.Error as exc:
+            logging.error("Unable to read scheduled routing refresh: %s", exc)
+            return {"status": "unavailable"}
+        if row is None:
+            return {"status": "never_run"}
+        timestamp, status, details, run_id = row
+        if status == "running":
+            return {"status": "pending", "timestamp": timestamp, "run_id": run_id}
+        try:
+            metadata = json.loads(details or "{}")
+        except ValueError:
+            metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        failure = metadata.get("failure")
+        return {
+            "timestamp": timestamp,
+            "status": status,
+            "run_id": run_id,
+            **{
+                key: metadata[key] if type(metadata.get(key)) is int and metadata[key] >= 0 else 0
+                for key in ("updated", "unavailable", "custom")
+            },
+            "failure": failure if failure in ("audit", "inventory", "nginx", "policy", "rollback") else None,
         }
 
     def system_upgrade_history(self) -> Optional[List[Dict[str, Any]]]:

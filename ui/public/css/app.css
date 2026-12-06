@@ -605,6 +605,12 @@ body {
   font-size: 10px;
 }
 
+.app-home-routing .app-home-item-title,
+.app-home-routing .app-home-item-detail,
+.route-preview-item {
+  overflow-wrap: anywhere;
+}
+
 .app-home-backups .app-home-item-title,
 .app-home-backups .app-home-item-detail,
 .app-home-backups [data-backup-notice] {

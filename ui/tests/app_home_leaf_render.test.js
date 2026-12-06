@@ -53,6 +53,17 @@ function startStubApi(port) {
     let payload;
     if (req.url === "/status") {
       payload = { status: "ok", containers: [] };
+    } else if (req.url === "/routing") {
+      payload = { routes: [
+        { domain: "app.example.com", container_name: "web", container_port: 8080, enabled: true },
+        { domain: `${"long".repeat(15)}.example.com`, container_name: "other", container_port: 8080, enabled: true },
+      ] };
+      if (req.headers["x-user-token"] === "demo-token") {
+        payload.scheduled_refresh = {
+          status: "error", updated: 1, unavailable: 2, custom: 3,
+          failure: "nginx", run_id: "<i>routing-run</i>", timestamp: "2026-11-10T11:00:00Z",
+        };
+      }
     } else if (req.url === "/sites") {
       payload = { sites };
     } else {
@@ -161,6 +172,29 @@ test("leaf app renders stage home panel instead of blank grid", async (t) => {
       assert.deepEqual(await page.$$eval("#preview [data-site-renewal-history]:not(details)", (rows) =>
         rows.map((el) => el.textContent)), ["No recorded renewal attempts", "Renewal history unavailable"]);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    });
+
+    await t.test("Routing shows the scheduled outcome and clears it when switching to a scoped session", async () => {
+      await page.evaluate(() => window.selectNode("routing"));
+      const notice = '.app-home-shell [aria-label="Scheduled routing refresh"]';
+      await page.waitForSelector(notice, { visible: true });
+      const text = await page.$eval(notice, (element) => element.textContent);
+      assert.match(text, /Updated 1 · Unavailable 2 · Custom 3/);
+      assert.match(text, /Previous configurations were restored/);
+      assert.match(text, /<i>routing-run<\/i>/);
+      assert.equal(await page.$(`${notice} i`), null);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+      assert.equal(await page.$$eval(".app-home-routing .app-home-item-title", (titles) =>
+        titles.length === 2 && titles.every((title) => title.scrollWidth <= title.closest(".app-home-item").clientWidth)), true);
+      await page.locator("#logout").click();
+      await page.waitForSelector("#auth-overlay", { visible: true });
+      assert.equal(await page.evaluate(() => state.scheduledRoutingRefresh), null);
+      await page.locator("#auth-token").fill("user-token:scoped-token");
+      await page.locator('#auth-form button[type="submit"]').click();
+      await page.waitForSelector("#auth-overlay", { hidden: true });
+      await page.evaluate(() => window.selectNode("routing"));
+      await page.waitForFunction(() => document.querySelector(".app-home-shell")?.textContent.includes("app.example.com"));
+      assert.equal(await page.$(notice), null);
     });
   } finally {
     if (browser) {

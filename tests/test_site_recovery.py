@@ -46,6 +46,7 @@ class SiteRecoveryTests(unittest.TestCase):
             "local-importer": {"permissions": ["sites_manage", "sites_deploy_local"]},
         }))
         self.server.SITES_DB = str(self.root / "sites.json")
+        self.server.ROUTING_DB = str(self.root / "routes.json")
         Path(self.server.SITES_DB).write_text(json.dumps({
             "app": {
                 "name": "app", "container_name": "alpha", "docroot": str(self.docroot),

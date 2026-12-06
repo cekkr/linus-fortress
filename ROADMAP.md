@@ -55,7 +55,9 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Add automatic TLS issuance/renewal (Let's Encrypt) for routing entries.
 - Done: Add an opt-in persistent systemd timer for Certbot renewal, validate and reload nginx after each run, and report the latest outcome in Lizard UI Monitoring with its audit run ID.
 - Done: Install AlmaLinux 10.2 x86_64 from the minimal ISO in QEMU and boot with SELinux enforcing. Verify the systemd timer, nginx configuration rejection, Certbot lock contention, and matching audit run IDs through desktop and phone Chromium. The browser lab uses an empty LXD inventory fixture.
-- Next: Automate upstream refresh on IP change (polling or LXD DNS-based upstreams).
+- Done: Refresh enabled generated nginx upstreams with an opt-in systemd timer. Require explicitly approved LXD networks, keep working addresses and custom configurations, and restore previous configs on nginx failure.
+- Done: Require scope for both targets when replacing a domain. Serialize routing writes and preserve untouched entries when a manual refresh fails partway through.
+- Done: Validate the timer with real nginx on AlmaLinux 10.2 x86_64 under QEMU and SELinux enforcing. Use an LXD inventory fixture to test a live address change, an out-of-network address, nginx rejection and recovery, and unchanged custom and disabled files.
 - Done: Verify the managed `sites-enabled` include during RPM bootstrap. Install it through nginx's HTTP configuration and roll back if verification or reload fails. Verify that real nginx on AlmaLinux 10.2 QEMU with SELinux enforcing rejects a broken route, then serves an extensionless managed route after recovery.
 
 ## Path 8: Lizard UI (app-based web manager) (short term)
@@ -94,6 +96,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Align app deck UX closer to legacy Lizard: fixed-height rectangular app buttons, row-level dark-fiber more-info expansion, and active-button bottom-extension animation without resizing sibling cards.
 - Done: Add stage-level app-home fallbacks for leaf/fullscreen app views so opening main apps without child cards never renders a blank stage.
 - Done: Add richer per-item app-home actions for main ops (route refresh/delete, site deploy/backup, VM start/stop/snapshot).
+- Done: Show the scheduled upstream refresh status and run ID in Routing Home and wrap long domain names. Check the receipt and scoped visibility in desktop and phone Chromium against the AlmaLinux QEMU guest.
 - Done: VM Labs can create live QEMU snapshots, display saved snapshots, and confirm restore and deletion. Puppeteer verifies the wizard and session proxy, including cancellation and refresh after mutations.
 - Done: Add Puppeteer-based visual regression coverage for all top-level app homes using deterministic screenshot hashes.
 - Done: Add Puppeteer interaction coverage for app-card bridge open/close sequencing, row-edge alignment, and sibling non-interference during collapse.

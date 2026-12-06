@@ -735,6 +735,11 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
             listed = self.module.list_domain_routing(x_api_key=None, x_user_token="token-routing-scoped")
             self.assertEqual(len(listed.get("routes", [])), 1)
             self.assertEqual(listed["routes"][0]["domain"], "app.example.com")
+            self.assertNotIn("scheduled_refresh", listed)
+            self.assertEqual(
+                self.module.list_domain_routing(x_api_key=None, x_user_token="token-routing")["scheduled_refresh"],
+                {"status": "never_run"},
+            )
 
             refreshed = self.module.refresh_domain_routing(
                 domain="app.example.com",
@@ -760,6 +765,25 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
                     x_user_token="token-none",
                 )
             )
+
+    def test_scoped_route_replacement_requires_access_to_the_existing_target(self) -> None:
+        self._write_users({"scoped": {"username": "router", "permissions": ["manage_routing"], "allowed_containers": ["alpha"]}})
+        self.module.save_routes({"example.test": {"container_name": "beta"}})
+        route = self.module.DomainRoute(domain="example.test", container_name="alpha", container_port=80)
+        with mock.patch.object(self.module, "get_container_ip") as lookup:
+            self._expect_denied(lambda: self.module.add_domain_routing(route, x_api_key=None, x_user_token="scoped"))
+            lookup.assert_not_called()
+        self.assertEqual(self.module.load_routes()["example.test"]["container_name"], "beta")
+
+    def test_routing_refresh_does_not_remove_routes_it_has_not_written(self) -> None:
+        self.module.NGINX_CONFIG_DIR = os.path.join(self.tmpdir.name, "sites-available")
+        self.module.save_routes({name: {"container_name": "alpha"} for name in ("one.test", "two.test")})
+        with mock.patch.object(self.module, "get_container_ip", return_value="10.0.0.3"), \
+                mock.patch.object(self.module, "write_nginx_config", side_effect=OSError), \
+                mock.patch.object(self.module, "remove_nginx_site") as remove:
+            with self.assertRaises(HTTPException):
+                self.module.refresh_domain_routing(x_api_key="integration-master-key", x_user_token=None)
+        self.assertEqual([call.args[0] for call in remove.call_args_list], ["one.test"])
 
     def test_permission_matrix_firewall_endpoint_sequence(self) -> None:
         self._write_users(

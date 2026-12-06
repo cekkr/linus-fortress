@@ -29,6 +29,8 @@ const state = {
   sitesLoading: false,
   routes: [],
   routesLoading: false,
+  routingRequest: null,
+  scheduledRoutingRefresh: null,
   recipes: [],
   recipesLoading: false,
   containerRecipeCatalogs: new Map(),
@@ -2524,8 +2526,9 @@ function renderAppHome(node) {
   const metricsMarkup = renderHomeMetricCards(model.metrics);
   const actionsMarkup = renderHomeActionButtons(model.actions, node ? node.id : state.rootId);
   const itemsMarkup = renderHomeItemCards(model.items, model.emptyText, node && node.id ? node.id : state.rootId);
+  const variant = isBackupNode(node) ? " app-home-backups" : node?.id === "routing" ? " app-home-routing" : "";
   return `
-    <section class="app-home-shell${isBackupNode(node) ? " app-home-backups" : ""}">
+    <section class="app-home-shell${variant}">
       <header class="app-home-head">
         <div class="app-home-icon">${iconFor(node && node.icon)}</div>
         <div class="app-home-copy">
@@ -2537,6 +2540,7 @@ function renderAppHome(node) {
       ${metricsMarkup}
       ${actionsMarkup ? `<div class="app-home-actions">${actionsMarkup}</div>` : ""}
       ${model.notice ? `<div class="event-item${model.notice.error ? " error" : ""}" role="${model.notice.error ? "alert" : "status"}" ${isBackupNode(node) ? "data-backup-notice" : ""}>${escapeHtml(model.notice.message)}</div>` : ""}
+      ${node?.id === "routing" ? renderScheduledRoutingRefresh() : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledTlsRenewal(state.monitoring?.scheduled_tls_renewal) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderMonitoringSignals(state.monitoring) : ""}
       ${node?.id === "settings" ? renderUpgradeHistory() : ""}
@@ -3361,22 +3365,22 @@ function renderRoutingPreview(node) {
       .map((route) => {
         const enabledPill = route.enabled ? `<span class="pill running">enabled</span>` : `<span class="pill stopped">disabled</span>`;
         const tlsMode = route.tls && route.tls.mode ? route.tls.mode : "http";
-        const tlsPill = `<span class="pill">${tlsMode}</span>`;
+        const tlsPill = `<span class="pill">${escapeHtml(tlsMode)}</span>`;
         const targetLabel = route.container_name
           ? `${route.container_name}:${route.container_port}`
           : `host:${route.container_port || 80}`;
         const listenLabel = `${route.listen_address || "0.0.0.0"}:${route.listen_port || 80}`;
         return `
-          <div class="event-item">
-            <div><strong>${route.domain}</strong> → ${targetLabel}</div>
+          <div class="event-item route-preview-item">
+            <div><strong>${escapeHtml(route.domain)}</strong> → ${escapeHtml(targetLabel)}</div>
             <div class="card-meta">
               ${enabledPill}
               ${tlsPill}
-              <span class="pill">${listenLabel}</span>
+              <span class="pill">${escapeHtml(listenLabel)}</span>
             </div>
             <div class="card-actions">
-              <button class="action ghost" data-action-id="route-refresh" data-domain="${route.domain}" data-node-id="${node.id}">Refresh</button>
-              <button class="action danger ghost" data-action-id="route-delete" data-domain="${route.domain}" data-node-id="${node.id}">Delete</button>
+              <button class="action ghost" data-action-id="route-refresh" data-domain="${escapeHtml(route.domain)}" data-node-id="${escapeHtml(node.id)}">Refresh</button>
+              <button class="action danger ghost" data-action-id="route-delete" data-domain="${escapeHtml(route.domain)}" data-node-id="${escapeHtml(node.id)}">Delete</button>
             </div>
           </div>
         `;
@@ -3388,6 +3392,37 @@ function renderRoutingPreview(node) {
     <div>${escapeHtml(node.description || "")}</div>
     ${body}
   `;
+}
+
+function renderScheduledRoutingRefresh() {
+  const run = state.scheduledRoutingRefresh;
+  if (!run || run.status === "never_run" || state.routesLoading) return "";
+  const messages = {
+    success: "Latest check completed",
+    error: "Latest check needs attention",
+    pending: "Update awaiting confirmation",
+    unavailable: "Audit register unavailable",
+  };
+  const failures = {
+    policy: "Check the allowed network configuration.",
+    inventory: "Could not read the route configuration or LXD inventory.",
+    nginx: "nginx rejected the update. Previous configurations were restored.",
+    rollback: "nginx recovery needs operator attention.",
+    audit: "Could not record the start of the update.",
+  };
+  const failed = run.status === "error";
+  const tone = failed ? "danger" : run.status === "success" ? "running" : "soon";
+  return `
+    <section class="event-item${failed ? " error" : ""}" aria-label="Scheduled routing refresh">
+      <strong>Scheduled routing refresh</strong>
+      <div class="card-meta">
+        <span class="pill ${tone}">${escapeHtml(messages[run.status] || "Unknown status")}</span>
+        ${run.timestamp ? `<time datetime="${escapeHtml(run.timestamp)}">${escapeHtml(run.timestamp)}</time>` : ""}
+      </div>
+      ${Number.isInteger(run.updated) ? `<div>Updated ${run.updated} · Unavailable ${Number(run.unavailable) || 0} · Custom ${Number(run.custom) || 0}</div>` : ""}
+      ${Object.hasOwn(failures, run.failure) ? `<div>${escapeHtml(failures[run.failure])}</div>` : ""}
+      ${run.run_id ? `<div class="muted">Run ID ${escapeHtml(run.run_id)}</div>` : ""}
+    </section>`;
 }
 
 function renderRecipesPreview(node) {
@@ -7524,6 +7559,7 @@ function showAdminOverlay(message) {
   clearContainerNetwork();
   clearAccountViews();
   clearMonitoringSnapshot();
+  clearRoutingView();
   clearImagePresetState();
   const msg = (message || "").toLowerCase();
   state.admin.bootstrapRequired = msg.includes("bootstrap");
@@ -7814,6 +7850,7 @@ function setAuthState(payload) {
   if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
   if (!state.auth.active) {
     clearMonitoringSnapshot();
+    clearRoutingView();
     clearImagePresetState();
     state.tokenInventory = null;
     clearRecipeViews();
@@ -7855,6 +7892,7 @@ function showAuthOverlay(message) {
   clearContainerNetwork();
   clearAccountViews();
   clearMonitoringSnapshot();
+  clearRoutingView();
   clearImagePresetState();
   state.tokenInventory = null;
   state.containerBackups.clear();
@@ -8045,6 +8083,7 @@ async function handleLogout() {
   clearContainerNetwork();
   clearAccountViews();
   clearMonitoringSnapshot();
+  clearRoutingView();
   clearImagePresetState();
   stopImageCatalogRefreshLoop();
   await disconnectTerminalSession({ log: false, disposeTerm: true, detachNode: true });
@@ -8509,23 +8548,41 @@ async function loadPopularImages(options = {}) {
 }
 
 async function loadRoutes(options = {}) {
+  const request = {};
+  state.routingRequest = request;
   state.routesLoading = true;
   renderPreview();
   try {
     const payload = await apiRequest("/api/routing");
+    if (state.routingRequest !== request) return state.routes;
     state.routes = payload && Array.isArray(payload.routes) ? payload.routes : [];
+    state.scheduledRoutingRefresh = payload?.scheduled_refresh || null;
     if (options.log) {
       logEvent("success", "Routes refreshed");
     }
     return state.routes;
   } catch (err) {
+    if (state.routingRequest === request) {
+      state.routes = [];
+      state.scheduledRoutingRefresh = null;
+    }
     logEvent("error", err.message || "Failed to load routes");
     throw err;
   } finally {
-    state.routesLoading = false;
-    renderPreview();
-    refreshSelectedLeafHome();
+    if (state.routingRequest === request) {
+      state.routingRequest = null;
+      state.routesLoading = false;
+      renderPreview();
+      refreshSelectedLeafHome();
+    }
   }
+}
+
+function clearRoutingView() {
+  state.routingRequest = null;
+  state.routesLoading = false;
+  state.routes = [];
+  state.scheduledRoutingRefresh = null;
 }
 
 async function refreshRoute(domain) {

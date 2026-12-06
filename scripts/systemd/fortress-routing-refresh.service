@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh Fortress nginx upstream addresses
+Wants=network-online.target
+After=network-online.target nginx.service snap.lxd.daemon.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/linus-fortress/py
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStart=/opt/linus-fortress/.venv/bin/python -m fortress.routing_schedule
+TimeoutStartSec=90s
+PrivateTmp=true
+UMask=0077

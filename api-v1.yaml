@@ -765,6 +765,7 @@ paths:
   /routing/add:
     post:
       summary: Configure nginx reverse proxy for a container (optional TLS)
+      description: Requires manage_routing and scope for the requested container. Replacing an existing domain also requires scope for its current container.
       tags: [Routing]
       requestBody:
         required: true
@@ -806,6 +807,7 @@ paths:
   /routing:
     get:
       summary: List configured nginx routing entries
+      description: Requires manage_routing. The scheduled refresh outcome is visible to credentials with unrestricted container scope.
       tags: [Routing]
       responses:
         "200":
@@ -3708,6 +3710,33 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/RoutingEntry"
+        scheduled_refresh:
+          type: object
+          description: Latest local systemd refresh. The service uses FORTRESS_ROUTING_REFRESH_NETWORKS to allow address changes within approved CIDRs.
+          required: [status]
+          properties:
+            status:
+              type: string
+              enum: [success, error, pending, never_run, unavailable]
+            timestamp:
+              type: string
+              format: date-time
+            run_id:
+              type: string
+              nullable: true
+            updated:
+              type: integer
+              minimum: 0
+            unavailable:
+              type: integer
+              minimum: 0
+            custom:
+              type: integer
+              minimum: 0
+            failure:
+              type: string
+              nullable: true
+              enum: [audit, inventory, nginx, policy, rollback, null]
     APIUserCreate:
       type: object
       required: [username]
