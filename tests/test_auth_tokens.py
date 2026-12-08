@@ -6,6 +6,7 @@
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -18,7 +19,8 @@ from fastapi import HTTPException
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "py")))
 
-from fortress.auth import format_expiry, is_token_expired, parse_expiry, verify_token
+from fortress.api_tokens import api_token_id, api_token_key
+from fortress.auth import format_expiry, is_token_expired, mask_token, parse_expiry, verify_token
 
 SERVER_PATH = Path(__file__).resolve().parents[1] / "py" / "server.py"
 MASTER = "integration-master-key"
@@ -163,11 +165,15 @@ class TokenLifecycleRouteTests(unittest.TestCase):
         resp = self.client.post("/api-users", json={"username": "ci", "permissions": ["read_status"], "ttl_seconds": 3600}, headers=self.master)
         self.assertEqual(resp.status_code, 200, resp.text)
         body = resp.json()
+        self.assertEqual(resp.headers["Cache-Control"], "no-store")
         expires = parse_expiry(body["user"]["expires_at"])
         self.assertGreaterEqual(expires, before + timedelta(seconds=3599))
         self.assertLessEqual(expires, before + timedelta(seconds=3602))
         self.assertIsNotNone(body["user"]["created_at"])
-        self.assertEqual(self._users_store()[body["token"]]["expires_at"], body["user"]["expires_at"])
+        key = api_token_key(body["token"])
+        self.assertEqual(self._users_store()[key]["expires_at"], body["user"]["expires_at"])
+        self.assertNotIn(body["token"], Path(self.module.API_USERS_DB).read_text())
+        self.assertEqual(Path(self.module.API_USERS_DB).stat().st_mode & 0o777, 0o600)
         # The new token authenticates (403 = authenticated but lacks api_user_admin, not 401).
         self.assertEqual(self.client.get("/api-users", headers={"X-User-Token": body["token"]}).status_code, 403)
 
@@ -189,7 +195,12 @@ class TokenLifecycleRouteTests(unittest.TestCase):
         self.assertIsNone(resp.json()["user"]["expires_at"])
 
     def test_list_flags_expired_tokens(self):
-        users = {u["username"]: u for u in self.client.get("/api-users", headers=self.master).json()["users"]}
+        response = self.client.get("/api-users", headers=self.master)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertNotIn("tok-reader", response.text)
+        self.assertNotIn("tok-expired", response.text)
+        users = {u["username"]: u for u in response.json()["users"]}
+        self.assertEqual(users["old"]["token_id"], api_token_id("tok-expired"))
         self.assertTrue(users["old"]["expired"])
         self.assertFalse(users["reader"]["expired"])
 
@@ -206,7 +217,11 @@ class TokenLifecycleRouteTests(unittest.TestCase):
         response = self.client.get(route, headers=self.master)
         self.assertEqual(response.status_code, 200, response.text)
         users = {user["username"]: user for user in response.json()["users"]}
-        self.assertEqual(users["broken"], {"username": "broken", "token_hint": "demo...cret", "expires_at": None, "expired": True})
+        token_id = api_token_id("demo-legacy-secret")
+        self.assertEqual(users["broken"], {
+            "username": "broken", "token_id": token_id, "token_hint": mask_token(token_id.removeprefix("ftu_")),
+            "expires_at": None, "expired": True,
+        })
         self.assertEqual(users["future"]["expires_at"], "2099-01-01T12:00:00Z")
         self.assertFalse(users["future"]["expired"])
         self.assertTrue(users["expired"]["expired"])
@@ -257,6 +272,52 @@ class TokenLifecycleRouteTests(unittest.TestCase):
     def test_update_and_delete_unknown_token_is_404(self):
         self.assertEqual(self.client.put("/api-users/missing", json={"permissions": []}, headers=self.master).status_code, 404)
         self.assertEqual(self.client.delete("/api-users/missing", headers=self.master).status_code, 404)
+
+    def test_public_id_management_and_credential_redaction(self):
+        created = self.client.post("/api-users", json={"username": "automation"}, headers=self.master)
+        token = created.json()["token"]
+        token_id = created.json()["user"]["token_id"]
+        key = api_token_key(token)
+        self.assertEqual(token_id, api_token_id(key))
+        for value in (token_id, key, key.removeprefix("sha256:")):
+            response = self.client.get("/api-users", headers={"X-User-Token": value})
+            self.assertEqual(response.status_code, 401)
+        full = self.client.get("/api-users", headers=self.master)
+        summary = self.client.get("/api-users?expiry_summary=true", headers=self.master)
+        changed = self.client.put(f"/api-users/{token_id}", json={"ttl_seconds": 600}, headers=self.master)
+        self.assertEqual(changed.json()["user"]["token_id"], token_id)
+        self.assertEqual(self.client.put(f"/api-users/{token}", json={"expires_at": None}, headers=self.master).status_code, 200)
+        revoked = self.client.delete(f"/api-users/{token_id}", headers=self.master)
+        self.assertEqual(revoked.status_code, 200)
+        self.assertEqual(self.client.get("/api-users", headers={"X-User-Token": token}).status_code, 401)
+        for response in (full, summary, changed, revoked):
+            self.assertNotIn(token, response.text)
+            self.assertNotIn(key, response.text)
+        with sqlite3.connect(self.module.COMMAND_LOG_DB) as db:
+            rows = db.execute("SELECT target, details FROM command_log WHERE action IN "
+                              "('api_user_create', 'api_user_list', 'api_user_update', 'api_user_delete')").fetchall()
+        self.assertIn(token_id, str(rows))
+        self.assertNotIn(token, str(rows))
+        self.assertNotIn(key, str(rows))
+
+    def test_scoped_admin_cannot_manage_credentials(self):
+        scoped_admin = self.client.post("/api-users", headers=self.master, json={
+            "username": "scoped", "permissions": ["api_user_admin", "read_status"], "allowed_containers": ["web01"],
+        }).json()
+        headers = {"X-User-Token": scoped_admin["token"]}
+        target = f"/api-users/{api_token_id('tok-reader')}"
+        before = self._users_store()
+        for method, path, body in (
+            ("GET", "/api-users", None), ("GET", "/api-users?expiry_summary=true", None),
+            ("POST", "/api-users", {"username": "second", "permissions": ["read_status"]}),
+            ("PUT", target, {"permissions": []}), ("DELETE", target, None),
+        ):
+            denied = self.client.request(method, path, headers=headers, json=body)
+            self.assertEqual(denied.status_code, 403, denied.text)
+        with mock.patch.object(self.module, "run_command", side_effect=["ram", "disk", "[]"]):
+            status = self.client.get("/status", headers=headers)
+        self.assertFalse(status.json()["credential"]["can_list_tokens"])
+        self.assertEqual(self._users_store(), before)
 
     def test_status_matrix_401_vs_403(self):
         cases = [

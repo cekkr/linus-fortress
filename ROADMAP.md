@@ -35,6 +35,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Delegated-token expiry (`ttl_seconds`/`expires_at` on create/update, `expired` flag in listings, CLI `api-users create --ttl` / `api-users expire`) and a 401 (missing/unknown/expired credential, with `WWW-Authenticate`) vs 403 (insufficient permission/scope) split, with a route-level status matrix in `tests/test_auth_tokens.py`.
 - Done: Lizard UI preserves the expiry reason when prompting for credentials and keeps requests denied with 403 in the operation view.
 - Done: Show the current delegated token's expiry in Settings. Authorized operators can review masked token summaries with expired entries first. Verify permission checks and expiry refresh after a token update through desktop and phone Chromium against the AlmaLinux 10.2 QEMU guest.
+- Done: List public delegated-token IDs in Settings and show the inventory request ID. Require unrestricted scope for credential administration and cover the 401 and 403 boundaries in the API and UI tests.
 
 ## Path 5: Recipes lifecycle management (mid term)
 - Done: Add export/import bundles for recipes.
@@ -253,7 +254,8 @@ Discovered while rebuilding `AGENTS.md` against the code.
 - Done: Atomic writes + file locking in `fortress.storage.save_json`, plus `update_json` for locked read-modify-write.
 - Done: `encodeURIComponent` all path params proxied by `ui/server.js` (covered by `ui/tests/proxy_path_encoding.test.js`).
 - Done: Filter `/status` container output by `allowed_containers`.
-- Next: Consider hashing stored delegated tokens (needs a migration + `PUT/DELETE /api-users/{token}` redesign).
+- Done: Store new delegated credentials as SHA-256 verifiers in API and bootstrap flows. Migrate legacy keys with `api_users` v3 and preserve authentication and terminal ownership. Use stable public IDs to manage credentials through the API and CLI, with legacy path compatibility and private migration backups.
+- Done: Verify the credential migration on the installed AlmaLinux 10.2 x86_64 QEMU guest with SELinux enforcing. Check hashes and backup modes on disk, update and revoke by CLI public ID, and match desktop and phone Chromium inventory requests and scoped denials to SQLite. The inventory uses a scoped LXD fixture.
 - Done: Moved `/api-users` writes, route persistence (routing add/remove, site routing/delete), and recipe health history appends onto locked `update_json` helpers.
 - Done: Serialized the remaining read-modify-write stores: `json_store_lock` is re-entrant per thread; recipes and site create/update/delete hold the store lock (`_holds_store_lock`), hosts/VMs use `_locked_store_operation` (with the error-path audits they were missing), and SSH provision/probe run unlocked then merge changed fields.
 - Done: Serialize site deploy, backup, rollback, update, delete, and restart per site across API workers. Use isolated staging directories, publish unique owner-only backup archives, and verify site ownership before rollback.

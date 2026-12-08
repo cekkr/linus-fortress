@@ -1,3 +1,5 @@
+import hashlib
+import json
 import subprocess
 import tempfile
 import unittest
@@ -6,6 +8,28 @@ from pathlib import Path
 
 RUN_SERVER = Path(__file__).resolve().parents[1] / "run-server.sh"
 SQUASHFS_FAILURE = 'error: cannot mount squashfs image using "squashfs"'
+
+
+class DelegatedTokenBootstrapTests(unittest.TestCase):
+    def test_bootstrap_publishes_only_the_hash_in_an_owner_only_store(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api_users.json"
+            path.write_text('{"legacy-fixture": {"username": "existing"}}')
+            path.chmod(0o644)
+            result = subprocess.run(
+                ["bash", "-c", 'source "$1"; API_USERS_DB=$2; create_delegated_token "ops" "read_status, terminal_host"',
+                 "bootstrap-test", str(RUN_SERVER), str(path)],
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+            token = result.stdout.strip()
+            self.assertRegex(token, r"^[0-9a-f]{64}$")
+            self.assertNotIn(token, path.read_text())
+            key = "sha256:" + hashlib.sha256(token.encode()).hexdigest()
+            records = json.loads(path.read_text())
+            self.assertEqual(records[key], {"username": "ops", "permissions": ["read_status", "terminal_host"],
+                                            "allowed_containers": None})
+            self.assertEqual(records["legacy-fixture"], {"username": "existing"})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
 class NginxBootstrapTests(unittest.TestCase):

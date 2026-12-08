@@ -38,6 +38,7 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | **Accounts** shows local identities and lets authorized operators review user and group changes. | **Shared Mounts** shows mounted directories and lets operators review attachments and detachments. |
 | ![Admin security settings](docs/screenshots/admin-security.webp) | **Admin security** manages authenticators and one-time recovery codes. |
 | ![Admin activity settings](docs/screenshots/admin-activity.webp) | **Admin activity** lets you sign out individual sessions and review recent sign-ins and account changes. |
+| ![API credentials in Settings](docs/screenshots/settings-credentials.webp) | **API credentials** lists delegated-token expiry and public IDs for managing credentials through the CLI. |
 
 </details>
 
@@ -69,7 +70,8 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
 - `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_inventory_read`, `user_management`, `connectivity_read`, `connectivity`, `shared_mount_read`, `shared_mount_host_path`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
-- Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire; a record with an unparseable `expires_at` is treated as expired.
+- Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire. An unparseable `expires_at` is treated as expired.
+- New delegated tokens are stored as SHA-256 verifiers. Save the bearer token when you create it. Use the public `token_id` from the creation or list response for later management. API user administration requires `api_user_admin` and unrestricted container scope.
 - Status codes: **401** (with `WWW-Authenticate`) = no credential, unknown credential, or expired token — re-authenticate; **403** = authenticated, but the token lacks the permission or the container is outside `allowed_containers`.
 
 Once bootstrap tokens are created, unset `FORTRESS_API_KEY` (or keep the default placeholder) to disable the centralized key and reduce long-term risk.
@@ -123,6 +125,7 @@ Open **Settings → Admin activity** to see your sign-in times, expiry times, an
 Delegated token notes:
 - The WebUI validates delegated tokens by calling `GET /status`, so the token must include `read_status`.
 - You can generate a token with `fortress-cli api-users create ...` or let `run-server.sh`/`run-client.sh` prompt for one.
+- Open **Settings → API credentials → Review delegated tokens** to see public IDs, expiry dates, and the request ID for the inventory read. Use the public ID with `fortress-cli api-users expire` or `fortress-cli api-users delete`.
 - Typed tokens (`user-token:<token>` / `api-key:<key>`) are accepted and shown in copy/paste helpers.
 - `fortress-cli` also honors `FORTRESS_API_KEY` / `FORTRESS_USER_TOKEN` environment variables (handy if the local keypair was reset).
 
@@ -200,7 +203,7 @@ Quick start:
 - You can pass a plain IP/hostname via `--server` (defaults to `https://<addr>:8443`).
 - `./run-client.sh --server <ip> --token user-token:<token>` for a one-line remote bootstrap.
 - `./run-client.sh --webui` to generate a local WebUI env file and print steps to run the UI locally against a remote API.
-- `./run-client.sh --issue-token` to create a delegated token after setup (requires an API key or a token with `api_user_admin`).
+- `./run-client.sh --issue-token` creates a delegated token after setup. Use the master API key or an unrestricted token with `api_user_admin`.
 - `./run-client.sh --reset-keys` to regenerate the CLI RSA keypair.
 - TLS helpers:
   - Default for public hosts is strict TLS verification; Let's Encrypt works out-of-the-box.
@@ -228,7 +231,7 @@ CLI:
 - For public domains/IPs, just run `./run-client.sh --server <host>` (strict TLS by default).
 - For self-signed TLS, prefer `./run-client.sh --server <host> --pin-cert` to pin the certificate, or reuse a bundle with `--ca-bundle <pem>`. Fall back to `--insecure` only if pinning is not possible.
 - Point to the remote API (a bare IP/hostname is enough; it expands to `https://<addr>:8443`).
-- Use the master API key (or a delegated token with `api_user_admin`) to create delegated tokens.
+- Use the master API key or an unrestricted delegated token with `api_user_admin` to create delegated tokens.
 
 Local WebUI (recommended):
 1. `./run-client.sh --webui`
@@ -711,6 +714,8 @@ CLI examples:
 
 ### API Users
 
+After upgrading an existing deployment, apply the `api_users` v3 migration with `POST /migrations/apply` and `{"stores":["api_users"]}`. It hashes legacy keys in place. Existing credentials and public IDs continue to work. The default migration backup is owner-only and may contain plaintext credentials, as may older backups. Keep those backups private and rotate any credentials that may have been exposed. Rolling back the migration can restore the old plaintext store. A later API user store change blocks rollback of the patch.
+
 #### `POST /api-users` (permission `api_user_admin`)
 Body:
 ```json
@@ -735,7 +740,7 @@ Body:
   "ttl_seconds": 2592000
 }
 ```
-- Returns a generated token plus the stored record (with `created_at` and `expires_at`).
+- Returns the generated bearer token once, along with `user.token_id`, `created_at`, and `expires_at`. The response uses `Cache-Control: no-store`.
 - Expiry (optional, mutually exclusive): `ttl_seconds` (1 s – 10 years from now) or `expires_at` (ISO-8601, must be in the future; naive values are UTC). Omit both for a non-expiring token. Conflicting or past values return `400`. CLI: `fortress-cli api-users create ci --permissions read_status --ttl 30d`.
 - `terminal_host` / `terminal_container` are optional per-token terminal policies.
   - `os_user`: delegated username-to-OS-user mapping (required in hardened deployments).
@@ -745,20 +750,23 @@ Body:
   - `default_shell`: default shell when the client does not provide one.
 
 #### `GET /api-users` (permission `api_user_admin`)
-- Lists every token with `username`, `permissions`, scope, `created_at`, `expires_at`, and a computed `expired` flag.
-- Use `?expiry_summary=true` to retrieve usernames, masked token hints, expiry timestamps, and expired flags. Settings uses this summary to list expired tokens first. An invalid stored expiry appears as expired with an unavailable date.
+- Lists public `token_id`, `username`, `permissions`, scope, `created_at`, `expires_at`, and a computed `expired` flag. The response uses `Cache-Control: no-store`.
+- Use `?expiry_summary=true` to retrieve usernames, public IDs and their short display hints, expiry timestamps, and expired flags. Settings uses this summary to list expired tokens first. An invalid stored expiry appears as expired with an unavailable date.
 
 #### `PUT /api-users/{token}` (permission `api_user_admin`)
+
+Use the public `token_id` as the path value. Legacy clients can still pass a bearer token in the URL. Prefer public IDs to keep credentials out of proxy logs.
+
 Body may include:
 - `permissions` (array of strings, optional)
 - `allowed_containers` (array of strings, optional)
 - `terminal_host` (object or `null`, optional)
 - `terminal_container` (object or `null`, optional)
 - `ttl_seconds` (integer, optional) — reset the expiry to now + N seconds
-- `expires_at` (ISO-8601 or `null`, optional) — set an absolute expiry, or `null` to remove it. CLI: `fortress-cli api-users expire <token> --ttl 12h | --expires-at <iso> | --never`.
+- `expires_at` (ISO-8601 or `null`, optional) — set an absolute expiry, or `null` to remove it. CLI: `fortress-cli api-users expire <token_id> --ttl 12h | --expires-at <iso> | --never`.
 
 #### `DELETE /api-users/{token}` (permission `api_user_admin`)
-- Removes the delegated token.
+- Revokes the delegated token. Use `fortress-cli api-users delete <token_id>` or pass the public ID in the path. Legacy bearer values remain accepted.
 
 ### UI Admin (UI service)
 
@@ -1224,7 +1232,7 @@ Body (optional):
 
 #### `POST /migrations/rollback`
 - Body: `{"patch_id": "patch-20240301-120000", "dry_run": false}`.
-- Firewall policy rollback verifies that the saved file still matches the migration output. If a later write changed it, dry run reports the store in `changed_stores` and execution returns `409` before restoring files from that patch.
+- Firewall policy and API user rollback verify that the saved file still matches the migration output. If a later write changed it, dry run reports the store in `changed_stores` and execution returns `409` before restoring files from that patch.
 
 #### `GET /migrations/ledger`
 - Lists applied patches with timestamps and backup references.

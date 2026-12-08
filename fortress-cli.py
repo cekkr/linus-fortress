@@ -479,9 +479,9 @@ def api_users_command(args: argparse.Namespace) -> None:
         payload = build_token_expiry_payload(args)
         if not payload:
             raise FortressCLIError("Provide --ttl, --expires-at, or --never")
-        result = client.request("PUT", f"/api-users/{args.token}", json_body=payload)
+        result = client.request("PUT", f"/api-users/{quote(args.token, safe='')}", json_body=payload)
     elif args.subcommand == "delete":
-        result = client.request("DELETE", f"/api-users/{args.token}")
+        result = client.request("DELETE", f"/api-users/{quote(args.token, safe='')}")
     else:
         raise FortressCLIError("Unknown api-users subcommand")
     print(json.dumps(result, indent=2))
@@ -1428,13 +1428,13 @@ def build_parser() -> argparse.ArgumentParser:
     api_users_create.add_argument("--expires-at", help="Absolute ISO-8601 expiry, e.g. 2027-01-01T00:00:00Z")
     api_users_create.set_defaults(func=api_users_command)
     api_users_expire = api_users_sub.add_parser("expire", help="Set, extend, or clear a token's expiry")
-    api_users_expire.add_argument("token")
+    api_users_expire.add_argument("token", metavar="TOKEN_ID", help="Public token ID from api-users list")
     api_users_expire.add_argument("--ttl", help="New lifetime from now, e.g. 12h, 30d")
     api_users_expire.add_argument("--expires-at", help="Absolute ISO-8601 expiry")
     api_users_expire.add_argument("--never", action="store_true", help="Remove the expiry")
     api_users_expire.set_defaults(func=api_users_command)
-    api_users_delete = api_users_sub.add_parser("delete", help="Delete an API user by token")
-    api_users_delete.add_argument("token")
+    api_users_delete = api_users_sub.add_parser("delete", help="Revoke a delegated API token by public ID")
+    api_users_delete.add_argument("token", metavar="TOKEN_ID", help="Public token ID from api-users list")
     api_users_delete.set_defaults(func=api_users_command)
 
     backup_parser = subparsers.add_parser("backup", help="Backup utilities")

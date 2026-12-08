@@ -376,6 +376,20 @@ const SHOTS = [
     },
   },
   {
+    id: "settings-credentials",
+    title: "API credentials",
+    caption: "Delegated token expiry and public management IDs in Settings.",
+    viewport: DESKTOP,
+    prepare: async (page) => {
+      await openApp(page, "settings");
+      await page.locator('[data-action-id="settings-token-expiry"]').click();
+      const credentials = '[aria-label="API credentials"]';
+      await page.waitForSelector(`${credentials} .pill.danger`);
+      await page.$eval(credentials, (section) => section.scrollIntoView({ block: "center" }));
+      await settle(page);
+    },
+  },
+  {
     id: "admin-security",
     title: "Admin security",
     caption: "Authenticator setup in Settings.",

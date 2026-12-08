@@ -1,7 +1,9 @@
 {
   "store": "api_users",
-  "schema_version": "2",
+  "schema_version": "3",
   "record_type": "mapping",
+  "hash_token_keys": true,
+  "rollback_requires_unchanged": true,
   "fields": [
     "username",
     "permissions",

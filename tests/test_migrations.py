@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "py")))
 
+from fortress.api_tokens import api_token_id, api_token_key, insert_api_token
+from fortress.auth import verify_token
 from fortress.migrations import MigrationEngine, load_ledger_entries, load_schema_registry, migrate_record, migrate_store_payload
 from fortress.firewall import get_ddos_policy, update_ddos_policy
 from fortress.storage import json_store_lock
@@ -77,6 +79,55 @@ class MigrationRecordTests(unittest.TestCase):
 
 
 class MigrationEngineTests(unittest.TestCase):
+    def test_api_user_v3_hashes_legacy_keys_with_private_backup_and_preserves_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "api_users.json"
+            migrations = Path(tmpdir) / "migrations"
+            migrations.mkdir()
+            (migrations / "versions.json").write_text('{"api_users": "2"}')
+            engine = MigrationEngine(SCHEMA_DIR, str(migrations), {"api_users": str(path)})
+            token = "legacy-fixture-credential"
+            record = {"username": "ops", "permissions": ["terminal_host"],
+                      "terminal_host": {"os_user": "ops"}, "allowed_containers": ["web01"], "expires_at": None}
+            path.write_text(json.dumps({token: record}))
+            path.chmod(0o644)
+            authenticate = lambda: verify_token(None, token, master_key=None, load_users=lambda: json.loads(path.read_text()))
+            before = authenticate()
+            plan = engine.plan(["api_users"])
+            self.assertEqual(plan[0].actions, ["hash_token_key=1", "records_changed=1"])
+            self.assertNotIn(token, repr(plan))
+            engine.apply(["api_users"], dry_run=True)
+            self.assertIn(token, path.read_text())
+            result = engine.apply(["api_users"])
+            key = api_token_key(token)
+            self.assertEqual(api_token_id(key), api_token_id(token))
+            self.assertEqual(json.loads(path.read_text()), {key: record})
+            self.assertEqual(authenticate(), before)
+            backup = Path(result["backups"][0])
+            self.assertEqual(json.loads(backup.read_text()), {token: record})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(token, (migrations / "ledger.jsonl").read_text())
+            self.assertEqual(engine.plan(["api_users"]), [])
+            engine.rollback(result["patch_id"])
+            self.assertEqual(json.loads(path.read_text()), {token: record})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            reapplied = engine.apply(["api_users"])
+            self.assertNotEqual(reapplied["patch_id"], result["patch_id"])
+            insert_api_token(str(path), "new-fixture-credential", record)
+            preview = engine.rollback(reapplied["patch_id"], dry_run=True)
+            self.assertEqual(preview["changed_stores"], ["api_users"])
+
+    def test_api_user_v3_preserves_new_hashes_in_a_mixed_store(self) -> None:
+        schema = load_schema_registry(SCHEMA_DIR)["api_users"]
+        old_token = "old-token-fixture"
+        new_key = api_token_key("new-token-fixture")
+        record = {"username": "ops", "permissions": ["read_status"], "allowed_containers": [], "expires_at": None}
+        migrated, actions, changed = migrate_store_payload({old_token: record, new_key: record}, schema)
+        self.assertEqual(migrated, {api_token_key(old_token): record, new_key: record})
+        self.assertEqual((actions, changed), (["hash_token_key"], 1))
+        self.assertEqual(migrate_store_payload(migrated, schema), (migrated, [], 0))
+
     def test_schema_registry_ignores_hidden_and_invalid_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             schemas = Path(tmpdir)

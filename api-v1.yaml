@@ -113,7 +113,7 @@ paths:
                         nullable: true
                       can_list_tokens:
                         type: boolean
-                        description: Whether the credential has the API user administration permission.
+                        description: Whether the credential has api_user_admin and unrestricted container scope.
                       can_read_upgrade_history:
                         type: boolean
                         description: Whether the credential can read host-wide system upgrade history.
@@ -1233,6 +1233,7 @@ paths:
   /api-users:
     post:
       summary: Create delegated API user/token
+      description: Requires api_user_admin and unrestricted container scope. Save the bearer credential from this response.
       tags: [API Users]
       requestBody:
         required: true
@@ -1243,6 +1244,11 @@ paths:
       responses:
         "200":
           description: Created token and user metadata
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
           content:
             application/json:
               schema:
@@ -1250,22 +1256,28 @@ paths:
                 properties:
                   token:
                     type: string
+                    description: Generated bearer credential returned only on creation.
                   user:
                     $ref: "#/components/schemas/APIUserRecord"
     get:
       summary: List delegated API users
       tags: [API Users]
-      description: Requires `api_user_admin`.
+      description: Requires api_user_admin and unrestricted container scope. Both views return public management IDs.
       parameters:
         - in: query
           name: expiry_summary
-          description: Return usernames, masked token hints, and expiry status.
+          description: Return usernames, public management IDs and their masked hints, and expiry status.
           schema:
             type: boolean
             default: false
       responses:
         "200":
           description: List of API users
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
           content:
             application/json:
               schema:
@@ -1275,16 +1287,18 @@ paths:
                     type: array
                     items:
                       oneOf:
-                        - $ref: "#/components/schemas/APIUserRecordWithToken"
+                        - $ref: "#/components/schemas/APIUserListRecord"
                         - $ref: "#/components/schemas/APIUserExpirySummary"
   /api-users/{token}:
     put:
       summary: Update delegated API user permissions or scope
+      description: Requires api_user_admin and unrestricted container scope.
       tags: [API Users]
       parameters:
         - in: path
           name: token
           required: true
+          description: Public token_id from the list or creation response. A bearer token is also accepted for legacy clients.
           schema:
             type: string
       requestBody:
@@ -1307,11 +1321,13 @@ paths:
                     $ref: "#/components/schemas/APIUserRecord"
     delete:
       summary: Delete delegated API user/token
+      description: Requires api_user_admin and unrestricted container scope.
       tags: [API Users]
       parameters:
         - in: path
           name: token
           required: true
+          description: Public token_id from the list or creation response. A bearer token is also accepted for legacy clients.
           schema:
             type: string
       responses:
@@ -2952,6 +2968,8 @@ paths:
         The firewall_ddos_policy store covers /var/lib/fortress/firewall/ddos_policy.json.
         Its v1 migration preserves the active settings and moves extra fields to _legacy.
         Applying the migration operates on saved JSON. A missing policy file remains absent.
+        The api_users v3 migration converts legacy bearer-token keys to SHA-256 digests.
+        Pre-migration API user backups can contain bearer credentials and are stored with mode 0600.
       requestBody:
         required: false
         content:
@@ -2969,7 +2987,7 @@ paths:
     post:
       summary: Roll back migrations using a patch id
       tags: [Migrations]
-      description: Dry runs report firewall policy changes since migration in changed_stores. A rollback with such a conflict leaves the patch files in place.
+      description: Dry runs report firewall policy or API user store changes since migration in changed_stores. Such a conflict blocks rollback. Rolling back api_users v3 can restore plaintext tokens from the backup.
       requestBody:
         required: true
         content:
@@ -3796,7 +3814,10 @@ components:
           description: New lifetime from now in seconds. Mutually exclusive with `expires_at`.
     APIUserRecord:
       type: object
+      required: [token_id]
       properties:
+        token_id:
+          $ref: "#/components/schemas/APIUserTokenID"
         username:
           type: string
         permissions:
@@ -3820,25 +3841,30 @@ components:
           format: date-time
           nullable: true
           description: UTC expiry; `null` means the token never expires.
-    APIUserRecordWithToken:
+    APIUserTokenID:
+      type: string
+      pattern: '^ftu_[0-9a-f]{32}$'
+      description: Stable public ID for managing a delegated credential. Authentication still requires its bearer token.
+    APIUserListRecord:
       allOf:
         - $ref: "#/components/schemas/APIUserRecord"
         - type: object
-          required: [token]
+          required: [permissions, expired]
           properties:
-            token:
-              type: string
             expired:
               type: boolean
-              description: Present in `GET /api-users`; true once `expires_at` has passed.
+              description: True for elapsed or malformed expiry values.
     APIUserExpirySummary:
       type: object
-      required: [username, token_hint, expires_at, expired]
+      required: [username, token_id, token_hint, expires_at, expired]
       properties:
         username:
           type: string
+        token_id:
+          $ref: "#/components/schemas/APIUserTokenID"
         token_hint:
           type: string
+          description: Short display hint derived from the public ID.
         expires_at:
           type: string
           format: date-time

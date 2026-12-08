@@ -281,9 +281,10 @@ export function startDemoApi(port, options = {}) {
       ] });
     }
     if (p === "/api-users" && url.searchParams.get("expiry_summary") === "true") {
+      res.setHeader("X-Fortress-Request-ID", "demo-token-inventory");
       return jsonResponse(res, { users: [
-        { username: "ops", token_hint: "demo...0001", expires_at: "2026-12-11T09:30:00Z", expired: false },
-        { username: "deployment", token_hint: "demo...0002", expires_at: "2026-11-10T16:00:00Z", expired: true },
+        { username: "ops", token_id: "ftu_10000000000000000000000000000001", expires_at: "2026-12-11T09:30:00Z", expired: false },
+        { username: "deployment", token_id: "ftu_20000000000000000000000000000002", expires_at: "2026-11-10T16:00:00Z", expired: true },
       ] });
     }
     if (p === "/containers/images/popular" && method === "GET") return jsonResponse(res, data.images);

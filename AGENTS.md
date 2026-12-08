@@ -64,12 +64,12 @@ Source-of-truth order (higher wins; report and fix mismatches in the same change
 
 - **Auth resolution:** `verify_token` in [`py/fortress/auth.py`](py/fortress/auth.py) accepts `X-API-Key` or `X-User-Token`, either optionally typed (`api-key:…`, `user-token:…`, aliases in `TOKEN_TYPE_ALIASES`). Master key wins when both are present (compared with `hmac.compare_digest`). The master key is disabled when unset *or equal to* `DEFAULT_API_SECRET`. **401** (+ `WWW-Authenticate`) = no credential, unknown credential, or expired token; **403** = valid credential lacking the permission or container scope. Tests: [`tests/test_auth_tokens.py`](tests/test_auth_tokens.py), [`tests/test_auth_audit.py`](tests/test_auth_audit.py), [`tests/test_permissions_matrix.py`](tests/test_permissions_matrix.py).
 - **Token expiry:** a delegated record may carry `expires_at` (ISO-8601 UTC, written by `format_expiry`); `is_token_expired` treats `now >= expires_at` *and* an unparseable value as expired (fail closed). `null`/missing = never expires (legacy records). Set via `ttl_seconds` or `expires_at` on `POST`/`PUT /api-users` (mutually exclusive; past → 400; `PUT {"expires_at": null}` clears).
-- **Token expiry views:** `GET /status` returns the authenticated credential's expiry metadata. Settings uses `GET /api-users?expiry_summary=true` behind the UI proxy and the API's `api_user_admin` check. Return only username, masked hint, UTC expiry, and expired flag in the summary. Keep credentials in the UI server session map.
+- **Token expiry views:** `GET /status` returns the authenticated credential's expiry metadata. Settings uses `GET /api-users?expiry_summary=true` behind the UI proxy. Return only username, public token ID and its short hint, UTC expiry, and expired flag in the summary. Settings shows the request ID for inventory reads. Keep browser-session credentials in the UI server session map.
 - **Wildcard permission:** a token with `"*"` in `permissions` passes every permission check, and `_terminal_admin_access` lets it read/write *any user's* terminal sessions.
 - **Empty scope means unrestricted:** `enforce_container_scope` only restricts when `allowed_containers` is a **non-empty** list. `null` *and* `[]` both grant every container. Never treat `[]` as "no containers".
 - **Container-terminal exception:** `_require_terminal_permission` accepts `terminal_container` **or** `manage_containers` for container shells. Host shells require `terminal_host`. Root shells require `terminal_root` (or policy `allow_root`); OS-user override requires `terminal_impersonate` (or `allow_user_override`). A token with no `terminal_*.os_user` mapping falls back to its username if that is a valid unix name, else 403.
 - **Terminal session ownership:** sessions are bound to `owner_id` = `subject_id` (`user:<sha256-prefix>` or `master`). `TerminalSessionManager` enforces owner checks, shell allowlist (`FORTRESS_TERMINAL_ALLOWED_SHELLS`), size limits, idle timeout, and max sessions. Tests: [`tests/test_terminal.py`](tests/test_terminal.py), permission matrix.
-- **Delegated tokens are stored in plaintext** as the keys of `/var/lib/fortress/api_users.json` (`users[token] = record`). Responses and audit details MUST use `mask_token`. `PUT/DELETE /api-users/{token}` take the raw token in the path. All `/api-users` writes go through `update_api_users` (locked `update_json`); route persistence after nginx changes goes through `update_routes`. Both helpers mutate in place and ignore the callback's return value.
+- **Delegated token storage and management:** The API and bootstrap write SHA-256 verifiers through `fortress.api_tokens` under the JSON store lock with mode `0600`. The bearer is returned once at creation. Use public `token_id` for inventory, audit, and `PUT/DELETE /api-users/{token}`. Those paths still accept bearer values for older clients. Inventory and mutations require `api_user_admin` and unrestricted container scope. Authentication accepts legacy stores until the v3 migration converts them, and preserves existing subject IDs. Private migration backups can contain plaintext legacy credentials. Rollback checks for a later store change before restoring any files in the patch.
 - **Routing domain conflicts:** `/routing/add` MUST call `find_domain_conflicts` (primary, aliases, and wildcard overlap via `domains_conflict`) and return **409** on conflict. Tests: [`tests/test_routing.py`](tests/test_routing.py).
 - **Routing changes:** replacing a domain requires container scope for its current and new target. Hold the routes JSON lock across manual and scheduled nginx mutations, including site routing changes. When a site operation also holds a site lock, acquire that lock first.
 - **Scheduled routing refresh:** `fortress.routing_schedule` checks enabled generated nginx files against an exact-name LXD inventory. Require allowed CIDRs in `FORTRESS_ROUTING_REFRESH_NETWORKS`. Keep custom configurations and addresses that remain eligible. Publish only validated IP changes, reload once per batch, and restore previous files after failure. The unrestricted `manage_routing` view receives only aggregate status counts and the run ID under `/routing`'s `scheduled_refresh` field.
@@ -113,7 +113,7 @@ Source-of-truth order (higher wins; report and fix mismatches in the same change
 
 | Path | Owner | Notes |
 | --- | --- | --- |
-| `/var/lib/fortress/api_users.json` | server.py `load_api_users` | token → record; plaintext tokens |
+| `/var/lib/fortress/api_users.json` | server.py `load_api_users`, `fortress.api_tokens` | SHA-256 verifier → record after v3 migration, `0600` |
 | `/var/lib/fortress/recipes.json` | `fortress.recipes` | with version + history |
 | `/var/lib/fortress/recipe_health_history.json` | server.py | capped by `FORTRESS_RECIPE_HEALTH_HISTORY_MAX` |
 | `/var/lib/fortress/routes.json` | server.py routing | + nginx files in `/etc/nginx/sites-{available,enabled}` |
@@ -194,7 +194,7 @@ Master-key resolution, typed-token parsing, delegated-token verification, and co
 - **Key functions and subparts:** `resolve_master_key`, `parse_prefixed_token` + `TOKEN_TYPE_ALIASES`, `normalize_auth_headers`, expiry helpers `parse_expiry` / `format_expiry` / `is_token_expired`, `AUTH_CHALLENGE_HEADERS`, `verify_token` (optional `now` callable for tests; returns `auth_context` with `actor`, `permissions`, `allowed_containers`, `is_master`, `subject_id`, `user_record`), `token_fingerprint`, `mask_token`, `enforce_container_scope(s)`.
 - **Called by / depends on:** `authorize` in [`py/server.py`](py/server.py).
 - **Tests:** [`tests/test_auth_audit.py`](tests/test_auth_audit.py), [`tests/test_permissions_matrix.py`](tests/test_permissions_matrix.py).
-- **Common mistakes:** see [Critical Implementation Contracts](#critical-implementation-contracts) — empty `allowed_containers` is unrestricted; `*` bypasses permission checks; delegated tokens are looked up by dict key (not constant-time); auth failures are 401, authorization failures 403 — don't raise 403 for a bad/expired credential.
+- **Common mistakes:** empty `allowed_containers` is unrestricted. `*` satisfies permission checks and container scope still applies. `fortress.api_tokens` resolves the bearer verifier and reserves the public ID and verifier key formats. Return `401` for invalid or expired credentials and `403` for missing permissions or scope.
 
 ### [`py/fortress/audit.py`](py/fortress/audit.py)
 
@@ -466,10 +466,10 @@ Reference material only: `lizardim-main/` (legacy Lizardim PHP/jQuery UI, ~1.4k 
 
 ### Delegated tokens and permissions — Shipped
 
-- **Behavior:** `/api-users` CRUD issues 64-hex tokens with permission lists, optional `allowed_containers`, and per-target terminal policies.
+- **Behavior:** `/api-users` CRUD issues 64-hex tokens with permission lists, optional `allowed_containers`, and per-target terminal policies. It returns public IDs for subsequent management. Management requires unrestricted container scope.
 - **Flow and owners:** route → `authorize` ([`py/server.py`](py/server.py)) → `verify_token` ([`py/fortress/auth.py`](py/fortress/auth.py)) → `api_users.json`.
 - **Constraints:** permission names are listed in [README Authentication](README.md#authentication); adding one requires README + `api-v1.yaml` updates.
-- **Tests and gaps:** permission matrix, [`tests/test_auth_tokens.py`](tests/test_auth_tokens.py) (expiry + 401/403 matrix); no hashed storage, no expiry sweeping (expired records stay until deleted).
+- **Tests and gaps:** [`tests/test_auth_tokens.py`](tests/test_auth_tokens.py) covers expiry, scope, redaction, and public IDs. [`tests/test_migrations.py`](tests/test_migrations.py) covers legacy token migration. Expired records stay until deleted.
 
 ### Container lifecycle, access, and connectivity — Shipped
 
@@ -481,7 +481,7 @@ Reference material only: `lizardim-main/` (legacy Lizardim PHP/jQuery UI, ~1.4k 
 
 - **Behavior:** nginx reverse proxy per domain with aliases/wildcards, conflict detection, manual or Let's Encrypt TLS (HTTP-01), `/routing/refresh` to re-resolve container IPs, `/tls/renew`. Renewal by domain checks the scope of the matching container and other managed containers using the certificate. Renewal by certificate name or for all certificates requires unrestricted scope. Named attempts write the certificate target and success/error to the SQLite register.
 - **Flow and owners:** `add_domain_routing` ([`py/server.py`](py/server.py)) → [`py/fortress/routing.py`](py/fortress/routing.py) + [`py/fortress/tls.py`](py/fortress/tls.py) → `/etc/nginx`, `routes.json`.
-- **Tests and gaps:** [`tests/test_routing.py`](tests/test_routing.py), matrix, and [`tests/test_tls_schedule.py`](tests/test_tls_schedule.py). DNS-01/wildcard certificates and automatic upstream IP refresh remain roadmap items.
+- **Tests and gaps:** [`tests/test_routing.py`](tests/test_routing.py), [`tests/test_routing_schedule.py`](tests/test_routing_schedule.py), the permission matrix, and [`tests/test_tls_schedule.py`](tests/test_tls_schedule.py). DNS-01 and wildcard certificates remain roadmap items.
 
 ### Recipes (install blueprints) — Shipped
 
@@ -690,7 +690,7 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 ## Data, Security, Privacy, and Compatibility Boundaries
 
 - **Canonical data:** JSON stores and SQLite audit DB under `/var/lib/fortress`, nginx files, LXD state. `schemas/` defines shape; it is not data. Monitoring history and recipe health history are derived/trimmed.
-- **Secrets:** `FORTRESS_API_KEY`, `FORTRESS_BACKUP_PASSWORD`, `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY(S)` come from env (`/etc/fortress/fortress.env`). Delegated tokens, SSH passwords, and site DB passwords are stored in plaintext JSON on the API host and MUST be redacted in every response (`sanitize_host_record`, `sanitize_vm_record`, `sanitize_site_record`, `mask_token`) and audit entry.
+- **Secrets:** `FORTRESS_API_KEY`, `FORTRESS_BACKUP_PASSWORD`, and `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY(S)` come from env (`/etc/fortress/fortress.env`). SSH and site database passwords are stored in plaintext JSON on the API host. The live v3 API user store holds delegated-token verifiers. Omit credentials from audit entries and redact secrets in resource views (`sanitize_host_record`, `sanitize_vm_record`, `sanitize_site_record`).
 - **CLI secrets:** RSA-encrypted under `~/.fortress-cli`; never print them except via explicit `--show-passphrase`.
 - **UI:** admin passwords hashed with PBKDF2-SHA256 (200k iterations, per-user salt); tokens kept server-side only; `FORTRESS_UI_COOKIE_SECURE=1` when served over HTTPS.
 - **Trust levels:** containers, remote hosts, uploaded archives/backups, and imported recipe bundles are untrusted. Validate names with the module regexes (`HOST_NAME_PATTERN`, `VM_NAME_PATTERN`, `SITE_NAME_PATTERN`, `RECIPE_NAME_PATTERN`, `validate_domain`, `validate_port`) before they reach commands or paths.
@@ -712,7 +712,7 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 
 - **Legacy restore memory:** v1 Fernet decryption holds the whole archive in memory. Set `FORTRESS_RESTORE_MAX_BYTES` and configure a proxy body limit for uploads.
 - **Audit coverage:** the register covers the API and instruments commands through the shared wrapper. System activity outside Fortress requires host and guest log collection and independent retention.
-- **Auth:** tokens stored unhashed; expired tokens are rejected but never swept from the store.
+- **Auth:** expired tokens are rejected and stay in the store until removed. Legacy stores and pre-v3 backups may still contain plaintext credentials.
 - **VM privilege:** `qemu_binary`/`extra_args`/`bridge_name`/paths are now allowlisted, but `vm_manage` still runs QEMU/VirtualBox as the API user and can attach any `.iso` path to a guest; grant it to trusted operators only.
 - **Concurrency:** API users, routes, recipe health history, and monitoring history use `update_json`. Recipes and site creation use `_holds_store_lock`. Site deploy, backup, rollback, update, delete, and restart use `_site_mutation`. Hosts and VMs use `_locked_store_operation` and merge provision/probe results through `_long_store_operation`. Terminal sessions and UI sessions are in-process memory.
 - **Visual baselines:** screenshot hashes depend on the browser and platform. Tests select a macOS arm64 variant where available and retain the default hashes for other environments.
@@ -725,7 +725,7 @@ Detailed sequencing lives in [`ROADMAP.md`](ROADMAP.md). Highest-leverage next s
 
 1. Close the remaining Known Gaps above (tracked in ROADMAP Path 11).
 2. Path 11: pin `requirements.txt` across the supported Python runtimes.
-3. Path 7 / production checklist: automatic upstream refresh on container IP change.
+3. Path 7 / production checklist: DNS-01 for wildcard certificates.
 4. Path 10.5: keep schema coverage current as more JSON stores are adopted.
 
 ## Task Start and Handoff Checklist

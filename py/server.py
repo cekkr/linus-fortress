@@ -29,6 +29,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from fortress import api_tokens
 from fortress.auth import (
     DEFAULT_API_SECRET,
     enforce_container_scope,
@@ -553,14 +554,8 @@ def load_api_users() -> Dict[str, Dict]:
 def save_api_users(users: Dict[str, Dict]):
     save_json(API_USERS_DB, users)
 
-def update_api_users(mutate) -> Dict[str, Dict]:
-    """Locked read-modify-write of the API user store (no lost updates between concurrent admins)."""
-    def _apply(current):
-        if not isinstance(current, dict):
-            current = {}
-        mutate(current)  # in-place; return value ignored so dict.pop() results can't replace the store
-        return current
-    return update_json(API_USERS_DB, {}, _apply, label="API user")
+def update_api_users(mutate) -> None:
+    api_tokens.update_api_users(API_USERS_DB, mutate)
 
 def update_routes(mutate) -> Dict[str, Dict[str, Any]]:
     """Locked read-modify-write of routes.json; use for the final persist after host changes succeed."""
@@ -994,7 +989,6 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
         "scoped": bool(auth_context.get("allowed_containers")),
     })
     user = auth_context["user_record"]
-    permissions = auth_context["permissions"]
     package_inventory = "none"
     if has_permission(auth_context, "package_read"):
         package_inventory = "containers" if auth_context.get("allowed_containers") else "host_and_containers"
@@ -1003,7 +997,7 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
         "credential": {
             "type": "delegated" if user is not None else "master",
             "expires_at": format_expiry(parse_expiry(user.get("expires_at"))) if user is not None else None,
-            "can_list_tokens": "*" in permissions or "api_user_admin" in permissions,
+            "can_list_tokens": has_permission(auth_context, "api_user_admin") and not auth_context.get("allowed_containers"),
             "can_read_upgrade_history": has_permission(auth_context, "upgrade_history_read")
             and not auth_context.get("allowed_containers"),
             "can_read_proxy_inventory": has_permission(auth_context, "connectivity_read"),
@@ -1458,10 +1452,22 @@ def _resolve_api_token_expiry(expires_at: Optional[datetime], ttl_seconds: Optio
     return format_expiry(resolved)
 
 
-def _present_api_user(token: str, record: Dict[str, Any]) -> Dict[str, Any]:
-    payload = {"token": token, **record}
-    payload["expired"] = is_token_expired(record, _utcnow())
+def _present_api_user(key: str, record: Dict[str, Any]) -> Dict[str, Any]:
+    payload = {
+        field: record[field]
+        for field in ("username", "allowed_containers", "created_at", "expires_at", "terminal_host", "terminal_container")
+        if field in record
+    }
+    payload["permissions"] = record.get("permissions", [])
+    payload["token_id"] = api_tokens.api_token_id(key)
     return payload
+
+
+def _authorize_api_user_admin(endpoint: str, x_api_key: Optional[str], x_user_token: Optional[str]) -> None:
+    auth_context = authorize(endpoint, "api_user_admin", x_api_key, x_user_token)
+    if auth_context.get("allowed_containers"):
+        audit_api(endpoint, details={"error": "unrestricted container scope required"}, status="error")
+        raise HTTPException(status_code=403, detail="API user administration requires unrestricted container scope")
 
 
 class _APIUserNotFound(Exception):
@@ -1469,9 +1475,10 @@ class _APIUserNotFound(Exception):
 
 
 @app.post("/api-users")
-def create_api_user(user: APIUserCreate, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
-    authorize("api_user_create", "api_user_admin", x_api_key, x_user_token)
+def create_api_user(user: APIUserCreate, response: Response, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
+    _authorize_api_user_admin("api_user_create", x_api_key, x_user_token)
     token = secrets.token_hex(32)
+    key = api_tokens.api_token_key(token)
     try:
         expires_at = _resolve_api_token_expiry(user.expires_at, user.ttl_seconds)
         terminal_host_policy = _serialize_terminal_policy(user.terminal_host, "terminal_host")
@@ -1488,22 +1495,20 @@ def create_api_user(user: APIUserCreate, x_api_key: Optional[str] = Header(defau
         if terminal_container_policy is not None:
             record["terminal_container"] = terminal_container_policy
 
-        def _insert(users: Dict[str, Dict]) -> None:
-            users[token] = record
-
-        update_api_users(_insert)
+        api_tokens.insert_api_token(API_USERS_DB, token, record)
         audit_api(
             "api_user_create",
             target=user.username,
             details={
-                "token": mask_token(token),
+                "token_id": api_tokens.api_token_id(key),
                 "permissions": user.permissions,
                 "expires_at": expires_at,
                 "terminal_host_policy": bool(terminal_host_policy),
                 "terminal_container_policy": bool(terminal_container_policy),
             },
         )
-        return {"token": token, "user": record}
+        response.headers["Cache-Control"] = "no-store"
+        return {"token": token, "user": _present_api_user(key, record)}
     except Exception as exc:
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
         audit_api("api_user_create", target=user.username, details={"error": detail}, status="error")
@@ -1511,36 +1516,42 @@ def create_api_user(user: APIUserCreate, x_api_key: Optional[str] = Header(defau
 
 @app.get("/api-users")
 def list_api_users(
+    response: Response,
     x_api_key: Optional[str] = Header(default=None),
     x_user_token: Optional[str] = Header(default=None),
     expiry_summary: bool = False,
 ):
-    authorize("api_user_list", "api_user_admin", x_api_key, x_user_token)
+    _authorize_api_user_admin("api_user_list", x_api_key, x_user_token)
     users = load_api_users()
-    if expiry_summary:
-        now = _utcnow()
-        response = []
-        for token, record in users.items():
+    now = _utcnow()
+    entries = []
+    for key, record in users.items():
+        if not isinstance(record, dict):
+            continue
+        if expiry_summary:
             try:
                 expiry = parse_expiry(record.get("expires_at"))
                 expired = expiry is not None and expiry <= now
             except (TypeError, ValueError):
                 expiry = None
                 expired = True
-            response.append({
+            token_id = api_tokens.api_token_id(key)
+            entries.append({
                 "username": record.get("username", "api-user"),
-                "token_hint": mask_token(token),
+                "token_id": token_id,
+                "token_hint": mask_token(token_id.removeprefix("ftu_")),
                 "expires_at": format_expiry(expiry),
                 "expired": expired,
             })
-    else:
-        response = [_present_api_user(token, info) for token, info in users.items()]
-    audit_api("api_user_list", details={"count": len(response)})
-    return {"users": response}
+        else:
+            entries.append({**_present_api_user(key, record), "expired": is_token_expired(record, now)})
+    audit_api("api_user_list", details={"count": len(entries)})
+    response.headers["Cache-Control"] = "no-store"
+    return {"users": entries}
 
 @app.put("/api-users/{token}")
 def update_api_user(token: str, update: APIUserUpdate, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
-    authorize("api_user_update", "api_user_admin", x_api_key, x_user_token)
+    _authorize_api_user_admin("api_user_update", x_api_key, x_user_token)
     audit_details: Dict[str, Any] = {}
     fields_set = update.__fields_set__
     try:
@@ -1562,14 +1573,15 @@ def update_api_user(token: str, update: APIUserUpdate, x_api_key: Optional[str] 
             else None
         )
     except HTTPException as exc:
-        audit_api("api_user_update", target=mask_token(token), details={"error": exc.detail}, status="error")
+        audit_api("api_user_update", details={"error": exc.detail}, status="error")
         raise
 
     updated: Dict[str, Any] = {}
 
     def _mutate(users: Dict[str, Dict]) -> None:
-        record = users.get(token)
-        if record is None:
+        key = api_tokens.find_api_token_key(users, token, allow_id=True)
+        record = users.get(key)
+        if not isinstance(record, dict):
             raise _APIUserNotFound()
         if update.permissions is not None:
             record["permissions"] = update.permissions
@@ -1594,32 +1606,39 @@ def update_api_user(token: str, update: APIUserUpdate, x_api_key: Optional[str] 
         if expiry_change:
             record["expires_at"] = new_expiry
             audit_details["expires_at"] = new_expiry
-        updated.update(record)
+        updated.update(_present_api_user(key, record))
 
     try:
         update_api_users(_mutate)
     except _APIUserNotFound:
-        audit_api("api_user_update", target=mask_token(token), details={"error": "not found"}, status="error")
+        audit_api("api_user_update", details={"error": "not found"}, status="error")
         raise HTTPException(status_code=404, detail="API user token not found")
-    audit_api("api_user_update", target=mask_token(token), details=audit_details)
+    except Exception:
+        audit_api("api_user_update", details={"error": "API user store write failed"}, status="error")
+        raise
+    audit_api("api_user_update", target=updated["token_id"], details=audit_details)
     return {"message": "API user updated", "user": updated}
 
 @app.delete("/api-users/{token}")
 def delete_api_user(token: str, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
-    authorize("api_user_delete", "api_user_admin", x_api_key, x_user_token)
+    _authorize_api_user_admin("api_user_delete", x_api_key, x_user_token)
     removed: Dict[str, Any] = {}
 
     def _mutate(users: Dict[str, Dict]) -> None:
-        if token not in users:
+        key = api_tokens.find_api_token_key(users, token, allow_id=True)
+        if not isinstance(users.get(key), dict):
             raise _APIUserNotFound()
-        removed.update(users.pop(token))
+        removed.update(_present_api_user(key, users.pop(key)))
 
     try:
         update_api_users(_mutate)
     except _APIUserNotFound:
-        audit_api("api_user_delete", target=mask_token(token), details={"error": "not found"}, status="error")
+        audit_api("api_user_delete", details={"error": "not found"}, status="error")
         raise HTTPException(status_code=404, detail="API user token not found")
-    audit_api("api_user_delete", target=removed.get("username"), details={"token": mask_token(token)})
+    except Exception:
+        audit_api("api_user_delete", details={"error": "API user store write failed"}, status="error")
+        raise
+    audit_api("api_user_delete", target=removed["token_id"], details={"username": removed.get("username")})
     return {"message": f"API user {removed.get('username')} removed"}
 
 # --- TERMINAL SESSION MANAGEMENT ---

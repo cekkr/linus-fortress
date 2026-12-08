@@ -4,10 +4,12 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from fortress.api_tokens import api_token_key, is_api_token_key
 from fortress.storage import ensure_parent_dir, json_store_lock, load_json, save_json
 
 
@@ -53,10 +55,24 @@ def _restore_backup(backup_path: str, target_path: str, store: str, expected: Op
             shutil.copy2(backup_path, staging)
             if expected and _sha256_file(staging) != expected:
                 raise RuntimeError(f"Checksum mismatch restoring {store}")
+            if store == "api_users":
+                os.chmod(staging, 0o600)
             os.replace(staging, target_path)
         finally:
             if os.path.exists(staging):
                 os.unlink(staging)
+
+
+def _backup_api_users(path: str, backup_path: str) -> None:
+    # Legacy bootstrap stores may have been created with broader permissions.
+    fd, staging = tempfile.mkstemp(prefix=".migration-backup-", dir=os.path.dirname(backup_path))
+    os.close(fd)
+    try:
+        shutil.copyfile(path, staging)
+        os.replace(staging, backup_path)
+    finally:
+        if os.path.exists(staging):
+            os.unlink(staging)
 
 
 def _now_iso() -> str:
@@ -65,7 +81,7 @@ def _now_iso() -> str:
 
 def _build_patch_id() -> str:
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    return f"patch-{stamp}"
+    return f"patch-{stamp}-{uuid.uuid4().hex}"
 
 
 def _ensure_dir(path: str) -> None:
@@ -184,7 +200,7 @@ def _apply_defaults(record: Dict[str, Any], defaults: Dict[str, Any]) -> Tuple[D
     actions: List[str] = []
     updated = dict(record)
     for key, value in defaults.items():
-        if key not in updated or updated[key] is None:
+        if key not in updated or (updated[key] is None and value is not None):
             updated[key] = value
             actions.append(f"default:{key}")
     return updated, actions
@@ -283,11 +299,15 @@ def migrate_store_payload(
             updated_list.append(migrated)
         return updated_list, actions, changed_records
     if isinstance(payload, dict):
-        updated_map = dict(payload)
+        hash_token_keys = schema.get("store") == "api_users" and schema.get("hash_token_keys") is True
+        updated_map = {}
         for key, record in payload.items():
-            if not isinstance(record, dict):
-                continue
-            migrated, changes = migrate_record(record, schema)
+            migrated, changes = migrate_record(record, schema) if isinstance(record, dict) else (record, [])
+            if hash_token_keys and not is_api_token_key(key):
+                key = api_token_key(key)
+                changes.append("hash_token_key")
+            if key in updated_map:
+                raise RuntimeError("Conflicting delegated token records in API user store")
             if changes:
                 changed_records += 1
                 actions.extend(changes)
@@ -408,11 +428,16 @@ class MigrationEngine:
                     if not dry_run:
                         if backup and path and os.path.exists(path):
                             backup_path = os.path.join(self.migrations_dir, f"{store}-{patch_id}.bak")
-                            shutil.copy2(path, backup_path)
+                            if store == "api_users":
+                                _backup_api_users(path, backup_path)
+                            else:
+                                shutil.copy2(path, backup_path)
                             backups.append(backup_path)
                         if path and migrated != payload:
-                            save_json(path, migrated)
+                            save_json(path, migrated, mode=0o600 if store == "api_users" else None)
                             checksum_after = _sha256_file(path)
+                        elif store == "api_users" and path and os.path.exists(path):
+                            os.chmod(path, 0o600)
                 if not dry_run:
                     versions[store] = target_schema
                     versions["_global"] = patch_id

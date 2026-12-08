@@ -114,12 +114,13 @@ def json_store_lock(path: str) -> Iterator[None]:
                 os.close(fd)
 
 
-def _atomic_write_json(path: str, payload: Any, indent: int) -> None:
+def _atomic_write_json(path: str, payload: Any, indent: int, mode: Optional[int]) -> None:
     directory = os.path.dirname(os.path.abspath(path))
-    try:
-        mode = os.stat(path).st_mode & 0o7777
-    except FileNotFoundError:
-        mode = DEFAULT_STORE_MODE
+    if mode is None:
+        try:
+            mode = os.stat(path).st_mode & 0o7777
+        except FileNotFoundError:
+            mode = DEFAULT_STORE_MODE
     fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w") as fh:
@@ -140,22 +141,22 @@ def _atomic_write_json(path: str, payload: Any, indent: int) -> None:
             os.close(dir_fd)
 
 
-def save_json(path: str, payload: Any, indent: int = 2) -> None:
+def save_json(path: str, payload: Any, indent: int = 2, *, mode: Optional[int] = None) -> None:
     """Atomically replace ``path`` with ``payload`` (temp file + fsync + rename) under the store lock.
 
     Readers never observe a truncated/partial file, and a crash mid-write leaves the previous content intact.
     """
     ensure_parent_dir(path)
     with json_store_lock(path):
-        _atomic_write_json(path, payload, indent)
+        _atomic_write_json(path, payload, indent, mode)
 
 
-def update_json(path: str, default: Any, mutate: Callable[[Any], Any], label: Optional[str] = None, indent: int = 2) -> Any:
+def update_json(path: str, default: Any, mutate: Callable[[Any], Any], label: Optional[str] = None, indent: int = 2, *, mode: Optional[int] = None) -> Any:
     """Locked read-modify-write. ``mutate`` receives the current data and returns the new payload
     (or ``None`` to keep the mutated object). Prevents lost updates between concurrent writers."""
     with json_store_lock(path):
         current = load_json(path, copy.deepcopy(default), label=label)
         result = mutate(current)
         payload = current if result is None else result
-        _atomic_write_json(path, payload, indent)
+        _atomic_write_json(path, payload, indent, mode)
         return payload

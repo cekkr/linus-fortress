@@ -1700,12 +1700,13 @@ app.get(
 app.get(
   "/api/tokens/expiry",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "GET", "/api-users?expiry_summary=true");
+    const payload = await fortressRequestFor(req, "GET", "/api-users?expiry_summary=true", null, { clientResponse: res });
     const users = Array.isArray(payload?.users) ? payload.users : [];
     res.json({
       users: users.map((user) => ({
         username: typeof user?.username === "string" ? user.username : "api-user",
-        token_hint: typeof user?.token_hint === "string" ? user.token_hint : null,
+        token_id: typeof user?.token_id === "string" && /^ftu_[0-9a-f]{32}$/u.test(user.token_id) ? user.token_id : null,
+        token_hint: typeof user?.token_hint === "string" && /^(?:\*{3}|.{4}\.\.\..{4})$/u.test(user.token_hint) ? user.token_hint : null,
         expires_at: readExpiry(user?.expires_at),
         expired: user?.expired === true,
       })),

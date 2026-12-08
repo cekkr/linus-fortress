@@ -137,54 +137,28 @@ create_delegated_token() {
   local username=$1
   local permissions_raw=$2
   local token
-  token=$(generate_secret)
+  token=$(generate_secret) || return
   FORTRESS_BOOTSTRAP_TOKEN="${token}" \
   FORTRESS_BOOTSTRAP_USER="${username}" \
   FORTRESS_BOOTSTRAP_PERMS="${permissions_raw}" \
   FORTRESS_BOOTSTRAP_DB="${API_USERS_DB}" \
+  PYTHONPATH="${ROOT_DIR}/py" \
     python3 - <<'PY'
-import json
 import os
 import re
 
-path = os.environ.get("FORTRESS_BOOTSTRAP_DB", "/var/lib/fortress/api_users.json")
-token = os.environ.get("FORTRESS_BOOTSTRAP_TOKEN", "")
-username = os.environ.get("FORTRESS_BOOTSTRAP_USER", "bootstrap")
-raw = os.environ.get("FORTRESS_BOOTSTRAP_PERMS", "")
+from fortress.api_tokens import insert_api_token
 
-def parse_perms(value):
-    value = (value or "").strip()
-    if not value:
-        return []
-    if value == "*":
-        return ["*"]
-    parts = re.split(r"[,\s]+", value)
-    return [p for p in parts if p]
-
-permissions = parse_perms(raw)
-data = {}
-if os.path.exists(path):
-    try:
-        with open(path, "r") as fh:
-            existing = json.load(fh)
-        if isinstance(existing, dict):
-            data = existing
-    except (OSError, json.JSONDecodeError):
-        data = {}
-
-data[token] = {
-    "username": username,
-    "permissions": permissions,
+path = os.environ["FORTRESS_BOOTSTRAP_DB"]
+token = os.environ["FORTRESS_BOOTSTRAP_TOKEN"]
+permissions = re.split(r"[,\s]+", os.environ["FORTRESS_BOOTSTRAP_PERMS"].strip())
+insert_api_token(path, token, {
+    "username": os.environ["FORTRESS_BOOTSTRAP_USER"],
+    "permissions": [permission for permission in permissions if permission],
     "allowed_containers": None,
-}
-
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path, "w") as fh:
-    json.dump(data, fh, indent=2)
-
+})
 print(token)
 PY
-  return 0
 }
 
 generate_password() {

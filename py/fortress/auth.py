@@ -6,6 +6,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
+from fortress.api_tokens import find_api_token_key
+
 
 DEFAULT_API_SECRET = "CHANGE_THIS_TO_A_VERY_LONG_RANDOM_STRING"
 TOKEN_TYPE_ALIASES = {
@@ -160,8 +162,8 @@ def verify_token(
 
     if x_user_token:
         users = load_users()
-        record = users.get(x_user_token)
-        if not record:
+        record = users.get(find_api_token_key(users, x_user_token))
+        if not isinstance(record, dict) or not record:
             logging.warning("Unknown API user token attempted.")
             raise _unauthenticated("Invalid API token")
         if is_token_expired(record, (now or _utcnow)()):

@@ -222,7 +222,8 @@ function startStubApi(port, options = {}) {
     if (pathname === "/api-users" && tokenExpiry && url.searchParams.get("expiry_summary") === "true") {
       jsonResponse(res, { users: [
         { username: "current", expired: false, expires_at: "2099-01-01T00:00:00Z", token_hint: "act1...act2" },
-        { username: "retired", expired: true, expires_at: "2020-01-01T00:00:00Z", token_hint: "old1...old2", token: "private-fixture-token" },
+        { username: "retired", expired: true, expires_at: "2020-01-01T00:00:00Z",
+          token_id: "ftu_0123456789abcdef0123456789abcdef", token: "private-fixture-token" },
       ] });
       return;
     }
@@ -426,7 +427,9 @@ test("Settings shows the delegated session expiry and flags expired tokens", asy
     await page.waitForSelector(`${credentials} .pill.danger`);
     const rows = await page.$$eval(`${credentials} .event-item`, (items) => items.map((item) => item.textContent));
     assert.match(rows[0], /retired[\s\S]*Expired/);
+    assert.match(rows[0], /Token ID ftu_0123456789abcdef0123456789abcdef/);
     assert.match(rows[1], /current[\s\S]*Active/);
+    assert.match(rows[1], /act1\.\.\.act2/);
     assert.doesNotMatch(rows.join(""), /private-fixture-token/);
   } finally {
     await browser?.close();

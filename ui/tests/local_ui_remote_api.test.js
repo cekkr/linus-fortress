@@ -66,10 +66,13 @@ function startStubApi(port) {
         res.end(JSON.stringify({ detail: "Permission denied" }));
         return;
       }
-      res.writeHead(200, { "Content-Type": "application/json" });
+      res.writeHead(200, { "Content-Type": "application/json", "X-Fortress-Request-ID": "inventory-receipt" });
       res.end(JSON.stringify({ users: [{
         username: "expired-fixture", token_hint: "exam...mple", expired: true,
         expires_at: "2001-01-01T00:00:00Z", token: "unexpected-upstream-secret",
+        token_id: "ftu_0123456789abcdef0123456789abcdef",
+      }, {
+        username: "invalid-fixture", token_id: "unexpected-upstream-secret", token_hint: "unexpected-upstream-secret",
       }] }));
       return;
     }
@@ -168,9 +171,12 @@ test("local UI + remote API config allows admin bootstrap and delegated session"
 
     const inventory = await fetchJson(`${baseUrl}/api/tokens/expiry`, { headers });
     assert.equal(inventory.status, 200);
-    assert.deepEqual(inventory.payload.users, [{
-      username: "expired-fixture", token_hint: "exam...mple", expires_at: "2001-01-01T00:00:00.000Z", expired: true,
-    }]);
+    assert.deepEqual(inventory.payload.users, [
+      { username: "expired-fixture", token_id: "ftu_0123456789abcdef0123456789abcdef", token_hint: "exam...mple",
+        expires_at: "2001-01-01T00:00:00.000Z", expired: true },
+      { username: "invalid-fixture", token_id: null, token_hint: null, expires_at: null, expired: false },
+    ]);
+    assert.equal(inventory.headers["x-fortress-request-id"], "inventory-receipt");
     const denied = await fetchJson(`${baseUrl}/api/tokens/expiry`, { headers: { Cookie: adminSession.split(";")[0] } });
     assert.equal(denied.status, 403);
   } finally {

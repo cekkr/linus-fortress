@@ -2814,7 +2814,8 @@ function renderTokenSettings() {
   const rows = users.map((user) => `
     <div class="event-item">
       <strong>${escapeHtml(user.username)}</strong>
-      ${user.token_hint ? `<span class="muted">${escapeHtml(user.token_hint)}</span>` : ""}
+      ${user.token_id ? `<div class="catalog-item-code">Token ID <code>${escapeHtml(user.token_id)}</code></div>`
+        : user.token_hint ? `<span class="muted">${escapeHtml(user.token_hint)}</span>` : ""}
       <div class="card-meta">
         <span class="pill ${user.expired ? "danger" : "running"}">${user.expired ? "Expired" : "Active"}</span>
         ${expiryTime(user.expires_at, user.expired ? "Expiry unavailable" : "No expiry")}
@@ -2828,11 +2829,12 @@ function renderTokenSettings() {
       ${credential.can_list_tokens ? `
         <div class="card-actions">
           <button type="button" class="action ghost" data-action-id="settings-token-expiry" ${inventory?.loading ? "disabled" : ""}>
-            ${inventory?.loading ? "Loading…" : "Review token expiry"}
+            ${inventory?.loading ? "Loading…" : "Review delegated tokens"}
           </button>
         </div>
         ${inventory?.error ? `<div class="event-item error" role="alert">${escapeHtml(inventory.error)}</div>` : ""}
         ${inventory?.users ? rows || '<div class="app-home-empty">No delegated tokens.</div>' : ""}
+        ${inventory?.requestId ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(inventory.requestId)}</code></div>` : ""}
       ` : ""}
     </section>
   `;
@@ -7876,7 +7878,7 @@ function updateAuthUI() {
   }
   if (locked && elements.authMessage && state.admin.active && !elements.authMessage.textContent) {
     elements.authMessage.textContent =
-      "No delegated token yet. Create one with fortress-cli api-users create (requires master API key) and include read_status, or set FORTRESS_UI_API_KEY / FORTRESS_UI_USER_TOKEN for the UI.";
+      "No delegated token yet. Ask an API user administrator to issue one with read_status, or configure FORTRESS_UI_API_KEY / FORTRESS_UI_USER_TOKEN for the UI.";
   }
 }
 
@@ -9174,10 +9176,12 @@ async function handleAction(actionId, node, params = {}) {
     state.tokenInventory = inventory;
     refreshSelectedLeafHome();
     try {
-      const payload = await apiRequest("/api/tokens/expiry");
+      const payload = await apiRequest("/api/tokens/expiry", { withRequestId: true });
       inventory.users = payload.users.sort((a, b) => Number(b.expired) - Number(a.expired));
+      inventory.requestId = payload.requestId;
     } catch (err) {
       inventory.error = err.message || "Could not load delegated token expiry.";
+      inventory.requestId = err.requestId;
     } finally {
       inventory.loading = false;
       if (state.tokenInventory === inventory) refreshSelectedLeafHome();
