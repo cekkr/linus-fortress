@@ -4,7 +4,7 @@ Linus' Fortress is a FastAPI service that centralizes automation for LXD-based d
 
 ## Screenshots
 
-Lizard UI, the optional web control deck, rendered against the demo API (placeholder data: `example.com` domains, documentation IP ranges). Regenerate with `cd ui && npm run screenshots`; every capture is in [`docs/screenshots/`](docs/screenshots/).
+Lizard UI, the optional web control deck, rendered against the demo API (placeholder data: `example.com` domains, documentation IP ranges). Regenerate with `cd ui && npm run screenshots -- --offline-fonts`. Every capture is in [`docs/screenshots/`](docs/screenshots/).
 
 | | |
 | --- | --- |
@@ -1384,13 +1384,14 @@ By default TLS certificates are verified; pass `--insecure` during `setup` only 
 
 ## Testing
 
-- Install Python test dependencies with `python -m pip install -r requirements-test.txt` in your development virtual environment.
+- Install Python test dependencies with `python -m pip install -r requirements-test.txt` in your development virtual environment. Runtime packages are pinned in [`requirements.txt`](requirements.txt) and their transitive versions in [`requirements-constraints.txt`](requirements-constraints.txt). Python 3.9 and 3.10 select compatible releases where package support has changed. Use a maintained Python version such as 3.12 for production to receive upstream runtime and dependency fixes. [Python release support](https://devguide.python.org/versions/)
 - `python -m unittest discover -s tests`. On minimal Linux installations, install GNU tar and gzip for the archive round-trip tests.
 - `python -m unittest discover -s tests -p 'test_permissions_matrix.py'` for route-level permission matrix checks.
 - Permission matrix coverage includes recipes, system upgrade, system update-reload, routing, sites, firewall, and terminal endpoint sequences.
 - Run UI tests with `cd ui && npm ci && npm test -- --test-concurrency=1`. If dependency install scripts are disabled, install Chromium from `ui/` with `npm exec --no -- puppeteer browsers install chrome`. Regenerate visual baselines only intentionally with `UPDATE_VISUAL_BASELINES=1` or `UPDATE_DARK_SURFACE_BASELINES=1`.
-- The [GitHub Actions workflow](.github/workflows/tests.yml) runs Python 3.9 and 3.12 tests and Chromium interaction tests on pushes and pull requests targeting `main`. Run the platform-specific screenshot hash checks locally with the full UI command above.
-- UI screenshots for docs: `cd ui && npm run screenshots` (captures every screen into `docs/screenshots/` as WebP), `npm run screenshots -- --only deck-home,monitoring` for a subset, `-- --list` to see shot names, `-- --format png` for PNG. The script runs `ui/server.js` against the read-only demo API in `ui/scripts/demo-api.mjs` and a throwaway UI admin in a temp dir; it never contacts a real Fortress API.
+- The [GitHub Actions workflow](.github/workflows/tests.yml) checks the pinned installs on Python 3.9, 3.10, and 3.12, runs Chromium interaction tests, and checks README screenshots on macOS arm64. Run the separate platform-specific screenshot hash checks locally with the full UI test command above.
+- The README check compares a fresh offline-font capture with the committed WebP images. It reports missing files, changed dimensions, and images where more than 8% of the downsampled pixels change substantially. CI saves the fresh images for review when the job fails.
+- To reproduce the README check locally, run `npm run screenshots -- --offline-fonts --out /tmp/lizard-readme-screenshots` from `ui/`, then run `npm run screenshots:check -- /tmp/lizard-readme-screenshots`. Use a fresh output directory for each run. After reviewing intentional differences, use `npm run screenshots -- --offline-fonts` to update the committed images. The capture script uses a read-only demo API and a throwaway UI admin. Use `--only deck-home,monitoring` for a subset, `--list` for the capture names, or `--format png` for PNG output.
 - AI agents: see `AGENTS.md` for the file-by-file ownership map, critical contracts, and known gaps.
 
 ## Roadmap

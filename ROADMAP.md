@@ -109,7 +109,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Add copy/export controls for debug payloads in the UI Debug panel (copy latest/all, JSON export with key redaction, last 20 errors, clear).
 - Done: Add `npm run screenshots` (`ui/scripts/capture-screenshots.mjs` + read-only demo API) that captures key Lizard UI screens into `docs/screenshots/`, plus a README Screenshots section.
 - Done: Fix phone-width horizontal overflow (single grid column is now `minmax(0, 1fr)`) and inactive sites being counted/rendered as active.
-- Next: Add a screenshot-freshness check that reruns `npm run screenshots` in CI and flags large diffs.
+- Done: Capture the README views with offline fonts in CI, flag missing images, dimension changes, and large visual diffs, and upload fresh images on failure. Clear open dialogs between captures and refresh stale README images.
 - Done: Escape wizard input values, option labels, textarea contents, and summary text. Puppeteer verifies quoted names and literal markup, and recipe parameter blocks are excluded from saved progress.
 - Done: Check app-card bridge and tab alignment with Puppeteer at desktop, tablet, and phone widths.
 - Next: Continue expanding app-home dashboards with richer per-item actions (route/site/VM quick controls), container sub-app homes, and visual regression coverage for stage rendering.
@@ -282,7 +282,8 @@ Discovered while rebuilding `AGENTS.md` against the code.
 - Done: Validated token expiry, the 401/403 split, cross-process `update_json` locking (4 uvicorn workers, 40 concurrent `/api-users` creates), the api_users v1→v2 migration with `_legacy` promotion, SSH option-injection rejection, and a real-ssh host probe on an AlmaLinux 10.2 x86_64 QEMU VM (FastAPI 0.162 / Starlette 1.10 / Pydantic 2.14 / Python 3.12).
 - Done: Validated VM hardening and store locking on an AlmaLinux 10.2 x86_64 QEMU VM (Python 3.12, FastAPI 0.162 / Starlette 1.10 / Pydantic 2.14): full suite green; via the real API under 4 uvicorn workers, injection attempts (`qemu_binary` path, `-netdev …script=`, `-monitor`, `bridge_name ,helper=`, disks outside the VM root) are rejected and audited, a VM is created with real `qemu-img` and started through auto-detected `/usr/libexec/qemu-kvm` (RHEL has no `qemu-system-*` on PATH — `qemu-kvm` support was added because of this), legacy unsafe records are refused at start/purge, and 40 concurrent `/hosts` creates all persist.
 - Done: Add GitHub Actions jobs for Python 3.9 and 3.12 and for Lizard UI on Node 24 with Chromium. Keep platform screenshot hash comparisons in the full local suite.
-- Next: Pin `requirements.txt` versions across supported Python runtimes.
+- Done: Pin Python runtime and test dependencies and constrain their transitive versions. Check clean installs on Python 3.9, 3.10, and 3.12 in CI. Validate the Python 3.12 pins on AlmaLinux 10.2 x86_64 under QEMU.
+- Next: Retire the legacy Python dependency group after updating the affected launch environments so production installs can receive upstream dependency fixes.
 - Done: Focused tests for `fortress.tls` and `fortress.remote` (`tests/test_remote_tls.py`) and `fortress.monitoring` (`tests/test_monitoring.py`); monitoring history appends moved onto locked `update_json` (concurrent samples were being dropped).
 - Done: Focused tests for `fortress.hosts`/`fortress.vms` lifecycle and VM hardening (`tests/test_hosts_vms.py`).
 - Done: Add focused HTTP tests for scoped container lifecycle, snapshots, logs, exec, and connectivity, with coverage of audit redaction and port-exposure rollback. Use LXD's restart command and snapshot API for those operations.

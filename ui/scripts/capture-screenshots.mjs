@@ -103,8 +103,9 @@ async function settle(page, { idle = 350, extra = 250 } = {}) {
   await sleep(extra);
 }
 
-async function closeWizard(page) {
+async function closeOverlays(page) {
   await page.evaluate(() => {
+    for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
     // `state` is a top-level const in app.js: reachable as a global binding, not as window.state.
     // eslint-disable-next-line no-undef
     if (state.wizard.active) {
@@ -115,14 +116,14 @@ async function closeWizard(page) {
 }
 
 async function goHome(page) {
-  await closeWizard(page);
+  await closeOverlays(page);
   // eslint-disable-next-line no-undef
   await page.evaluate(() => window.selectNode(state.rootId || "home"));
   await settle(page);
 }
 
 async function openApp(page, nodeId) {
-  await closeWizard(page);
+  await closeOverlays(page);
   await page.evaluate((id) => window.selectNode(id), nodeId);
   await page.waitForSelector("#app-grid", { visible: true });
   await settle(page);

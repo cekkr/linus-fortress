@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       matrix:
-        python: ["3.9", "3.12"]
+        python: ["3.9", "3.10", "3.12"]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -24,6 +24,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -r requirements-test.txt
+      - run: python -m pip check
       - run: python -m unittest discover -s tests
 
   ui:
@@ -50,3 +51,30 @@ jobs:
           '
       - name: Run UI tests
         run: npm test -- --test-concurrency=1 --test-skip-pattern='platform screenshot hashes$'
+
+  readme-screenshots:
+    runs-on: macos-26
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+      - run: npm ci --ignore-scripts
+      - run: npm exec --no -- puppeteer browsers install chrome
+      - name: Capture README screenshots
+        run: npm run screenshots -- --offline-fonts --out "$RUNNER_TEMP/lizard-readme-screenshots"
+      - name: Check committed screenshots
+        run: npm run screenshots:check -- "$RUNNER_TEMP/lizard-readme-screenshots"
+      - name: Upload captures for review
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lizard-readme-screenshots
+          path: ${{ runner.temp }}/lizard-readme-screenshots/*.webp
+          retention-days: 7

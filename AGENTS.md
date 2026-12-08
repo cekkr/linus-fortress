@@ -359,13 +359,14 @@ One directory per UI app, each containing an `app.json` manifest. The [v1 schema
 
 ### [`ui/package.json`](ui/package.json), [`ui/package-lock.json`](ui/package-lock.json), [`ui/run.sh`](ui/run.sh)
 
-Node ESM package `fortress-lizard-ui`: deps `express`, `undici`, `web-streams-polyfill`, `xterm`; dev dep `puppeteer`. Scripts `npm start` (`node server.js`), `npm test` (`node --test`), and `npm run screenshots` (`scripts/capture-screenshots.mjs`). `run.sh` sources `.env.local` then runs `npm start`.
+Node ESM package `fortress-lizard-ui` with `express`, `undici`, `web-streams-polyfill`, `xterm`, and the `puppeteer` dev dependency. Scripts include `npm start`, `npm test`, `npm run screenshots`, and `npm run screenshots:check`. `run.sh` sources `.env.local` then runs `npm start`.
 
 ### [`ui/scripts/`](ui/scripts/) and [`docs/screenshots/`](docs/screenshots/)
 
 - [`demo-api.mjs`](ui/scripts/demo-api.mjs) — `startDemoApi(port)`: a deterministic, read-only Fortress API stub with demo data (placeholder domains/IPs; snapshot names as strings like the real API). Non-GET requests are acknowledged without effect; unmatched GETs return 404 and are reported in `unmatched`.
 - [`capture-screenshots.mjs`](ui/scripts/capture-screenshots.mjs) — spawns `ui/server.js` against the demo API with a temp admin store, bootstraps a random throwaway UI admin, signs in with a placeholder token, and captures the `SHOTS` list (plus `admin-login`) at 1440×900 (and one 390×844 mobile shot) into `docs/screenshots/*.webp`. Flags: `--only a,b`, `--list`, `--out DIR`, `--format webp|png`, `--offline-fonts`. Clock pinned to `2026-11-11T09:30Z` (UTC).
-- `docs/screenshots/` — committed README images. Regenerate with `cd ui && npm run screenshots` after visible UI changes and review them before committing; add new screens to `SHOTS` and to the README table.
+- [`check-screenshots.mjs`](ui/scripts/check-screenshots.mjs) compares separately captured WebP files to the committed README images. CI captures on macOS arm64 with offline fonts and reports missing, extra, resized, or visibly stale images. Inspect failed captures before updating baselines.
+- `docs/screenshots/` holds committed README images. Regenerate with `cd ui && npm run screenshots -- --offline-fonts` after visible UI changes and review them before committing. Add new screens to `SHOTS` and to the README table.
 
 ### [`run-server.sh`](run-server.sh)
 
@@ -405,9 +406,9 @@ OpenAPI 3.0.3 description of the HTTP API. Update it with every route change.
 
 ### [`requirements.txt`](requirements.txt)
 
-Unpinned Python deps: `fastapi`, `uvicorn[standard]`, `pydantic`, `cryptography`, `python-multipart`, `requests`.
+Runtime pins for `fastapi`, `uvicorn[standard]`, `pydantic`, `cryptography`, `python-multipart`, and `requests`. [`requirements-constraints.txt`](requirements-constraints.txt) pins the transitive packages used in the Python CI lanes. Keep environment markers aligned across the runtime, constraints, and test files when updating pins.
 
-Install [`requirements-test.txt`](requirements-test.txt) for local tests. It includes the runtime dependencies plus the HTTP test client and YAML parser.
+Install [`requirements-test.txt`](requirements-test.txt) for local tests. It uses the runtime pins and includes the HTTP test client and YAML parser. Run `python -m pip check` after installing the pins in a clean environment.
 
 ### [`tests/test_permissions_matrix.py`](tests/test_permissions_matrix.py)
 
@@ -618,7 +619,7 @@ cd ui && npm ci && npm test -- --test-concurrency=1
 Regenerate README screenshots (demo API only; writes `docs/screenshots/*.webp`):
 
 ```bash
-cd ui && npm run screenshots
+cd ui && npm run screenshots -- --offline-fonts
 ```
 
 ```bash
@@ -657,7 +658,7 @@ diff <(grep -hoE '@(app|router)\.(get|post|put|delete)\("[^"]+"' py/server.py py
 git diff --check
 ```
 
-The [GitHub Actions workflow](.github/workflows/tests.yml) runs Python 3.9 and 3.12 tests and Chromium interaction tests on pushes and pull requests targeting `main`. The full local UI command also checks the platform-specific screenshot hashes.
+The [GitHub Actions workflow](.github/workflows/tests.yml) checks pinned Python 3.9, 3.10, and 3.12 installs, runs Chromium interaction tests, and compares README screenshots on pushes and pull requests targeting `main`. The full local UI command also checks the platform-specific screenshot hashes.
 
 Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`), followed by `POST /migrations/apply` when schemas change.
 
@@ -716,7 +717,7 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 - **VM privilege:** `qemu_binary`/`extra_args`/`bridge_name`/paths are now allowlisted, but `vm_manage` still runs QEMU/VirtualBox as the API user and can attach any `.iso` path to a guest; grant it to trusted operators only.
 - **Concurrency:** API users, routes, recipe health history, and monitoring history use `update_json`. Recipes and site creation use `_holds_store_lock`. Site deploy, backup, rollback, update, delete, and restart use `_site_mutation`. Hosts and VMs use `_locked_store_operation` and merge provision/probe results through `_long_store_operation`. Terminal sessions and UI sessions are in-process memory.
 - **Visual baselines:** screenshot hashes depend on the browser and platform. Tests select a macOS arm64 variant where available and retain the default hashes for other environments.
-- **Dependencies:** `requirements.txt` is unpinned (a fresh AlmaLinux 10 install pulled FastAPI 0.162 / Starlette 1.10 vs 0.128 / 0.49 on the dev venv — newer FastAPI no longer flattens included routers into `app.routes`, so enumerate routes via `app.openapi()`); code uses Pydantic v1-style `.dict()`.
+- **Dependencies:** Python 3.9 and 3.10 select compatible releases where package support has changed. Some legacy pins lack upstream security fixes. Use a maintained interpreter such as Python 3.12 for production. Enumerate routes via `app.openapi()` because FastAPI versions represent included routers differently. Code still uses Pydantic v1-style `.dict()`.
 - **LXD coverage:** CI uses mocked LXD commands. Real LXD smoke tests are run separately in the QEMU lab.
 
 ### Near-Term Priorities
@@ -724,7 +725,7 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 Detailed sequencing lives in [`ROADMAP.md`](ROADMAP.md). Highest-leverage next steps:
 
 1. Close the remaining Known Gaps above (tracked in ROADMAP Path 11).
-2. Path 11: pin `requirements.txt` across the supported Python runtimes.
+2. Path 11: retire the legacy Python dependency group after updating the affected launch environments.
 3. Path 7 / production checklist: DNS-01 for wildcard certificates.
 4. Path 10.5: keep schema coverage current as more JSON stores are adopted.
 
