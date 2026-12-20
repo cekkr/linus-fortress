@@ -15,6 +15,7 @@ from test_permissions_matrix import load_server_module
 
 from fortress import containers as container_ops
 from fortress.api import containers as container_api
+from fortress.image_index import PublicImageIndex
 
 
 class ContainerRouteTests(unittest.TestCase):
@@ -59,6 +60,51 @@ class ContainerRouteTests(unittest.TestCase):
     def audit_rows(self, action):
         with sqlite3.connect(self.audit_db) as db:
             return db.execute("SELECT status, details FROM command_log WHERE action = ? ORDER BY id", (action,)).fetchall()
+
+    def test_public_image_lookup_is_authorized_redacted_and_verified_by_lxd(self):
+        def lxd(argv):
+            if argv[:3] == ["lxc", "remote", "list"]:
+                return '["images"]'
+            if argv[:4] == ["lxc", "image", "list", "images:"]:
+                if argv[4] == "--format":
+                    return "[]"
+                alias = argv[4]
+                if alias.startswith("debian/"):
+                    alias += "-other"
+                return json.dumps([{"aliases": [{"name": alias}], "type": "container"}])
+            raise AssertionError(argv)
+
+        self.run_command.side_effect = lxd
+        path = "/containers/images/popular"
+        index = PublicImageIndex()
+        index.url = "https://example.test/?access=private-fixture"
+        products = ("ubuntu:resolute:amd64:cloud", "debian:trixie:amd64:cloud")
+        with (
+            mock.patch.object(container_ops, "PUBLIC_IMAGE_INDEX", index),
+            mock.patch("fortress.image_index.fetch_products", return_value=products) as fetch,
+            mock.patch.object(container_api, "load_json", return_value={"popular": ["ubuntu:lts"]}),
+        ):
+            self.assertEqual(self.request("GET", path, "token-links").status_code, 403)
+            self.assertEqual(self.request("GET", path, "missing").status_code, 401)
+            fetch.assert_not_called()
+            self.run_command.assert_not_called()
+            response = self.request("GET", path)
+            fetch.assert_called_once()
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertFalse(payload["can_manage_presets"])
+        self.assertEqual(payload["public_index"]["state"], "fresh")
+        self.assertEqual(payload["public_index"]["product_count"], 2)
+        self.assertNotIn("private-fixture", response.text)
+        images = {item["resolved_name"]: item for item in payload["images"]}
+        self.assertTrue(images["images:ubuntu/resolute/cloud"]["available"])
+        self.assertFalse(images["images:debian/trixie/cloud"]["available"])
+        with sqlite3.connect(self.audit_db) as db:
+            row = db.execute(
+                "SELECT details FROM command_log WHERE action = 'container_images_list' AND request_id = ?",
+                (response.headers["X-Fortress-Request-ID"],),
+            ).fetchone()
+        self.assertEqual(json.loads(row[0]), {"count": 2, "public_index": "fresh"})
 
     def test_lifecycle_requires_permission_and_scope_and_audits_failures(self):
         for token, name in [("token-links", "web"), ("token-operator", "db")]:

@@ -136,7 +136,7 @@ The file manager install uses Tiny File Manager under `/var/www/html/filemanager
 Recipe apply results now surface `probe.health_checks` with pass/fail/skipped badges and per-check summaries in the recipes views.
 Container create and operation flows now run in a full-stage horizontal sliding wizard (instead of the old right sidebar card) while the right panel shows current operation context.
 Wizard mode now includes a clickable hierarchy breadcrumb (back to Home/previous sections) and a grouped step strip that keeps completed steps available for quick jump/review.
-The Containers page also includes a live image catalog panel with remote filters (`ubuntu`, `debian`, `images`, etc.) so operators can inspect availability before opening the create-container wizard. Catalog resolution now falls back to the public LXD simplestream index (`https://images.linuxcontainers.org/streams/v1/index.json`) to canonicalize stale aliases (for example `ubuntu:lts`/`debian:12`) into current real image names when local remotes are incomplete.
+The Containers page lets you filter the live image catalog by remote before opening the create-container wizard. Containers and Settings → Image presets show the health of the public fallback index, its age at the last check, and the API request ID. **Cached** means Fortress is using the last successful lookup. **Unavailable** means it has no usable public data. Use **Refresh** to check configured remotes again. Lizard UI rechecks once after five seconds if the API reports a refresh in progress.
 Global maintenance actions now live in a dedicated **Settings** app card (System Upgrade + Check Update/Reload) rather than being split across unrelated feature cards.
 The stage now includes a configurable fast-actions horizontal menu; action selection is editable from Settings and persisted in browser local storage.
 The Settings app includes a guided System Upgrade wizard that runs `/system/upgrade` preflight (`dry_run=true`) and requires backup confirmation before execution.
@@ -547,10 +547,12 @@ Body fields (defaults shown):
 - `disk_limit` (string, default `10GB`).
 
 #### `GET /containers/images/popular` (permission `manage_containers`)
-- Uses direct `lxc image list ... --format json` lookups against configured remotes (`ubuntu`, `debian`, `images`) and falls back to direct public simplestream index discovery when those remotes are incomplete.
+- Searches configured LXD remotes and uses the public simplestream index for missing families and alias resolution. The index suggests cloud aliases. The configured `images:` remote must confirm the exact alias for availability and before launch. The release mappings include [Ubuntu 26.04 LTS](https://releases.ubuntu.com/26.04/) and [Debian 13 stable](https://www.debian.org/releases/). Debian 14 requires an explicit request.
+- `public_index` reports `state` (`unused`, `fresh`, `stale`, `refreshing`, or `unavailable`), `refreshing` (boolean), `age_seconds` since the last success (null before the first success), and `product_count` for usable amd64/x86_64 cloud products. This count can exceed the number of images in the popular list.
+- Each API worker shares one download across concurrent lookups. The first lookup can wait up to the configured timeout. The first lookup after expiry refreshes in the background and can use the previous result for up to 15 more minutes. Failed attempts have a 30-second retry delay. A catalog read that needs no public data reports the worker's health without starting a download.
 - Merges live LXD-discovered entries with saved custom presets from `/var/lib/fortress/container_images.json`.
 - Each entry includes `source` (`lxd-cli`, `lxd-repo`, `custom`, or `fallback`), resolved alias, and availability metadata.
-- The separate `presets` list includes every saved alias with its current availability. `latest.ubuntu_lts` reports the latest LTS alias found by LXD. Lizard UI Settings uses these fields for its preset editor and availability refresh.
+- The separate `presets` list includes every saved alias with its current availability. Settings and the create-container wizard show editing controls only when `can_manage_presets` is true. `latest.ubuntu_lts` reports the latest LTS alias found by LXD. Lizard UI Settings uses these fields for its preset editor and availability refresh.
 
 #### `POST /containers/images/popular` (permission `manage_containers`)
 Body:
@@ -1350,6 +1352,8 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 - Configure `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY` as the active signing key for recipe exports; optional `FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS` supports signature verification during key rotation.
 - Set `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY_IDS` to optional comma-separated public labels in verification order. List the active key first, then previous keys in their configured order after removing duplicates. Use an empty position to skip a key. Each label starts with an ASCII letter or digit and can contain letters, digits, periods, underscores, and hyphens up to 64 characters. Use unique labels such as `release-2026-11,release-2026-08`.
 - Optional runtime paths: `FORTRESS_LOG_PATH` overrides the API log file target and `FORTRESS_COMMAND_LOG_DB` overrides the SQLite audit DB path.
+- `FORTRESS_PUBLIC_IMAGE_INDEX_URL` defaults to [the public simplestream index](https://images.linuxcontainers.org/streams/v1/index.json). Use a direct HTTPS URL with no embedded credentials. Plain HTTP is accepted only on `127.0.0.1` and `::1`. The client ignores proxy environment variables and rejects redirects, compressed responses, bodies over 1 MiB and lists over 10,000 products.
+- `FORTRESS_PUBLIC_IMAGE_INDEX_CACHE_SECONDS` defaults to 300 (range 30–86400). `FORTRESS_PUBLIC_IMAGE_INDEX_TIMEOUT_SECONDS` defaults to 4 (range 1–30). Values outside these ranges are clamped. Restart the API after changing these settings.
 - `FORTRESS_ROUTING_REFRESH_NETWORKS` configures the opt-in routing refresh service with a comma-separated list of eligible LXD CIDRs. Set it in the service drop-in.
 - `FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK` enables recipe health alerts in Monitoring. Set a positive run count such as `3`, or use the default `0` to disable them.
 - `FORTRESS_RESTORE_MAX_BYTES` checks `POST /restore` uploads in bytes (default `0` = unlimited). V2 decryption reads bounded chunks while legacy Fernet decryption reads the whole archive into memory.

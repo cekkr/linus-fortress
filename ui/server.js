@@ -1717,7 +1717,7 @@ app.get(
 app.get(
   "/api/containers/images/popular",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "GET", "/containers/images/popular");
+    const payload = await fortressRequestFor(req, "GET", "/containers/images/popular", null, { clientResponse: res });
     res.json(payload);
   })
 );

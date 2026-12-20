@@ -42,7 +42,7 @@ function jsonResponse(res, payload, status = 200) {
 
 function startStubApi(port, options = {}) {
   const {
-    tokenExpiry = false, imagePresets = false, upgradeHistory = false, packageInventory = false,
+    tokenExpiry = false, imagePresets = false, catalogRemotes = ["ubuntu"], upgradeHistory = false, packageInventory = false,
     containerRecipes = false, containerNetwork = false, proxyInventory = false, containerAccounts = false, sharedMounts = false,
   } = options;
   const upgrades = [];
@@ -65,6 +65,8 @@ function startStubApi(port, options = {}) {
   let failFirewallStatus = false;
   let upgradeEntries = [];
   let latestLts = "ubuntu:24.04";
+  let catalogError = null;
+  let publicIndex = { state: "fresh", age_seconds: 120, product_count: 7, refreshing: false };
   const presets = new Map([["ubuntu:lts", "Rolling Ubuntu"]]);
   const server = createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
@@ -239,9 +241,13 @@ function startStubApi(port, options = {}) {
       return;
     }
     if (pathname === "/containers/images/popular") {
+      res.setHeader("X-Fortress-Request-ID", "image-check-123");
+      if (catalogError) return jsonResponse(res, { detail: catalogError }, 503);
+      if (!publicIndex) return jsonResponse(res, { detail: "Catalog permission denied" }, 403);
       jsonResponse(res, {
+        public_index: imagePresets ? publicIndex : undefined,
         images: [{ name: "ubuntu:lts", label: "Ubuntu LTS", resolved_name: "ubuntu:lts", available: true, remote: "ubuntu" }],
-        remotes: ["ubuntu"],
+        remotes: catalogRemotes,
         latest: { ubuntu_lts: imagePresets ? latestLts : "ubuntu:lts" },
         presets: imagePresets ? [...presets].map(([name, label]) => ({
           name, label, resolved_name: name === "ubuntu:lts" ? latestLts : name,
@@ -377,6 +383,8 @@ function startStubApi(port, options = {}) {
       setUpgradeEntries: (entries) => { upgradeEntries = entries; },
       setFirewallStatusFailure: () => { failFirewallStatus = true; },
       setProxies: (devices) => { proxies = devices; },
+      setCatalogError: (message) => { catalogError = message; },
+      setPublicIndex: (index) => { publicIndex = index; },
       setLatestLts: (alias) => { latestLts = alias; },
     }));
     server.on("error", reject);
@@ -934,6 +942,82 @@ test("Settings loads upgrade history, refreshes outcomes, and respects delegated
   }
 });
 
+test("Create wizard treats remote names and errors as text and clears images on access loss", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ catalogRemotes: ["<em>remote</em>"] });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "networkidle0" });
+    await login(page);
+    await page.locator('#fast-actions [data-action-id="create-container"]').click();
+    const refresh = () => page.locator('#wizard [data-wizard-action="refresh-images"]').click();
+    const hint = "#wizard .wizard-hint";
+    await page.waitForFunction(s => document.querySelector(s)?.textContent.includes("<em>remote</em>"), {}, hint);
+    assert.equal(await page.$("#wiz-image-alias"), null);
+    harness.api.setCatalogError("<em>catalog error</em>");
+    await refresh();
+    await page.waitForFunction(s => document.querySelector(s)?.textContent.includes("<em>catalog error</em>"), {}, hint);
+    assert.equal(await page.$(hint + " em"), null);
+    harness.api.setCatalogError(null);
+    harness.api.setPublicIndex(null);
+    await refresh();
+    await page.waitForSelector("#wiz-name", { hidden: true });
+    assert.equal(await page.$eval("#wizard", el => el.textContent), "");
+    assert.deepEqual(await page.evaluate(() => state.images.popular), []);
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("Public image index shows cached fallback, background recovery and access loss", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ imagePresets: true });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "networkidle0" });
+    await login(page);
+    await page.locator('.app-card[data-node-id="containers"] .card-icon-button').click();
+    const health = "#image-catalog [data-public-index]";
+    const refresh = () => page.locator('#image-catalog [data-action-id="image-catalog-refresh"]').click();
+    const expectText = (text) => page.waitForFunction(
+      (selector, expected) => document.querySelector(selector)?.textContent.includes(expected), {}, health, text
+    );
+    await expectText("7 cloud images");
+    await expectText("image-check-123");
+    harness.api.setPublicIndex({ state: "stale", refreshing: true, product_count: 7, age_seconds: 320 });
+    await refresh();
+    await expectText("Refreshing in the background");
+    harness.api.setPublicIndex({ state: "fresh", refreshing: false, product_count: 9, age_seconds: 0 });
+    await expectText("9 cloud images");
+    harness.api.setPublicIndex({ state: "unavailable", product_count: 0, age_seconds: null, error: "private-upstream" });
+    await refresh();
+    await expectText("Unavailable");
+    assert.doesNotMatch(await page.$eval(health, el => el.textContent), /private-upstream/);
+    assert.match(await page.$eval("#image-catalog", el => el.textContent), /Ubuntu LTS/);
+    harness.api.setPublicIndex(null);
+    await refresh();
+    await page.waitForFunction(() => document.querySelector("#image-catalog").textContent.includes("Catalog permission denied"));
+    assert.equal(await page.$(health), null);
+    assert.doesNotMatch(await page.$eval("#image-catalog", el => el.textContent), /Ubuntu LTS/);
+    assert.match(await page.$eval("#image-catalog", el => el.textContent), /image-check-123/);
+    assert.deepEqual(await page.evaluate(() => [state.images.presets, state.images.latest, state.images.remotes]), [null, null, []]);
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
 test("Settings saves, edits, and removes image presets and refreshes remote availability", async (t) => {
   const puppeteer = await loadPuppeteer(t);
   if (!puppeteer) return;
@@ -947,6 +1031,8 @@ test("Settings saves, edits, and removes image presets and refreshes remote avai
     await login(page);
     await page.locator('.app-card[data-node-id="settings"] .card-icon-button').click();
     const section = '[aria-label="Image presets"]';
+    await page.waitForSelector(`${section} [data-public-index]`);
+    assert.match(await page.$eval(`${section} [data-public-index]`, el => el.textContent), /Fresh[\s\S]*7 cloud images[\s\S]*2 min/);
     const save = '#image-preset-form button[type="submit"]';
     const alias = "images:almalinux/10/cloud";
     const edit = `[data-action-id="settings-image-edit"][data-image-name="${alias}"]`;

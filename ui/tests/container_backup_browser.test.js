@@ -148,10 +148,14 @@ async function actionFor(page, actionId, filename) {
   await click(page, button);
 }
 
-async function waitForDownload(directory, filename) {
+async function waitForDownload(directory, filename, expectedBytes) {
   const destination = path.join(directory, filename);
   for (let attempt = 0; attempt < 100; attempt++) {
-    try { return await fs.readFile(destination); } catch (err) {
+    try {
+      // Chromium can create the destination before it finishes writing the archive.
+      const bytes = await fs.readFile(destination);
+      if (bytes.length >= expectedBytes) return bytes;
+    } catch (err) {
       if (err.code !== "ENOENT") throw err;
     }
     await delay(50);
@@ -207,7 +211,7 @@ test("live container backups UI verifies, downloads, queues, and restores throug
   ]);
 
   await click(page, `a[href="/api/backup/download/${original}"]`);
-  assert.deepEqual(await waitForDownload(directory, original), binary);
+  assert.deepEqual(await waitForDownload(directory, original, binary.length), binary);
   await click(page, '.app-home-backups [data-action-id="backup-container"]');
   await waitForText(page, "[data-backup-notice]", "fixture-export-receipt");
   assert.equal(await page.$eval(".app-home-backups", (el, name) => el.textContent.includes(name), queued), false);

@@ -10,6 +10,7 @@ from pydantic import BaseModel, SecretStr
 from fortress import containers as container_ops
 from fortress.auth import require_permission
 from fortress.firewall import apply_firewall_rule
+from fortress.image_index import CatalogLookup
 from fortress.storage import json_store_lock, load_json, update_json
 
 AuthorizeFn = Callable[..., Dict[str, Any]]
@@ -229,12 +230,12 @@ def build_container_router(
         latest_label = f"Ubuntu {latest.split(':', 1)[1]} LTS" if latest and ":" in latest else "Ubuntu LTS pinned"
         return [
             {"name": "ubuntu:lts", "label": "Ubuntu (latest LTS)"},
-            {"name": latest or "ubuntu:22.04", "label": latest_label},
-            {"name": "debian:12", "label": "Debian 12 (stable)"},
+            {"name": latest or f"ubuntu:{container_ops.LATEST_UBUNTU_LTS}", "label": latest_label},
+            {"name": f"debian:{container_ops.DEBIAN_STABLE_VERSION}", "label": "Debian (stable)"},
             {"name": "images:almalinux/9/cloud", "label": "AlmaLinux 9 (cloud)"},
         ]
 
-    def _list_custom_popular_entries() -> List[Dict[str, str]]:
+    def _list_custom_popular_entries(catalog: CatalogLookup) -> List[Dict[str, str]]:
         store = _load_image_store()
         popular = _extract_popular_store_entries(store)
         seen = set()
@@ -249,7 +250,7 @@ def build_container_router(
             label = _normalize_popular_name(item.get("label")) if isinstance(item, dict) else ""
             resolved = normalized
             try:
-                resolved = container_ops.resolve_image_alias(normalized)
+                resolved = container_ops.resolve_image_alias(normalized, catalog)
             except Exception:
                 resolved = normalized
             payload = {"name": normalized, "label": label or normalized, "source": "custom"}
@@ -258,9 +259,9 @@ def build_container_router(
             entries.append(payload)
         return entries
 
-    def _list_popular_entries(custom: List[Dict[str, str]], latest_lts: Optional[str]) -> List[Dict[str, Any]]:
+    def _list_popular_entries(catalog: CatalogLookup, custom: List[Dict[str, str]], latest_lts: Optional[str]) -> List[Dict[str, Any]]:
         try:
-            discovered = container_ops.discover_popular_images()
+            discovered = container_ops.discover_popular_images(catalog)
         except Exception:
             logger.exception("Failed to discover popular images from LXD; falling back to saved presets/defaults")
             discovered = []
@@ -273,7 +274,7 @@ def build_container_router(
             name = str(entry.get("name") or "").strip()
             if not name:
                 return
-            resolved = str(entry.get("resolved_name") or name).strip()
+            resolved = str(entry.get("resolved_name") or "").strip() or name
             key = resolved.lower()
             if key in seen:
                 return
@@ -282,8 +283,7 @@ def build_container_router(
             payload["name"] = name
             payload["label"] = str(entry.get("label") or name).strip() or name
             payload["source"] = str(entry.get("source") or source)
-            if resolved:
-                payload["resolved_name"] = resolved
+            payload["resolved_name"] = resolved
             entries.append(payload)
 
         for item in custom:
@@ -297,8 +297,7 @@ def build_container_router(
 
     def _inspect_entry(entry: Dict[str, Any], remotes: Optional[List[str]] = None) -> Dict[str, Any]:
         name = str(entry.get("name") or "").strip()
-        resolved_hint = str(entry.get("resolved_name") or "").strip()
-        resolved = resolved_hint or container_ops.resolve_image_alias(name)
+        resolved = entry["resolved_name"]
         remote, alias = container_ops.parse_image_alias(resolved)
         payload: Dict[str, Any] = {
             "name": name,
@@ -352,8 +351,9 @@ def build_container_router(
         auth_context = authorize("container_create", "manage_containers", x_api_key, x_user_token)
         remotes = sorted(container_ops.list_lxd_remotes())
         latest_lts = container_ops.find_latest_ubuntu_lts_alias()
-        custom = _list_custom_popular_entries()
-        entries = _list_popular_entries(custom, latest_lts)
+        catalog = CatalogLookup(container_ops.PUBLIC_IMAGE_INDEX)
+        custom = _list_custom_popular_entries(catalog)
+        entries = _list_popular_entries(catalog, custom, latest_lts)
         inspected = [_inspect_entry(entry, remotes=remotes) for entry in entries]
         by_resolved_name = {item["resolved_name"].lower(): item for item in inspected}
         presets = []
@@ -363,9 +363,11 @@ def build_container_router(
             presets.append({
                 **entry, "resolved_name": status["resolved_name"], "available": status["available"], "remote": status["remote"],
             })
-        audit_api("container_images_list", details={"count": len(inspected)})
+        index = catalog.health()
+        audit_api("container_images_list", details={"count": len(inspected), "public_index": index["state"]})
         return {
             "images": inspected,
+            "public_index": index,
             "presets": presets,
             "can_manage_presets": not auth_context.get("allowed_containers"),
             "latest": {"ubuntu_lts": latest_lts},

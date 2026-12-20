@@ -1094,6 +1094,27 @@ body {
   color: #3d4a30;
 }
 
+.catalog-health {
+  display: grid;
+  gap: 5px;
+  padding: 9px 12px;
+  background: rgba(255, 255, 255, 0.52);
+  border: 1px solid rgba(33, 46, 30, 0.18);
+  border-radius: 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.catalog-health .card-meta {
+  margin: 0;
+  flex-wrap: wrap;
+}
+
+.catalog-health summary {
+  cursor: pointer;
+}
+
 .catalog-controls {
   display: flex;
   align-items: center;

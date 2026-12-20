@@ -334,7 +334,11 @@ paths:
     get:
       summary: List live popular images from LXD remotes/public catalog plus saved presets
       tags: [Containers]
-      description: Requires `manage_containers`. Saved presets are returned separately from the deduplicated catalog.
+      description: |
+        Requires `manage_containers`. Saved presets are returned separately from the deduplicated catalog.
+        The public index suggests cloud aliases. Availability requires confirmation by LXD.
+        Lookups after expiry start a background refresh and can reuse data for up to 15 extra minutes.
+        Failed downloads can retry on demand after 30 seconds.
       responses:
         "200":
           description: Image preset inventory
@@ -3644,7 +3648,30 @@ components:
           type: string
     ContainerImagePresetList:
       type: object
+      required: [public_index]
       properties:
+        public_index:
+          type: object
+          description: Snapshot of the API worker's public simplestream cache at lookup time.
+          required: [state, refreshing, age_seconds, product_count]
+          additionalProperties: false
+          properties:
+            state:
+              type: string
+              enum: [unused, fresh, stale, refreshing, unavailable]
+              description: Refreshing indicates an active download without usable data. Stale data can also be refreshing.
+            refreshing:
+              type: boolean
+            age_seconds:
+              type: integer
+              minimum: 0
+              nullable: true
+              description: Time since the last successful download, null if none has succeeded.
+            product_count:
+              type: integer
+              minimum: 0
+              maximum: 10000
+              description: Unique compatible cloud products in the usable snapshot, zero without one.
         images:
           type: array
           items:

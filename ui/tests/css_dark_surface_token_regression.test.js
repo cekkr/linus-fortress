@@ -113,6 +113,7 @@ function startFortressStubApi(port) {
   ];
 
   const imagesPayload = {
+    can_manage_presets: true,
     images: [
       {
         name: "ubuntu:lts",

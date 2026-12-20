@@ -92,7 +92,9 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Add drag/drop (and ↑/↓ button) ordering for the fast-actions menu in Settings.
 - Done: Save, switch, and remove named fast-action profiles in Settings. Preserve the legacy selection and order as the default profile.
 - Done: Rerun the dry-run preflight when resuming System Upgrade past Scope. Restore saved Execute progress at Backups with fresh confirmation, and allow a retry from Scope after preflight failure.
-- Next: Add a background cache refresh + health indicator for public LXD simplestream lookups and keep Ubuntu/Debian version-to-codename mappings current as new releases ship.
+- Done: Refresh the public LXD simplestream cache in the background on demand. Show health, age, product count and request ID in Containers and Settings. Resolve Ubuntu 26.04 LTS and Debian 13 stable, require exact LXD cloud aliases and clear catalog data on access loss.
+- Done: Validate on a fresh AlmaLinux 10.2 x86_64 QEMU installation with SELinux enforcing. Fetch the live HTTPS index and use controlled index responses and an LXD command fixture to check redirect rejection, cached fallback, recovery, scoped access and SQLite request IDs in desktop and phone Chromium.
+- Next: Review the alias maps when Ubuntu publishes a new LTS or Debian promotes a new stable release. Keep testing releases out of automatic stable selection.
 - Done: Rework app navigation cards into an app-store model where icon click opens directly and title/description toggles an animated more-info panel with deep actions + Open CTA.
 - Done: Align app deck UX closer to legacy Lizard: fixed-height rectangular app buttons, row-level dark-fiber more-info expansion, and active-button bottom-extension animation without resizing sibling cards.
 - Done: Add stage-level app-home fallbacks for leaf/fullscreen app views so opening main apps without child cards never renders a blank stage.

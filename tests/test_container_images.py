@@ -50,8 +50,11 @@ class ContainerImageRemoteTests(unittest.TestCase):
             if cmd[:3] == ["lxc", "image", "list"]:
                 self.assertEqual(cmd[3], "images:")
                 self.assertEqual(cmd[4], "almalinux/9/cloud")
+                self.assertGreater(int(cmd[cmd.index("--limit") + 1]), 1)
                 return json.dumps(
                     [
+                        {"aliases": [{"name": "almalinux/9/cloud-extra"}]},
+                        {"aliases": {"almalinux/9/cloud": "invalid metadata"}},
                         {
                             "architecture": "x86_64",
                             "type": "container",
@@ -317,7 +320,7 @@ class PopularImageEndpointTests(unittest.TestCase):
             mock.patch.object(container_api.container_ops, "discover_popular_images", return_value=[]),
             mock.patch.object(container_api.container_ops, "list_lxd_remotes", return_value=set()),
             mock.patch.object(container_api.container_ops, "find_latest_ubuntu_lts_alias", return_value=None),
-            mock.patch.object(container_api.container_ops, "resolve_image_alias", side_effect=lambda value: value),
+            mock.patch.object(container_api.container_ops, "resolve_image_alias", side_effect=lambda value, catalog: value),
             mock.patch.object(container_api.container_ops, "ensure_image_available", return_value=sample_meta),
         ):
             payload = endpoint()
@@ -378,7 +381,7 @@ class PopularImageEndpointTests(unittest.TestCase):
             mock.patch.object(container_api.container_ops, "discover_popular_images", side_effect=RuntimeError("boom")),
             mock.patch.object(container_api.container_ops, "list_lxd_remotes", return_value={"images"}),
             mock.patch.object(container_api.container_ops, "find_latest_ubuntu_lts_alias", return_value="ubuntu:24.04"),
-            mock.patch.object(container_api.container_ops, "resolve_image_alias", side_effect=lambda value: value),
+            mock.patch.object(container_api.container_ops, "resolve_image_alias", side_effect=lambda value, catalog: value),
             mock.patch.object(container_api.container_ops, "ensure_image_available", return_value=sample_meta),
         ):
             payload = endpoint()

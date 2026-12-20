@@ -6,13 +6,12 @@ import re
 import shlex
 import shutil
 import subprocess
-import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
-import requests
 from fastapi import HTTPException
 
+from fortress.image_index import CatalogLookup, PublicImageIndex
 from fortress.system import run_command
 
 SERVICE_DEFAULT_PORTS = {"ssh": 22, "ftp": 21}
@@ -25,23 +24,9 @@ SENSITIVE_KEYWORDS = {"password", "passwd", "secret", "token", "key", "chpasswd"
 MAX_PORT = 65535
 MIN_PORT = 1
 MAX_PROXY_DEVICES_PER_REQUEST = 50
-UBUNTU_LTS_PATTERN = re.compile(r"^(?P<year>\d{2})\.04$")
-DEBIAN_VERSION_PATTERN = re.compile(r"^(?P<version>\d+)$")
-PUBLIC_IMAGE_PRODUCT_PATTERN = re.compile(r"^(?P<distro>[^:]+):(?P<release>[^:]+):(?P<arch>[^:]+):(?P<variant>[^:]+)$")
-PUBLIC_IMAGE_INDEX_URL = os.environ.get("FORTRESS_PUBLIC_IMAGE_INDEX_URL", "https://images.linuxcontainers.org/streams/v1/index.json")
-PUBLIC_IMAGE_ARCHES = {"amd64", "x86_64"}
+PUBLIC_IMAGE_INDEX = PublicImageIndex()
 MISSING_ROOT_DEVICE_MARKERS = ("failed getting root disk", "no root device could be found")
 PROFILE_ROOT_MODIFY_MARKERS = ("from profile", "cannot be modified", "root")
-
-try:
-    PUBLIC_IMAGE_INDEX_TIMEOUT_SECONDS = float(os.environ.get("FORTRESS_PUBLIC_IMAGE_INDEX_TIMEOUT_SECONDS", "4"))
-except ValueError:
-    PUBLIC_IMAGE_INDEX_TIMEOUT_SECONDS = 4.0
-
-try:
-    PUBLIC_IMAGE_INDEX_CACHE_SECONDS = int(os.environ.get("FORTRESS_PUBLIC_IMAGE_INDEX_CACHE_SECONDS", "300"))
-except ValueError:
-    PUBLIC_IMAGE_INDEX_CACHE_SECONDS = 300
 
 UBUNTU_VERSION_TO_CODENAME = {
     "16.04": "xenial",
@@ -49,15 +34,10 @@ UBUNTU_VERSION_TO_CODENAME = {
     "20.04": "focal",
     "22.04": "jammy",
     "24.04": "noble",
+    "26.04": "resolute",
 }
 UBUNTU_CODENAME_TO_VERSION = {codename: version for version, codename in UBUNTU_VERSION_TO_CODENAME.items()}
-UBUNTU_LTS_CODENAME_ORDER = {
-    codename: index
-    for index, codename in enumerate(
-        ["xenial", "bionic", "focal", "jammy", "noble"],
-        start=1,
-    )
-}
+LATEST_UBUNTU_LTS = max(UBUNTU_VERSION_TO_CODENAME)
 
 DEBIAN_VERSION_TO_CODENAME = {
     "10": "buster",
@@ -67,18 +47,11 @@ DEBIAN_VERSION_TO_CODENAME = {
     "14": "forky",
 }
 DEBIAN_CODENAME_TO_VERSION = {codename: version for version, codename in DEBIAN_VERSION_TO_CODENAME.items()}
-DEBIAN_STABLE_ORDER = {
-    codename: index
-    for index, codename in enumerate(
-        ["buster", "bullseye", "bookworm", "trixie", "forky"],
-        start=1,
-    )
-}
-DEBIAN_UNSTABLE_RELEASES = {"sid", "unstable", "testing", "experimental"}
+# Testing releases can be requested explicitly, but never promoted to stable.
+DEBIAN_STABLE_VERSION = "13"
 
 AuditCallback = Callable[[str, str, Optional[str], Optional[Dict[str, Any]], str], None]
 _AUDIT_CALLBACK: Optional[AuditCallback] = None
-_PUBLIC_IMAGE_INDEX_CACHE: Dict[str, Any] = {"expires_at": 0.0, "products": []}
 
 
 def configure_audit(callback: Optional[AuditCallback]) -> None:
@@ -927,6 +900,8 @@ def list_remote_images(remote: str, limit: int = 250) -> List[Dict[str, Any]]:
 
 def _image_aliases(image: Dict[str, Any]) -> List[str]:
     aliases = image.get("aliases") or []
+    if not isinstance(aliases, list):
+        return []
     names: List[str] = []
     for alias in aliases:
         if isinstance(alias, dict):
@@ -950,13 +925,9 @@ def _build_remote_alias_index(remote: str, limit: int = 250) -> Dict[str, Dict[s
 
 
 def _version_key(value: str) -> Tuple[int, ...]:
-    chunks = [chunk.strip() for chunk in value.split(".") if chunk.strip()]
-    numbers: List[int] = []
-    for chunk in chunks:
-        if not chunk.isdigit():
-            return ()
-        numbers.append(int(chunk))
-    return tuple(numbers)
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
+        return ()
+    return tuple(int(chunk) for chunk in value.split("."))
 
 
 def _image_metadata_summary(meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -1004,48 +975,6 @@ def _latest_alias_for_pattern(
     return alias, version, meta
 
 
-def _public_image_products() -> List[str]:
-    now = time.time()
-    cached_expiry = float(_PUBLIC_IMAGE_INDEX_CACHE.get("expires_at") or 0.0)
-    cached_products = _PUBLIC_IMAGE_INDEX_CACHE.get("products")
-    if cached_expiry > now and isinstance(cached_products, list):
-        return [item for item in cached_products if isinstance(item, str)]
-    try:
-        response = requests.get(PUBLIC_IMAGE_INDEX_URL, timeout=max(PUBLIC_IMAGE_INDEX_TIMEOUT_SECONDS, 1.0))
-        response.raise_for_status()
-        payload = response.json()
-    except Exception:
-        logging.exception("Failed to fetch LXD public image index from %s", PUBLIC_IMAGE_INDEX_URL)
-        _PUBLIC_IMAGE_INDEX_CACHE["products"] = []
-        _PUBLIC_IMAGE_INDEX_CACHE["expires_at"] = now + max(PUBLIC_IMAGE_INDEX_CACHE_SECONDS, 30)
-        return []
-    index = payload.get("index") if isinstance(payload, dict) else {}
-    images = index.get("images") if isinstance(index, dict) else {}
-    products = images.get("products") if isinstance(images, dict) else []
-    if not isinstance(products, list):
-        products = []
-    normalized = [item.strip() for item in products if isinstance(item, str) and item.strip()]
-    _PUBLIC_IMAGE_INDEX_CACHE["products"] = normalized
-    _PUBLIC_IMAGE_INDEX_CACHE["expires_at"] = now + max(PUBLIC_IMAGE_INDEX_CACHE_SECONDS, 30)
-    return list(normalized)
-
-
-def _public_cloud_releases_by_distro() -> Dict[str, Set[str]]:
-    releases: Dict[str, Set[str]] = {}
-    for product in _public_image_products():
-        match = PUBLIC_IMAGE_PRODUCT_PATTERN.match(product)
-        if not match:
-            continue
-        distro = match.group("distro").strip().lower()
-        release = match.group("release").strip()
-        arch = match.group("arch").strip().lower()
-        variant = match.group("variant").strip().lower()
-        if variant != "cloud" or arch not in PUBLIC_IMAGE_ARCHES:
-            continue
-        releases.setdefault(distro, set()).add(release)
-    return releases
-
-
 def _public_cloud_alias_for_release(cloud_releases: Dict[str, Set[str]], distro: str, release: str) -> Optional[str]:
     wanted_distro = distro.strip().lower()
     wanted_release = release.strip().lower()
@@ -1069,73 +998,36 @@ def _latest_release_by_version(releases: Set[str]) -> Optional[str]:
 
 
 def _latest_ubuntu_lts_release_from_public(releases: Set[str]) -> Optional[str]:
-    known_candidates: List[Tuple[int, str]] = []
-    for release in releases:
-        rank = UBUNTU_LTS_CODENAME_ORDER.get(release.strip().lower())
-        if rank is not None:
-            known_candidates.append((rank, release))
-    if known_candidates:
-        known_candidates.sort(key=lambda item: item[0])
-        _rank, value = known_candidates[-1]
-        return value
-    numeric_candidates: List[Tuple[Tuple[int, ...], str]] = []
-    for release in releases:
-        normalized = release.strip()
-        if not UBUNTU_LTS_PATTERN.match(normalized):
-            continue
-        key = _version_key(normalized)
-        if key:
-            numeric_candidates.append((key, normalized))
-    if not numeric_candidates:
-        return None
-    numeric_candidates.sort(key=lambda item: item[0])
-    _key, value = numeric_candidates[-1]
-    return value
+    for version, codename in reversed(UBUNTU_VERSION_TO_CODENAME.items()):
+        if codename in releases:
+            return codename
+        if version in releases:
+            return version
+    return None
 
 
 def _latest_debian_stable_release_from_public(releases: Set[str]) -> Optional[str]:
-    known_candidates: List[Tuple[int, str]] = []
-    for release in releases:
-        rank = DEBIAN_STABLE_ORDER.get(release.strip().lower())
-        if rank is not None:
-            known_candidates.append((rank, release))
-    if known_candidates:
-        known_candidates.sort(key=lambda item: item[0])
-        _rank, value = known_candidates[-1]
-        return value
-    numeric_candidates: List[Tuple[Tuple[int, ...], str]] = []
-    for release in releases:
-        normalized = release.strip().lower()
-        if normalized in DEBIAN_UNSTABLE_RELEASES:
-            continue
-        key = _version_key(normalized)
-        if key:
-            numeric_candidates.append((key, release))
-    if numeric_candidates:
-        numeric_candidates.sort(key=lambda item: item[0])
-        _key, value = numeric_candidates[-1]
-        return value
-    named_candidates = [release for release in releases if release.strip().lower() not in DEBIAN_UNSTABLE_RELEASES]
-    if not named_candidates:
-        return None
-    return sorted(named_candidates)[-1]
+    codename = DEBIAN_VERSION_TO_CODENAME[DEBIAN_STABLE_VERSION]
+    if codename in releases:
+        return codename
+    return DEBIAN_STABLE_VERSION if DEBIAN_STABLE_VERSION in releases else None
 
 
-def resolve_alias_via_public_catalog(alias: str) -> Optional[str]:
+def resolve_alias_via_public_catalog(alias: str, catalog: Optional[CatalogLookup] = None) -> Optional[str]:
     normalized = alias.strip()
     if not normalized:
         return None
-    cloud_releases = _public_cloud_releases_by_distro()
-    if not cloud_releases:
-        return None
     remote, image_alias = parse_image_alias(normalized)
+    if remote.lower() not in ("ubuntu", "debian", "images"):
+        return None
+    cloud_releases = (catalog or CatalogLookup(PUBLIC_IMAGE_INDEX)).releases()
     remote = remote.strip().lower()
     image_alias = image_alias.strip()
     normalized_input = normalized.lower()
 
     if remote == "images":
         parts = image_alias.split("/")
-        if len(parts) >= 3:
+        if len(parts) == 3:
             distro, release, variant = parts[0].lower(), parts[1], parts[2].lower()
             if variant == "cloud":
                 return _public_cloud_alias_for_release(cloud_releases, distro, release)
@@ -1149,7 +1041,8 @@ def resolve_alias_via_public_catalog(alias: str) -> Optional[str]:
 
     if remote == "ubuntu":
         mapped_release = UBUNTU_VERSION_TO_CODENAME.get(image_alias.lower(), image_alias.lower())
-        return _public_cloud_alias_for_release(cloud_releases, "ubuntu", mapped_release)
+        return (_public_cloud_alias_for_release(cloud_releases, "ubuntu", mapped_release)
+                or _public_cloud_alias_for_release(cloud_releases, "ubuntu", image_alias))
 
     if remote == "debian":
         normalized_debian = image_alias.lower()
@@ -1159,13 +1052,14 @@ def resolve_alias_via_public_catalog(alias: str) -> Optional[str]:
                 return _public_cloud_alias_for_release(cloud_releases, "debian", latest_stable)
             return None
         mapped_release = DEBIAN_VERSION_TO_CODENAME.get(normalized_debian, normalized_debian)
-        return _public_cloud_alias_for_release(cloud_releases, "debian", mapped_release)
+        return (_public_cloud_alias_for_release(cloud_releases, "debian", mapped_release)
+                or _public_cloud_alias_for_release(cloud_releases, "debian", image_alias))
 
     return None
 
 
-def discover_popular_images_from_public_catalog(images_remote_configured: bool = False) -> List[Dict[str, Any]]:
-    cloud_releases = _public_cloud_releases_by_distro()
+def discover_popular_images_from_public_catalog(catalog: Optional[CatalogLookup] = None) -> List[Dict[str, Any]]:
+    cloud_releases = (catalog or CatalogLookup(PUBLIC_IMAGE_INDEX)).releases()
     if not cloud_releases:
         return []
 
@@ -1180,7 +1074,7 @@ def discover_popular_images_from_public_catalog(images_remote_configured: bool =
                 "label": label,
                 "remote": remote,
                 "alias": alias,
-                "available": images_remote_configured,
+                "available": False,  # The configured remote must confirm this candidate.
                 "source": "lxd-repo",
                 "architecture": "amd64",
                 "type": "container",
@@ -1244,7 +1138,7 @@ def _needs_public_catalog_fallback(discovered: List[Dict[str, Any]]) -> bool:
     )
 
 
-def discover_popular_images() -> List[Dict[str, Any]]:
+def discover_popular_images(catalog: Optional[CatalogLookup] = None) -> List[Dict[str, Any]]:
     """Discover currently available and commonly used images directly from LXD remotes."""
     remotes = list_lxd_remotes()
     discovered: List[Dict[str, Any]] = []
@@ -1286,17 +1180,11 @@ def discover_popular_images() -> List[Dict[str, Any]]:
 
     if "debian" in remotes:
         debian_alias_index = _build_remote_alias_index("debian", limit=260)
-        latest_debian = _latest_alias_for_pattern(debian_alias_index, DEBIAN_VERSION_PATTERN)
-        if latest_debian:
-            alias, version, meta = latest_debian
-            register(
-                _build_discovered_image(
-                    f"debian:{alias}",
-                    f"debian:{alias}",
-                    f"Debian {version} (stable)",
-                    meta,
-                )
-            )
+        if DEBIAN_STABLE_VERSION in debian_alias_index:
+            alias = f"debian:{DEBIAN_STABLE_VERSION}"
+            register(_build_discovered_image(
+                alias, alias, f"Debian {DEBIAN_STABLE_VERSION} (stable)", debian_alias_index[DEBIAN_STABLE_VERSION],
+            ))
 
     if "images" in remotes:
         images_alias_index = _build_remote_alias_index("images", limit=450)
@@ -1321,7 +1209,7 @@ def discover_popular_images() -> List[Dict[str, Any]]:
             )
 
     if _needs_public_catalog_fallback(discovered):
-        for entry in discover_popular_images_from_public_catalog(images_remote_configured=("images" in remotes)):
+        for entry in discover_popular_images_from_public_catalog(catalog):
             register(entry)
 
     return discovered
@@ -1346,8 +1234,9 @@ def ensure_image_available(alias: str) -> Dict[str, Any]:
         lookup_args = ["lxc", "image", "list", f"{remote}:", image_alias]
     else:
         lookup_args = ["lxc", "image", "list", alias]
+    cloud = remote == "images" and image_alias.endswith("/cloud")
     try:
-        images = _run_lxc_image_list_json(lookup_args, limit=1)
+        images = _run_lxc_image_list_json(lookup_args, limit=50 if cloud else 1)
     except HTTPException as exc:
         detail = str(exc.detail)
         logging.error("Image lookup failed for %s: %s", alias, detail)
@@ -1369,10 +1258,16 @@ def ensure_image_available(alias: str) -> Dict[str, Any]:
         ) from exc
     if not isinstance(images, list) or not images:
         raise HTTPException(status_code=400, detail=f"Image '{alias}' was not found on remote '{remote or 'local'}'.")
-    first = images[0]
-    if not isinstance(first, dict):
+    # LXD list filters can return a partial match. Never promote that to a
+    # verified public cloud image or launch it under the requested name.
+    if cloud:
+        for image in images:
+            if isinstance(image, dict) and image_alias in _image_aliases(image):
+                return image
+        raise HTTPException(400, "The configured remote did not confirm the requested cloud alias")
+    if not isinstance(images[0], dict):
         raise HTTPException(status_code=500, detail=f"Image lookup returned invalid metadata for '{alias}'.")
-    return first
+    return images[0]
 
 
 def find_latest_ubuntu_lts_alias() -> Optional[str]:
@@ -1407,8 +1302,7 @@ def find_latest_ubuntu_lts_alias() -> Optional[str]:
             name = alias.get("name") if isinstance(alias, dict) else alias
             if not isinstance(name, str):
                 continue
-            match = UBUNTU_LTS_PATTERN.match(name.strip())
-            if match:
+            if name.strip() in UBUNTU_VERSION_TO_CODENAME:
                 aliases.add(name.strip())
     if not aliases:
         return None
@@ -1419,7 +1313,7 @@ def find_latest_ubuntu_lts_alias() -> Optional[str]:
     return f"ubuntu:{latest}"
 
 
-def resolve_image_alias(distro: str) -> str:
+def resolve_image_alias(distro: str, catalog: Optional[CatalogLookup] = None) -> str:
     """Resolve pseudo aliases like ubuntu:lts to a concrete image alias."""
     normalized = distro.strip()
     lowered = normalized.lower()
@@ -1427,9 +1321,9 @@ def resolve_image_alias(distro: str) -> str:
         latest = find_latest_ubuntu_lts_alias()
         if latest:
             return latest
-        from_public = resolve_alias_via_public_catalog(normalized)
-        return from_public or "ubuntu:22.04"
-    from_public = resolve_alias_via_public_catalog(normalized)
+        from_public = resolve_alias_via_public_catalog(normalized, catalog)
+        return from_public or f"ubuntu:{LATEST_UBUNTU_LTS}"
+    from_public = resolve_alias_via_public_catalog(normalized, catalog)
     if from_public:
         return from_public
     return normalized

@@ -94,6 +94,9 @@ const state = {
   probeInFlight: false,
   images: {
     popular: [],
+    publicIndex: null,
+    requestId: null,
+    refreshCheck: null,
     presets: null,
     canManagePresets: false,
     presetEditor: { name: "", label: "", busy: false, message: "", error: false },
@@ -479,7 +482,7 @@ const ACCOUNT_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\$?$/;
 
 const CREATE_WIZARD_FALLBACK_IMAGES = [
   { name: "ubuntu:lts", resolved_name: "ubuntu:lts", label: "Ubuntu (latest LTS)", available: true },
-  { name: "debian:12", resolved_name: "debian:12", label: "Debian 12", available: true },
+  { name: "debian:13", resolved_name: "debian:13", label: "Debian 13", available: true },
   {
     name: "images:almalinux/9/cloud",
     resolved_name: "images:almalinux/9/cloud",
@@ -2759,6 +2762,35 @@ function renderUpgradeHistory() {
   </section>`;
 }
 
+function renderPublicImageIndex() {
+  const { publicIndex: index, requestId } = state.images;
+  if (!index) return "";
+  const states = {
+    fresh: ["Fresh", "running", ""],
+    stale: ["Cached", "danger", index.refreshing
+      ? "Refreshing in the background. Showing the last good index."
+      : "The index is out of date. LXD still checks each suggested alias."],
+    refreshing: ["Refreshing", "", "Waiting for the public image index. Local remotes are still checked."],
+    unavailable: ["Unavailable", "danger", "Check the index URL and network on the API host. Local remotes are still checked."],
+    unused: ["Not needed", "", "No public lookup has run on this API worker."],
+  };
+  if (!Object.hasOwn(states, index.state)) return "";
+  const [label, tone, explanation] = states[index.state];
+  const count = Number.isSafeInteger(index.product_count) && index.product_count > 0 ? index.product_count : 0;
+  const age = Number.isSafeInteger(index.age_seconds) && index.age_seconds >= 0 ? index.age_seconds : null;
+  const ageLabel = age === null ? "" : age < 60 ? "under 1 min" : `${Math.floor(age / 60)} min`;
+  return `<div class="catalog-health" data-public-index>
+    <div class="card-meta" role="status">
+      <strong>Public index</strong>
+      <span class="pill ${tone}">${label}</span>
+      ${count ? `<span>${count} cloud image${count === 1 ? "" : "s"}</span>` : ""}
+      ${ageLabel ? `<span>Age at check · ${ageLabel}</span>` : ""}
+    </div>
+    ${explanation ? `<div>${explanation}</div>` : ""}
+    ${requestId ? `<details><summary>Request ID</summary><code>${escapeHtml(requestId)}</code></details>` : ""}
+  </div>`;
+}
+
 function renderImagePresetSettings() {
   const { presets, presetEditor: editor, canManagePresets, loading, latest, error } = state.images;
   if (!presets) return "";
@@ -2787,6 +2819,7 @@ function renderImagePresetSettings() {
         ${latest?.ubuntu_lts ? `<span class="pill">Latest Ubuntu LTS ${escapeHtml(latest.ubuntu_lts)}</span>` : ""}
       </div>
       ${error ? `<div class="event-item error" role="alert">${escapeHtml(error)}</div>` : ""}
+      ${renderPublicImageIndex()}
       ${editor.message ? `<div class="event-item${editor.error ? " error" : ""}" role="${editor.error ? "alert" : "status"}">${escapeHtml(editor.message)}</div>` : ""}
       ${canManagePresets ? `<form id="image-preset-form" class="event-item settings-fast-profile">
         <label for="settings-image-alias">LXD image alias</label>
@@ -3333,10 +3366,11 @@ function renderImageCatalog() {
     <div class="catalog-head">
       <div>
         <div class="catalog-title">Live Image Catalog</div>
-        <div class="catalog-sub">Directly discovered from configured LXD remotes (startup preload + 10 minute refresh).</div>
+        <div class="catalog-sub">LXD checks configured remotes at sign-in and every 10 minutes.</div>
       </div>
       <button class="action ghost mini" data-action-id="image-catalog-refresh">Refresh</button>
     </div>
+    ${renderPublicImageIndex()}
     <div class="catalog-controls">
       <div class="catalog-remotes">${remoteButtons}</div>
       <label class="catalog-toggle" for="image-hide-unavailable">
@@ -4968,6 +5002,11 @@ function renderWizard() {
   if (wizard.mode === "create-container") {
     steps = ["Identity", "Resources", "Confirm"];
     if (wizard.step === 0) {
+      const remoteHint = state.images.loading
+        ? "Checking LXD images..."
+        : state.images.error
+        ? `<span class="pill danger">${escapeHtml(state.images.error)}</span>`
+        : `Remotes: ${escapeHtml(state.images.remotes.join(", ") || "unknown")}`;
       const optionsSource = createWizardImageOptions();
       const selectedOption = findImageOption(wizard.form.distro, optionsSource);
       const distroOptions = optionsSource
@@ -4987,7 +5026,7 @@ function renderWizard() {
       const presetsList = optionsSource
         .map((item) => {
           const source = String(item.source || "");
-          const removable = source === "custom";
+          const removable = state.images.canManagePresets && source === "custom";
           const availability = item.available === false ? `<span class="pill danger">unavailable</span>` : "";
           const sourcePill = source ? `<span class="pill">${escapeHtml(source)}</span>` : "";
           const removeButton = removable
@@ -5044,24 +5083,22 @@ function renderWizard() {
             ${distroOptions}
           </select>
           <div class="wizard-hint">
-            <span>
-              ${state.images.loading ? "Checking LXD images..." : state.images.error ? `<span class="pill danger">${state.images.error}</span>` : `Remotes: ${state.images.remotes && state.images.remotes.length ? state.images.remotes.join(", ") : "unknown"}`}
-            </span>
+            <span>${remoteHint}</span>
             <button class="action ghost mini" data-wizard-action="refresh-images" type="button">Refresh</button>
           </div>
         </div>
         ${selectedImageMarkup}
         <div class="wizard-field">
-          <label>Add image preset</label>
+          ${state.images.canManagePresets ? `<label for="wiz-image-alias">Add image preset</label>
           <div class="wizard-inline">
             <input id="wiz-image-alias" name="alias" data-wizard-group="imagePreset" value="${escapeHtml(wizard.imagePreset.alias)}" placeholder="images:almalinux/9/cloud" />
             <input id="wiz-image-label" name="label" data-wizard-group="imagePreset" value="${escapeHtml(wizard.imagePreset.label)}" placeholder="Label (optional)" />
             <button class="action ghost" data-wizard-action="add-image" type="button">Add</button>
-          </div>
+          </div>` : ""}
           ${
             presetsList
               ? `<div class="wizard-tags">${presetsList}</div>`
-              : `<div class="wizard-hint">No presets yet. Add one or refresh.</div>`
+              : `<div class="wizard-hint">No presets yet. Refresh to check again.</div>`
           }
         </div>
       `;
@@ -8479,12 +8516,28 @@ async function autoProbeContainers() {
   await loadGraph({ skipProbe: true });
 }
 
-function clearImagePresetState() {
+function clearImagePresetState(error = null) {
+  window.clearTimeout(state.images.refreshCheck);
+  state.images.refreshCheck = null;
+  state.images.popular = [];
+  state.images.publicIndex = null;
+  state.images.requestId = null;
+  state.images.remotes = [];
+  state.images.remoteFilter = "all";
+  state.images.latest = null;
+  state.images.error = error;
+  state.images.refreshedAt = null;
   state.images.presets = null;
   state.images.canManagePresets = false;
   state.images.presetEditor = { name: "", label: "", busy: false, message: "", error: false };
   state.images.request = null;
   state.images.loading = false;
+  if (state.wizard.mode === "create-container") {
+    closeWizardState();
+    resetCreateWizard();
+    renderWizard();
+  }
+  renderImageCatalog();
   if (state.selectedId === "settings") refreshSelectedLeafHome();
 }
 
@@ -8511,7 +8564,9 @@ async function saveImagePreset(name, label, remove = false) {
 
 async function loadPopularImages(options = {}) {
   const background = Boolean(options.background);
-  if (background && state.images.loading) return;
+  if (background && state.images.request) return;
+  window.clearTimeout(state.images.refreshCheck);
+  state.images.refreshCheck = null;
   const request = {};
   state.images.request = request;
   if (!background) {
@@ -8522,9 +8577,19 @@ async function loadPopularImages(options = {}) {
   }
   try {
     const payload = await apiRequest("/api/containers/images/popular", {
+      withRequestId: true,
       suppressAuthOverlay: options.suppressAuthOverlay === true,
     });
     if (state.images.request !== request) return;
+    state.images.publicIndex = payload.public_index || null;
+    state.images.requestId = payload.requestId;
+    if (payload.public_index?.refreshing === true && !options.followUp) {
+      state.images.refreshCheck = window.setTimeout(() => {
+        if (state.auth.active && !state.wizard.active) {
+          loadPopularImages({ background: true, suppressAuthOverlay: true, followUp: true }).catch(() => {});
+        }
+      }, 5000);
+    }
     state.images.popular = Array.isArray(payload.images) ? payload.images : [];
     state.images.presets = Array.isArray(payload.presets) ? payload.presets : null;
     state.images.canManagePresets = payload.can_manage_presets === true;
@@ -8547,14 +8612,16 @@ async function loadPopularImages(options = {}) {
     }
   } catch (err) {
     if (state.images.request !== request) return;
-    if (err.status === 403) {
-      state.images.presets = null;
-      state.images.canManagePresets = false;
+    const message = err.message || "Failed to load image catalog";
+    const error = err.requestId ? `${message} · Request ID ${err.requestId}` : message;
+    if (err.status === 401 || err.status === 403) {
+      if (!options.log && state.wizard.mode === "create-container") logEvent("error", error);
+      clearImagePresetState(error);
+    } else {
+      state.images.publicIndex = null;
+      state.images.error = error;
     }
-    state.images.error = err.message || "Failed to load image catalog";
-    if (options.log) {
-      logEvent("error", state.images.error);
-    }
+    if (options.log) logEvent("error", error);
   } finally {
     if (state.images.request === request) {
       state.images.request = null;

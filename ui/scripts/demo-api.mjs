@@ -192,19 +192,20 @@ export function buildDemoData() {
   };
 
   const images = {
+    public_index: { state: "fresh", refreshing: false, product_count: 38, age_seconds: 94 },
     can_manage_presets: true,
     presets: [{
-      name: "ubuntu:lts", label: "Ubuntu LTS", resolved_name: "ubuntu:24.04", remote: "ubuntu", available: true,
+      name: "ubuntu:lts", label: "Ubuntu LTS", resolved_name: "ubuntu:26.04", remote: "ubuntu", available: true,
     }],
     images: [
-      { name: "ubuntu:lts", label: "Ubuntu (latest LTS)", resolved_name: "ubuntu:24.04", available: true, remote: "ubuntu", source: "lxd-cli" },
-      { name: "debian:12", label: "Debian 12", resolved_name: "images:debian/12/cloud", available: true, remote: "images", source: "lxd-cli" },
+      { name: "ubuntu:lts", label: "Ubuntu (latest LTS)", resolved_name: "ubuntu:26.04", available: true, remote: "ubuntu", source: "lxd-cli" },
+      { name: "debian:13", label: "Debian 13", resolved_name: "images:debian/trixie/cloud", available: true, remote: "images", source: "lxd-cli" },
       { name: "images:almalinux/9/cloud", label: "AlmaLinux 9 (cloud)", resolved_name: "images:almalinux/9/cloud", available: true, remote: "images", source: "lxd-cli" },
       { name: "images:fedora/41/cloud", label: "Fedora 41 (cloud)", resolved_name: "images:fedora/41/cloud", available: true, remote: "images", source: "lxd-cli" },
       { name: "images:alpine/3.20", label: "Alpine 3.20", resolved_name: "images:alpine/3.20", available: false, remote: "images", source: "lxd-cli", reason: "not published for this architecture" },
     ],
     remotes: ["ubuntu", "images"],
-    latest: { ubuntu_lts: "ubuntu:24.04" },
+    latest: { ubuntu_lts: "ubuntu:26.04" },
     refreshed_at: NOW,
   };
 
@@ -288,7 +289,10 @@ export function startDemoApi(port, options = {}) {
         { username: "deployment", token_id: "ftu_20000000000000000000000000000002", expires_at: "2026-11-10T16:00:00Z", expired: true },
       ] });
     }
-    if (p === "/containers/images/popular" && method === "GET") return jsonResponse(res, data.images);
+    if (p === "/containers/images/popular" && method === "GET") {
+      res.setHeader("X-Fortress-Request-ID", "demo-image-inventory");
+      return jsonResponse(res, data.images);
+    }
     if (p === "/routing") return jsonResponse(res, {
       routes: data.routes,
       ...(options.scheduledRouting ? { scheduled_refresh: {
