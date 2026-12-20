@@ -410,6 +410,9 @@ paths:
               schema:
                 type: object
                 properties:
+                  can_manage:
+                    type: boolean
+                    description: Whether this vm_read caller also has vm_manage.
                   vms:
                     type: array
                     items:
@@ -465,6 +468,11 @@ paths:
                     $ref: "#/components/schemas/VMRecord"
     put:
       summary: Update a VM record
+      description: |
+        Requires vm_manage. A non-null disk_path also requires vm_import.
+        Storage changes require stopped QEMU and exclusive paths. A different disk must pass
+        standalone QCOW2 recovery checks and the VM must have no registered snapshots.
+        The old disk remains in place.
       tags: [VMs]
       parameters:
         - in: path
@@ -518,7 +526,11 @@ paths:
     post:
       summary: Start a VM
       tags: [VMs]
-      description: QEMU uses an explicit accelerator from the VM's extra_args when supplied.
+      description: |
+        Requires vm_manage. QEMU honors an explicit accelerator in extra_args.
+        The default start leaves any saved ISO detached. For QEMU or UTM, use_iso selects
+        read-only raw CD media. Missing media or a conflicting -boot option returns 400.
+        VirtualBox uses the media attached at creation.
       parameters:
         - in: path
           name: name
@@ -537,10 +549,11 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Message"
+                $ref: "#/components/schemas/VMLifecycleResult"
   /vms/{name}/stop:
     post:
       summary: Stop a VM
+      description: Requires vm_manage.
       tags: [VMs]
       parameters:
         - in: path
@@ -560,7 +573,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Message"
+                $ref: "#/components/schemas/VMLifecycleResult"
   /vms/{name}/status:
     get:
       summary: Fetch VM status
@@ -4770,6 +4783,7 @@ components:
           pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$"
         ssh_forward_port:
           type: integer
+          description: QEMU user networking and newly created VirtualBox NAT rules bind SSH forwarding to 127.0.0.1.
         extra_args:
           type: array
           maxItems: 32
@@ -4822,6 +4836,7 @@ components:
           pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$"
         ssh_forward_port:
           type: integer
+          description: QEMU user networking and newly created VirtualBox NAT rules bind SSH forwarding to 127.0.0.1.
         extra_args:
           type: array
           maxItems: 32
@@ -4838,6 +4853,13 @@ components:
           type: string
         installed:
           type: boolean
+    VMLifecycleResult:
+      type: object
+      properties:
+        message:
+          type: string
+        vm:
+          $ref: "#/components/schemas/VMRecord"
     VMStart:
       type: object
       properties:
@@ -4847,8 +4869,10 @@ components:
         use_iso:
           type: boolean
           default: false
+          description: Boot QEMU from the configured ISO or a one-time override.
         iso_path:
           type: string
+          description: Absolute path to a one-time ISO override. Requires use_iso=true.
     VMStop:
       type: object
       properties:
@@ -4934,6 +4958,7 @@ components:
           pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$"
         ssh_forward_port:
           type: integer
+          description: QEMU user networking and newly created VirtualBox NAT rules bind SSH forwarding to 127.0.0.1.
         ssh:
           $ref: "#/components/schemas/VMSSHConfig"
         labels:
@@ -4957,6 +4982,15 @@ components:
           type: string
         state:
           type: string
+        memory_mb:
+          type: integer
+          nullable: true
+        disk_gb:
+          type: integer
+          nullable: true
+        iso_configured:
+          type: boolean
+          description: A QEMU ISO path is configured. Availability is checked only when used.
         os_type:
           type: string
         installed:

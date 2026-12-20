@@ -27,7 +27,7 @@ Lizard UI, the optional web control deck, rendered against the demo API (placeho
 | ![Domain routing](docs/screenshots/routing.webp) | ![Firewall rules](docs/screenshots/firewall.webp) |
 | **Domain routing** shows nginx routes, TLS modes, and the latest scheduled upstream refresh. | **Firewall** shows backend status and rule inventory. |
 | ![VM labs](docs/screenshots/vms.webp) | ![Settings](docs/screenshots/settings.webp) |
-| **VM labs**: QEMU/VirtualBox VMs with start/stop/snapshot and configuration checks. | **Settings** includes upgrade history, image presets, and delegated-token expiry. |
+| **VM labs** shows status, configuration checks, QEMU boot media and snapshots. | **Settings** includes upgrade history, image presets, and delegated-token expiry. |
 | ![App card details panel](docs/screenshots/app-card-details.webp) | ![Admin sign-in overlay](docs/screenshots/admin-login.webp) |
 | **App card details**: the more-info panel opened from a card title. | **Admin sign-in**: UI admin gate (password policy, lockout, optional TOTP). |
 | ![Containers home with image catalog](docs/screenshots/containers.webp) | <img src="docs/screenshots/mobile-deck.webp" alt="Mobile layout" width="260"> |
@@ -601,7 +601,8 @@ VM records let you spin up real OS test environments (QEMU/UTM or VirtualBox) an
 Provisioning uses SSH to run the install-from-scratch scripts in `scripts/provision/provision_ubuntu.sh` and `scripts/provision/provision_fedora.sh`.
 
 #### `GET /vms` (permission `vm_read`)
-- Returns VM summaries including stored snapshot metadata and `live_snapshots`, which indicates whether the VM record has a managed QEMU monitor from its last launch.
+- The response includes `can_manage` for callers with `vm_manage` and a `vms` list. VM Labs uses this flag to show power and snapshot actions. Read-only users can check status.
+- Each summary includes `memory_mb`, `disk_gb`, `iso_configured` (a saved QEMU ISO, with its path omitted), stored snapshot metadata and `live_snapshots`, which indicates whether the VM record has a managed QEMU monitor from its last launch.
 - Pass `include_validation=true` to report each stored configuration as valid or give its first issue. VM Labs requests this report and shows flagged records first. The check leaves stored records untouched and does not check installed tools, disk availability, or the live VM state.
 
 #### `POST /vms` (permission `vm_manage`)
@@ -628,10 +629,19 @@ Body (excerpt):
   - `bridge_name`: 1–15 chars `[A-Za-z0-9_.-]` (no `,helper=` injection); required when `network_mode=bridge`.
   - `vm_dir` and `disk_path`: absolute, no commas, and inside `FORTRESS_VM_ROOT` (default `/var/lib/fortress/vms`; the root itself is not allowed). `DELETE /vms/{name}?purge=true` refuses to remove paths outside the root.
   - `iso_path`: absolute `.iso` file without commas. `cpu_cores` 1–256, `memory_mb` 1–1048576, `disk_gb` 1–65536, `ssh_forward_port` 1–65535, `os_type` `[A-Za-z0-9_.-]{1,64}`.
+- SSH port forwarding binds to `127.0.0.1` for QEMU user networking on the next launch and for newly created VirtualBox NAT rules. Use an SSH tunnel for remote access. Review existing VirtualBox rules separately.
+- Use a dedicated directory for each VM. Creation, storage changes and QEMU purge check for overlap with other registered VM directories and disks. Keep the VM root under trusted ownership.
 - VM and host store writes are serialized under the store lock; `provision`/`probe` run SSH without the lock and then merge only the fields they changed into the current record.
 
+#### `PUT /vms/{name}` (permission `vm_manage`)
+- Supply only the fields to update. Including a non-null `disk_path` also requires `vm_import`, including via `vms update --disk-path`.
+- Change storage paths only on stopped QEMU guests. A replacement disk must pass the same checks as a recovered QCOW2 disk. The previous disk remains on the host. If snapshots are registered, create a separate VM for the new disk to preserve the original snapshot associations.
+
 #### `POST /vms/{name}/start` + `POST /vms/{name}/stop` (permission `vm_manage`)
-- Start/stop VMs, optionally booting from ISO on start.
+- Send `{}` to start QEMU without attaching the saved ISO, or `{"use_iso":true}` to boot from that ISO. The CLI equivalents are `vms start NAME` and `vms start NAME --use-iso`. For a one-time override use `{"use_iso":true,"iso_path":"/var/lib/isos/alma.iso"}` or `vms start NAME --iso /var/lib/isos/alma.iso`.
+- ISO boot attaches read-only raw media for this launch. It rejects missing media and conflicting custom `-boot` options. VirtualBox uses media attached at creation.
+- VM Labs offers **Start from disk** and **Boot ISO** for stopped QEMU guests with a saved ISO. It asks for confirmation before ISO boot or stopping. The installer can overwrite the guest disk. Use **Check status** to update a stale recorded state. The card displays the request ID.
+- Send `{}` to stop. Shut down the guest OS first when possible. Stopping QEMU can lose unsaved work.
 - An explicit QEMU accelerator in `extra_args` takes precedence over automatically enabling KVM.
 
 #### `GET /vms/{name}/status` (permission `vm_read`)

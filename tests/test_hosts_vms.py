@@ -162,7 +162,7 @@ class VMLifecycleTests(VMRootMixin, unittest.TestCase):
         vms_mod.start_vm("web", vms_mod.VMStartRequest(), vms)
         cmd = run_command.call_args[0][0]
         self.assertEqual(cmd[0], "/usr/bin/qemu-system-x86_64")
-        self.assertIn("user,id=net0,hostfwd=tcp::2222-:22", cmd)
+        self.assertIn("user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22", cmd)
         self.assertEqual(cmd[-2:], ["-cpu", "host"])
         self.assertEqual(vms["web"]["state"], "running")
 
@@ -217,6 +217,61 @@ class VMLifecycleTests(VMRootMixin, unittest.TestCase):
             self.assertEqual(error.exception.status_code, 409)
             with self.assertRaises(HTTPException):
                 vms_mod._stored_qmp_socket({**record, "qmp_socket": "../other.sock"})
+
+    @mock.patch("fortress.vms.shutil.which", side_effect=_which)
+    @mock.patch("fortress.vms.run_command", return_value="")
+    def test_explicit_iso_override_is_temporary_and_conflicts_fail_before_launch(self, run, _which_mock):
+        vms = {}
+        record = self._create(vms)
+        iso = Path(self.root, "one-time.iso")
+        iso.touch()
+        override = vms_mod.VMStartRequest(use_iso=True, iso_path=str(iso))
+        run.reset_mock()
+        with self.assertRaises(HTTPException):
+            vms_mod.start_vm("web", vms_mod.VMStartRequest(use_iso=True), vms)
+        record["extra_args"] = ["-boot", "order=c"]
+        with self.assertRaises(HTTPException):
+            vms_mod.start_vm("web", override, vms)
+        run.assert_not_called()
+        record["extra_args"] = []
+        vms_mod.start_vm("web", override, vms)
+        self.assertIn(f"file={iso},media=cdrom,format=raw,readonly=on", run.call_args.args[0])
+        self.assertIsNone(record["iso_path"])
+
+    @mock.patch("fortress.vms.shutil.which", side_effect=_which)
+    @mock.patch("fortress.vms.run_command", return_value="")
+    def test_default_paths_and_resolved_iso_cannot_bypass_validation(self, run, _which_mock):
+        root = Path(self.root)
+        (root / "web").symlink_to(root.parent)
+        (root / "other").mkdir()
+        (root / "other/other.qcow2").symlink_to(root.parent / "outside")
+        iso = root / "safe.iso"
+        iso.symlink_to(root / "bad,media.iso")
+        iso.resolve().touch()
+        for overrides in ({}, {"name": "other"}, {"name": "third", "iso_path": str(iso)}):
+            with self.subTest(overrides=overrides), self.assertRaises(HTTPException) as error:
+                self._create({}, **overrides)
+            self.assertEqual(error.exception.status_code, 400)
+        run.assert_not_called()
+
+    @mock.patch("fortress.vms.shutil.which", side_effect=_which)
+    @mock.patch("fortress.vms.run_command", return_value="")
+    def test_storage_overlap_blocks_create_update_and_legacy_purge(self, run, _which_mock):
+        vms = {}
+        owner = self._create(vms)
+        child = str(Path(owner["vm_dir"]) / "another")
+        self._create(vms, name="second")
+        run.reset_mock()
+        with self.assertRaises(HTTPException):
+            self._create(vms, name="third", vm_dir=child)
+        with self.assertRaises(HTTPException):
+            vms_mod.update_vm("second", vms_mod.VMUpdateRequest(vm_dir=child), vms)
+        vms["second"]["vm_dir"] = child
+        with mock.patch("fortress.vms._stop_qemu_vm") as stop, self.assertRaises(HTTPException):
+            vms_mod.delete_vm("web", vms, purge=True)
+        stop.assert_not_called()
+        self.assertIn("web", vms)
+        run.assert_not_called()
 
     @mock.patch("fortress.vms.os.kill")
     def test_bad_pid_file_blocks_start_stop_and_disk_snapshot(self, kill):
@@ -304,7 +359,7 @@ class VMLifecycleTests(VMRootMixin, unittest.TestCase):
         commands = [call[0][0] for call in run_command.call_args_list]
         self.assertEqual(commands[0][:2], ["VBoxManage", "createhd"])
         self.assertIn(["VBoxManage", "createvm", "--name", "box", "--register"], commands)
-        self.assertIn("ssh,tcp,,2200,,22", commands[-1])
+        self.assertIn("ssh,tcp,127.0.0.1,2200,,22", commands[-1])
         self.assertIsNone(record.get("qemu_binary"))
         self.assertEqual(vms_mod.vm_status("box", vms)["state"], "running")
         with self.assertRaises(HTTPException):
@@ -465,6 +520,76 @@ class HostVMRouteTests(VMRootMixin, unittest.TestCase):
             self.assertEqual([vm["name"] for vm in listing.json()["vms"]], ["web"])
             self.assertEqual(self.client.delete("/vms/web", headers=self.master).status_code, 200)
             self.assertEqual(self.client.get("/vms/web", headers=self.master).status_code, 404)
+
+    @mock.patch("fortress.vms.shutil.which", side_effect=_which)
+    @mock.patch("fortress.vms.run_command", return_value="")
+    def test_qemu_boot_selection_permissions_and_audit(self, run, _which_mock):
+        iso = Path(self.root, "installer.iso")
+        iso.touch()
+        viewer = {"X-User-Token": "tok-vm-read"}
+        created = self.client.post("/vms", headers=self.master, json={
+            "name": "lab", "provider": "utm", "iso_path": str(iso),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        listing = self.client.get("/vms", headers=viewer).json()
+        self.assertFalse(listing["can_manage"])
+        self.assertTrue(listing["vms"][0]["iso_configured"])
+        self.assertNotIn(str(iso), json.dumps(listing))
+        self.assertTrue(self.client.get("/vms", headers=self.master).json()["can_manage"])
+        run.reset_mock()
+        start = "/vms/lab/start"
+        for action in ("start", "stop"):
+            self.assertEqual(self.client.post("/vms/lab/" + action, headers=viewer, json={}).status_code, 403)
+        for payload in ({"iso_path": str(iso)}, {"use_iso": True, "iso_path": "/missing/private.iso"}):
+            result = self.client.post(start, json=payload, headers=self.master)
+            self.assertEqual(result.status_code, 400, result.text)
+            self.assertNotIn("private.iso", result.text)
+        run.assert_not_called()
+        self.assertIn(("error",), self._audit_rows("vms_start"))
+        self.assertEqual(self._store("VMS_DB")["lab"]["state"], "stopped")
+        self.assertEqual(self.client.post(start, json={"use_iso": True}, headers=self.master).status_code, 200)
+        cmd = run.call_args.args[0]
+        self.assertIn(f"file={iso},media=cdrom,format=raw,readonly=on", cmd)
+        self.assertIn("order=d", cmd)
+        iso.unlink()
+        self.assertEqual(self.client.post(start, json={}, headers=self.master).status_code, 200)
+        cmd = run.call_args.args[0]
+        self.assertNotIn("-boot", cmd)
+        self.assertNotIn(str(iso), " ".join(cmd))
+        self.assertIn(("success",), self._audit_rows("vms_start"))
+
+    @mock.patch("fortress.vms.shutil.which", side_effect=_which)
+    @mock.patch("fortress.vms.run_command", return_value="")
+    def test_disk_change_requires_import_permission_and_stopped_checked_image(self, run, _which_mock):
+        Path(self.module.API_USERS_DB).write_text(json.dumps({
+            "manage": {"username": "manager", "permissions": ["vm_manage"]},
+            "recover": {"username": "operator", "permissions": ["vm_manage", "vm_import"]},
+        }))
+        manager = {"X-User-Token": "manage"}
+        recovery = {"X-User-Token": "recover"}
+        self.client.post("/vms", headers=manager, json={"name": "lab", "provider": "qemu"})
+        before = self._store("VMS_DB")
+        disk = Path(self.root, "new.qcow2")
+        body = {"disk_path": str(disk), "memory_mb": 8192}
+        run.reset_mock()
+        self.assertEqual(self.client.put("/vms/lab", headers=manager, json=body).status_code, 403)
+        self.assertIn(("error",), self._audit_rows("vms_update"))
+        disk.write_bytes(_recovery_disk_header(backing_offset=1))
+        self.assertEqual(self.client.put("/vms/lab", headers=recovery, json=body).status_code, 400)
+        disk.write_bytes(_recovery_disk_header())
+        with mock.patch("fortress.vms._status_qemu_vm", return_value="running"):
+            self.assertEqual(self.client.put("/vms/lab", headers=recovery, json=body).status_code, 409)
+        self.assertEqual(self._store("VMS_DB"), before)
+        with_snapshots = {**before["lab"], "snapshots": [{"name": "baseline"}]}
+        Path(self.module.VMS_DB).write_text(json.dumps({"lab": with_snapshots}))
+        self.assertEqual(self.client.put("/vms/lab", headers=recovery, json=body).status_code, 409)
+        self.assertEqual(self._store("VMS_DB")["lab"], with_snapshots)
+        Path(self.module.VMS_DB).write_text(json.dumps(before))
+        run.assert_not_called()
+        result = self.client.put("/vms/lab", headers=recovery, json=body)
+        self.assertEqual(result.status_code, 200, result.text)
+        run.assert_called_once_with(["qemu-img", "check", "-f", "qcow2", str(disk)])
+        self.assertEqual(self._store("VMS_DB")["lab"]["disk_gb"], 2)
 
     @mock.patch("fortress.vms.shutil.which", side_effect=_which)
     @mock.patch("fortress.vms.run_command", return_value="")

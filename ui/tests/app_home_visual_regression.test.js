@@ -153,7 +153,7 @@ function makeStubApi(port, monitoringState) {
 
   const vms = [
     { name: "lab-01", status: "running", profile: "ubuntu", memory_mb: 1024, disk_gb: 15, snapshots: ["boot"] },
-    { name: "lab-02", status: "stopped", profile: "fedora", memory_mb: 2048, disk_gb: 20, snapshots: [] },
+    { name: "lab-02", iso_configured: true, status: "stopped", profile: "fedora", memory_mb: 2048, disk_gb: 20, snapshots: [] },
   ];
 
   const sites = [
@@ -258,7 +258,7 @@ function makeStubApi(port, monitoringState) {
       return;
     }
     if (cleanPath === "/vms") {
-      jsonResponse(res, { vms });
+      jsonResponse(res, { vms, can_manage: true });
       return;
     }
     if (cleanPath === "/sites") {

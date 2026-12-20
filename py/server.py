@@ -2252,7 +2252,7 @@ def list_vms(
     x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None),
     include_validation: bool = False,
 ):
-    authorize("vms_list", "vm_read", x_api_key, x_user_token)
+    auth_context = authorize("vms_list", "vm_read", x_api_key, x_user_token)
     vms = _load_vm_store()
     response = []
     details = {"count": len(vms)}
@@ -2266,7 +2266,7 @@ def list_vms(
             details["invalid_configurations"] += int(not validation["valid"])
         response.append(summary)
     audit_api("vms_list", details=details)
-    return {"vms": response}
+    return {"vms": response, "can_manage": has_permission(auth_context, "vm_manage")}
 
 @app.get("/vms/{name}")
 def get_vm(name: str, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
@@ -2294,7 +2294,13 @@ def create_vm_record(payload: VMCreateRequest, x_api_key: Optional[str] = Header
 
 @app.put("/vms/{name}")
 def update_vm_record(name: str, payload: VMUpdateRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
-    authorize("vms_update", "vm_manage", x_api_key, x_user_token)
+    auth_context = authorize("vms_update", "vm_manage", x_api_key, x_user_token)
+    if payload.disk_path is not None:
+        try:
+            require_permission(auth_context["permissions"], "vm_import")
+        except HTTPException as exc:
+            _audit_store_error("vms_update", name, exc)
+            raise
     record = _vm_store_op("vms_update", name, lambda vms: update_vm(name, payload, vms))
     audit_api("vms_update", target=name, details={"fields": sorted(payload.dict(exclude_unset=True).keys())})
     return {"message": f"VM {name} updated", "vm": sanitize_vm_record(record)}

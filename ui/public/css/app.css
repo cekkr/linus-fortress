@@ -611,6 +611,8 @@ body {
   overflow-wrap: anywhere;
 }
 
+.app-home-vms .app-home-item-title,
+.app-home-vms .app-home-item-detail,
 .app-home-backups .app-home-item-title,
 .app-home-backups .app-home-item-detail,
 .app-home-backups [data-backup-notice] {

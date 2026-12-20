@@ -12,6 +12,9 @@ const state = {
   firewallPreviousRules: [],
   vms: [],
   vmsLoading: false,
+  vmCanManage: false,
+  vmReceipts: new Map(),
+  vmListRequest: null,
   containerSnapshots: new Map(),
   containerSnapshotLoading: new Set(),
   containerBackups: new Map(),
@@ -2365,20 +2368,13 @@ function buildAppHomeModel(node) {
       }`;
       return {
         title: vm.name || "vm",
-        detail: configurationIssue ? vm.validation.message : details,
+        detail: [configurationIssue ? vm.validation.message : details, state.vmReceipts.get(vm.name)].filter(Boolean).join(" • "),
         nodeId: nodeId,
         pills: [
           { label: status, tone: status.toLowerCase() === "running" ? "running" : "stopped" },
           configurationIssue ? { label: "Configuration issue", tone: "danger" } : null,
         ],
-        actions:
-          vm.name && String(vm.name).trim()
-            ? [
-                { id: "vm-start", label: "Start", variant: "ghost", params: { vm: vm.name } },
-                { id: "vm-stop", label: "Stop", variant: "ghost", params: { vm: vm.name } },
-                { id: "vm-snapshot", label: "Snapshot", variant: "ghost", params: { vm: vm.name } },
-              ]
-            : [],
+        actions: vmControls(vm),
       };
     });
     model.emptyText = state.vmsLoading ? "Loading VMs..." : "No VMs defined yet.";
@@ -3921,6 +3917,25 @@ function renderFirewallPreview(node) {
   `;
 }
 
+function vmControls(vm) {
+  if (!vm.name) return [];
+  const status = String(vm.status || vm.state).toLowerCase();
+  const actions = [];
+  if (state.vmCanManage) {
+    if (status === "stopped" && vm.validation?.valid !== false) {
+      actions.push(["vm-start", vm.iso_configured ? "Start from disk" : "Start"]);
+      if (vm.iso_configured) actions.push(["vm-start-iso", "Boot ISO"]);
+    } else if (status === "running") {
+      actions.push(["vm-stop", "Stop"]);
+    }
+  }
+  actions.push(["vm-status", "Check status"]);
+  if (state.vmCanManage && vm.validation?.valid !== false && (status === "stopped" || vmCanTakeLiveSnapshot(vm) || vm.provider === "virtualbox")) {
+    actions.push(["vm-snapshot", "Snapshot"]);
+  }
+  return actions.map(([id, label]) => ({ id, label, params: { vm: vm.name } }));
+}
+
 function vmSnapshotEntries(vm) {
   return (Array.isArray(vm?.snapshots) ? vm.snapshots : [])
     .map((snapshot) => typeof snapshot === "string" ? { name: snapshot } : snapshot)
@@ -3928,7 +3943,7 @@ function vmSnapshotEntries(vm) {
 }
 
 function vmCanTakeLiveSnapshot(vm) {
-  return vm?.live_snapshots === true && normalizeStatus(vm.status || vm.state) === "running";
+  return vm?.live_snapshots === true && String(vm.status || vm.state).toLowerCase() === "running";
 }
 
 function renderVmsPreview(node) {
@@ -3952,8 +3967,8 @@ function renderVmsPreview(node) {
               return `
                 <div class="card-actions">
                   <span>${name}${snapshot.live ? " (live)" : ""}</span>
-                  <button class="action ghost" data-action-id="vm-restore" data-vm="${vmName}" data-snapshot="${name}" data-node-id="${nodeId}">Restore</button>
-                  <button class="action danger ghost" data-action-id="vm-snapshot-delete" data-vm="${vmName}" data-snapshot="${name}" data-node-id="${nodeId}">Delete</button>
+                  ${state.vmCanManage && !configurationIssue ? `<button class="action ghost" data-action-id="vm-restore" data-vm="${vmName}" data-snapshot="${name}" data-node-id="${nodeId}">Restore</button>
+                  <button class="action danger ghost" data-action-id="vm-snapshot-delete" data-vm="${vmName}" data-snapshot="${name}" data-node-id="${nodeId}">Delete</button>` : ""}
                 </div>`;
             }).join("");
             return `
@@ -3967,11 +3982,9 @@ function renderVmsPreview(node) {
             </div>
             ${configurationIssue ? `<p>${escapeHtml(vm.validation.message)}</p>` : ""}
             <div class="card-actions">
-              <button class="action ghost" data-action-id="vm-start" data-vm="${vmName}" data-node-id="${nodeId}">Start</button>
-              <button class="action ghost" data-action-id="vm-stop" data-vm="${vmName}" data-node-id="${nodeId}">Stop</button>
-              <button class="action ghost" data-action-id="vm-status" data-vm="${vmName}" data-node-id="${nodeId}">Status</button>
-              <button class="action ghost" data-action-id="vm-snapshot" data-vm="${vmName}" data-node-id="${nodeId}">Snapshot</button>
+              ${vmControls(vm).map(({ id, label }) => `<button class="action ghost" data-action-id="${id}" data-vm="${vmName}" data-node-id="${nodeId}">${label}</button>`).join("")}
             </div>
+            ${state.vmReceipts.has(vm.name) ? `<div class="catalog-item-code" role="status">${escapeHtml(state.vmReceipts.get(vm.name))}</div>` : ""}
             ${snapshotRows}
           </div>
         `;
@@ -7562,6 +7575,7 @@ function showAdminOverlay(message) {
   clearAccountViews();
   clearMonitoringSnapshot();
   clearRoutingView();
+  clearVms();
   clearImagePresetState();
   const msg = (message || "").toLowerCase();
   state.admin.bootstrapRequired = msg.includes("bootstrap");
@@ -7853,6 +7867,7 @@ function setAuthState(payload) {
   if (!state.auth.active) {
     clearMonitoringSnapshot();
     clearRoutingView();
+    clearVms();
     clearImagePresetState();
     state.tokenInventory = null;
     clearRecipeViews();
@@ -7895,6 +7910,7 @@ function showAuthOverlay(message) {
   clearAccountViews();
   clearMonitoringSnapshot();
   clearRoutingView();
+  clearVms();
   clearImagePresetState();
   state.tokenInventory = null;
   state.containerBackups.clear();
@@ -8086,6 +8102,7 @@ async function handleLogout() {
   clearAccountViews();
   clearMonitoringSnapshot();
   clearRoutingView();
+  clearVms();
   clearImagePresetState();
   stopImageCatalogRefreshLoop();
   await disconnectTerminalSession({ log: false, disposeTerm: true, detachNode: true });
@@ -8801,39 +8818,69 @@ async function loadFirewall(options = {}) {
   }
 }
 
+function clearVms() {
+  state.vms = [];
+  state.vmListRequest = null;
+  state.vmCanManage = false;
+  state.vmsLoading = false;
+  state.vmReceipts = new Map();
+}
+
 async function loadVms(options = {}) {
+  const request = {};
+  state.vmListRequest = request;
   state.vmsLoading = true;
   renderPreview();
   try {
     const payload = await apiRequest("/api/vms?include_validation=true");
-    state.vms = payload && Array.isArray(payload.vms) ? payload.vms : [];
-    if (options.log) {
-      logEvent("success", "VMs refreshed");
-    }
+    if (state.vmListRequest !== request) return [];
+    state.vms = Array.isArray(payload?.vms) ? payload.vms : [];
+    state.vmCanManage = payload?.can_manage === true;
+    if (options.log) logEvent("success", "VMs refreshed");
     return state.vms;
   } catch (err) {
-    logEvent("error", err.message || "Failed to load VMs");
+    if (state.vmListRequest === request) {
+      clearVms();
+      renderPreview();
+      refreshSelectedLeafHome();
+      logEvent("error", err.message || "Failed to load VMs");
+    }
     throw err;
   } finally {
-    state.vmsLoading = false;
-    renderPreview();
-    refreshSelectedLeafHome();
+    if (state.vmListRequest === request) {
+      state.vmsLoading = false;
+      renderPreview();
+      refreshSelectedLeafHome();
+    }
   }
 }
 
-async function vmAction(name, action) {
-  const path = action === "start" ? `/api/vms/${encodeURIComponent(name)}/start` : `/api/vms/${encodeURIComponent(name)}/stop`;
-  const response = await apiRequest(path, { method: "POST" });
-  logEvent("success", response.message || `VM ${action}: ${name}`);
+async function vmAction(name, actionId) {
+  const useIso = actionId === "vm-start-iso";
+  const action = actionId === "vm-status" ? "status" : actionId === "vm-stop" ? "stop" : "start";
+  if (useIso && !window.confirm(`Boot ${name} from its configured ISO? The installer can overwrite the VM disk.`)) return;
+  if (action === "stop" && !window.confirm(`Stop ${name}? Unsaved guest data may be lost.`)) return;
+  const receipts = state.vmReceipts;
+  const options = { withRequestId: true };
+  if (action !== "status") {
+    options.method = "POST";
+    options.body = JSON.stringify(action === "start" ? { use_iso: useIso } : {});
+  }
+  try {
+    const response = await apiRequest(`/api/vms/${encodeURIComponent(name)}/${action}`, options);
+    if (state.vmReceipts !== receipts) return;
+    const message = action === "status" ? `Status for ${name}: ${response.state}` : response.message || `VM ${action}: ${name}`;
+    receipts.set(name, response.requestId ? `${message} · Request ID ${response.requestId}` : message);
+    logEvent("success", message);
+  } catch (err) {
+    if (state.vmReceipts === receipts) {
+      receipts.set(name, err.requestId ? `${err.message} · Request ID ${err.requestId}` : err.message);
+      renderPreview();
+      refreshSelectedLeafHome();
+    }
+    throw err;
+  }
   await loadVms();
-  return response;
-}
-
-async function refreshVmStatus(name) {
-  const response = await apiRequest(`/api/vms/${encodeURIComponent(name)}/status`);
-  logEvent("success", `Status for ${name}: ${response.status || "ok"}`);
-  await loadVms();
-  return response;
 }
 
 async function loadSites(options = {}) {
@@ -9457,17 +9504,8 @@ async function handleAction(actionId, node, params = {}) {
     return;
   }
 
-  if (actionId === "vm-start" || actionId === "vm-stop" || actionId === "vm-status") {
-    const name = params.vm;
-    if (!name) {
-      logEvent("error", "VM name missing");
-      return;
-    }
-    if (actionId === "vm-status") {
-      await refreshVmStatus(name);
-    } else {
-      await vmAction(name, actionId === "vm-start" ? "start" : "stop");
-    }
+  if (["vm-start", "vm-start-iso", "vm-stop", "vm-status"].includes(actionId)) {
+    if (params.vm) await vmAction(params.vm, actionId);
     return;
   }
 

@@ -2397,23 +2397,25 @@ app.get(
 app.post(
   "/api/vms/:name/start",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "POST", `/vms/${encodeURIComponent(req.params.name)}/start`);
-    res.json(payload);
+    const { message } = await fortressRequestFor(req, "POST", `/vms/${encodeURIComponent(req.params.name)}/start`,
+      { headless: true, use_iso: req.body?.use_iso === true }, { clientResponse: res });
+    res.json({ message });
   })
 );
 
 app.post(
   "/api/vms/:name/stop",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "POST", `/vms/${encodeURIComponent(req.params.name)}/stop`);
-    res.json(payload);
+    const { message } = await fortressRequestFor(req, "POST", `/vms/${encodeURIComponent(req.params.name)}/stop`,
+      { force: false }, { clientResponse: res });
+    res.json({ message });
   })
 );
 
 app.get(
   "/api/vms/:name/status",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "GET", `/vms/${encodeURIComponent(req.params.name)}/status`);
+    const payload = await fortressRequestFor(req, "GET", `/vms/${encodeURIComponent(req.params.name)}/status`, null, { clientResponse: res });
     res.json(payload);
   })
 );

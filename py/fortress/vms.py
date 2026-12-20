@@ -173,7 +173,10 @@ def _validate_plain_path(path: str, field: str) -> str:
         raise _bad_request(f"{field} must be an absolute path")
     if "," in path or "\x00" in path or "\n" in path:
         raise _bad_request(f"{field} must not contain commas, NUL, or newlines")
-    return os.path.realpath(path)
+    resolved = os.path.realpath(path)
+    if "," in resolved or "\n" in resolved:
+        raise _bad_request(f"{field} must not resolve to a path containing commas or newlines")
+    return resolved
 
 
 def _validate_vm_data_path(value: str, field: str) -> str:
@@ -394,6 +397,9 @@ def build_vm_summary(name: str, record: Any) -> Dict[str, Any]:
         "name": name,
         "provider": record.get("provider_display", record.get("provider")),
         "state": record.get("state", "unknown"),
+        "memory_mb": record.get("memory_mb"),
+        "disk_gb": record.get("disk_gb"),
+        "iso_configured": record.get("provider") == "qemu" and bool(record.get("iso_path")),
         "os_type": record.get("os_type"),
         "installed": record.get("installed", False),
         "ssh_host": ssh.get("host"),
@@ -422,19 +428,18 @@ def _resolve_vm_dir(record: Dict[str, Any]) -> str:
     return os.path.join(get_vm_root(), record["name"])
 
 
-def _ensure_disk_path(record: Dict[str, Any]) -> None:
-    vm_dir = _resolve_vm_dir(record)
+def _resolve_storage_paths(record: Dict[str, Any]) -> None:
+    vm_dir = validate_vm_dir(_resolve_vm_dir(record))
     record["vm_dir"] = vm_dir
     if not record.get("disk_path"):
         extension = "qcow2" if record["provider"] == "qemu" else "vdi"
-        record["disk_path"] = os.path.join(vm_dir, f"{record['name']}.{extension}")
-    ensure_parent_dir(record["disk_path"])
+        record["disk_path"] = validate_disk_path(os.path.join(vm_dir, f"{record['name']}.{extension}"))
 
 
 def _ensure_iso_path(record: Dict[str, Any], iso_path: Optional[str]) -> Optional[str]:
     resolved = validate_iso_path(iso_path or record.get("iso_path"))
     if resolved and not os.path.isfile(resolved):
-        raise HTTPException(status_code=400, detail=f"ISO not found at {resolved}")
+        raise _bad_request("ISO file is missing or unavailable")
     return resolved
 
 
@@ -459,24 +464,33 @@ def _create_qemu_disk(record: Dict[str, Any]) -> None:
     run_command(["qemu-img", "create", "-f", "qcow2", record["disk_path"], f"{record['disk_gb']}G"])
 
 
-def _check_recovery_disk(path: str, vm_dir: str, vms: Dict[str, Dict[str, Any]]) -> int:
-    for vm in vms.values():
+def _check_storage_overlap(name: str, path: Optional[str], vm_dir: str, vms: Dict[str, Dict[str, Any]]) -> None:
+    if vm_dir == path or (os.path.exists(vm_dir) and not os.path.isdir(vm_dir)):
+        raise _bad_request("VM requires a separate VM directory")
+    for other_name, vm in vms.items():
+        if other_name == name:
+            continue
+        if not isinstance(vm, dict):
+            raise HTTPException(409, "Cannot verify storage ownership with a damaged VM record")
         existing = vm.get("disk_path")
         if isinstance(existing, str) and existing:
             existing = os.path.realpath(existing)
-            if existing == path or _is_within(existing, vm_dir):
-                raise HTTPException(409, "Recovery disk or VM directory overlaps an existing VM disk")
-        other_dir = vm.get("vm_dir")
+            if existing in (path, vm_dir) or _is_within(existing, vm_dir):
+                raise HTTPException(409, "VM storage overlaps another VM disk")
+        other_dir = vm.get("vm_dir") or os.path.join(get_vm_root(), other_name)
         if isinstance(other_dir, str) and other_dir:
             other_dir = os.path.realpath(other_dir)
             if (
                 vm_dir == other_dir
                 or _is_within(vm_dir, other_dir)
                 or _is_within(other_dir, vm_dir)
-                or _is_within(path, other_dir)
+                or path == other_dir
+                or (path and _is_within(path, other_dir))
             ):
-                raise HTTPException(409, "Recovery disk or VM directory overlaps an existing VM directory")
+                raise HTTPException(409, "VM storage overlaps another VM directory")
 
+
+def _check_recovery_disk(path: str) -> int:
     try:
         # Nonblocking open lets us reject special files without waiting for a writer.
         descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -572,7 +586,7 @@ def _create_virtualbox_vm(record: Dict[str, Any]) -> None:
             "modifyvm",
             record["name"],
             "--natpf1",
-            f"ssh,tcp,,{port},,22",
+            f"ssh,tcp,127.0.0.1,{port},,22",
         ])
 
 
@@ -635,7 +649,7 @@ def _build_qemu_network(record: Dict[str, Any]) -> List[str]:
         return ["-netdev", f"bridge,id=net0,br={bridge}", "-device", "virtio-net-pci,netdev=net0"]
     ssh_forward = record.get("ssh_forward_port")
     if ssh_forward:
-        return ["-netdev", f"user,id=net0,hostfwd=tcp::{ssh_forward}-:22", "-device", "virtio-net-pci,netdev=net0"]
+        return ["-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_forward}-:22", "-device", "virtio-net-pci,netdev=net0"]
     return ["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0"]
 
 
@@ -644,9 +658,15 @@ def _start_qemu_vm(record: Dict[str, Any], request: VMStartRequest) -> None:
     validate_vm_record(record)  # re-check stored values; legacy records predate validation
     if _status_qemu_vm(record) != "stopped":
         raise HTTPException(409, "The QEMU guest must be stopped before it can start")
+    iso_path = None
+    if request.use_iso:
+        iso_path = _ensure_iso_path(record, request.iso_path)
+        if not iso_path:
+            raise _bad_request("ISO boot requires a configured or supplied ISO")
+        if "-boot" in record["extra_args"]:
+            raise _bad_request("Remove the custom -boot option before selecting ISO boot")
     binary = _ensure_qemu_tools(record)
     pid_file = _qemu_pid_file(record)
-    iso_path = _ensure_iso_path(record, request.iso_path if request.use_iso else None)
     ensure_parent_dir(pid_file)
     qmp_socket = _new_qmp_socket(record)
     extra_args = record["extra_args"]
@@ -674,7 +694,7 @@ def _start_qemu_vm(record: Dict[str, Any], request: VMStartRequest) -> None:
     if request.headless:
         cmd.extend(["-display", "none"])
     if iso_path:
-        cmd.extend(["-cdrom", iso_path, "-boot", "order=d"])
+        cmd.extend(["-drive", f"file={iso_path},media=cdrom,format=raw,readonly=on", "-boot", "order=d"])
     if qmp_socket:
         cmd.extend(["-qmp", f"unix:{qmp_socket},server=on,wait=off"])
     cmd.extend(_build_qemu_network(record))
@@ -831,14 +851,12 @@ def create_vm(payload: VMCreateRequest, vms: Dict[str, Dict[str, Any]]) -> Dict[
     record["snapshots"] = []
     record["saved_states"] = []
     _ensure_iso_path(record, record.get("iso_path"))
+    _resolve_storage_paths(record)
+    _check_storage_overlap(payload.name, record["disk_path"], record["vm_dir"], vms)
     if use_existing_disk:
-        record["vm_dir"] = validate_vm_dir(_resolve_vm_dir(record))
-        vm_dir = record["vm_dir"]
-        if vm_dir == record["disk_path"] or (os.path.exists(vm_dir) and not os.path.isdir(vm_dir)):
-            raise _bad_request("Recovery VM requires a separate VM directory")
         _ensure_qemu_tools(record)
-        record["disk_gb"] = _check_recovery_disk(record["disk_path"], record["vm_dir"], vms)
-    _ensure_disk_path(record)
+        record["disk_gb"] = _check_recovery_disk(record["disk_path"])
+    ensure_parent_dir(record["disk_path"])
     if record["provider"] == "qemu":
         if not use_existing_disk:
             _ensure_qemu_tools(record)
@@ -880,6 +898,21 @@ def update_vm(name: str, payload: VMUpdateRequest, vms: Dict[str, Dict[str, Any]
     validate_vm_record(candidate)
     if "iso_path" in updates:
         _ensure_iso_path(candidate, candidate.get("iso_path"))
+    disk_changed = candidate["disk_path"] != record.get("disk_path")
+    if disk_changed and payload.disk_path is None:
+        raise _bad_request("Supply disk_path explicitly to change the resolved VM disk")
+    if disk_changed or candidate["vm_dir"] != record.get("vm_dir"):
+        if record.get("provider") != "qemu" or not candidate["disk_path"]:
+            raise _bad_request("Changing storage requires QEMU and a disk path")
+        if _status_qemu_vm(record) != "stopped":
+            raise HTTPException(409, "Stop the VM before changing its storage")
+        candidate["vm_dir"] = validate_vm_dir(_resolve_vm_dir(candidate))
+        _check_storage_overlap(name, candidate["disk_path"], candidate["vm_dir"], vms)
+        if disk_changed:
+            if record.get("snapshots"):
+                raise HTTPException(409, "Register a separate VM to keep the current disk's snapshots")
+            candidate["disk_gb"] = _check_recovery_disk(candidate["disk_path"])
+        candidate.pop("pid_file", None)
     record.clear()
     record.update(candidate)
     record["updated_at"] = utc_now()
@@ -895,6 +928,7 @@ def delete_vm(name: str, vms: Dict[str, Dict[str, Any]], purge: bool = False, fo
         elif record.get("provider") == "qemu":
             disk_path = validate_disk_path(record.get("disk_path"))
             vm_dir = validate_vm_dir(record.get("vm_dir"))
+            _check_storage_overlap(name, disk_path, vm_dir or validate_vm_dir(_resolve_vm_dir(record)), vms)
             _stop_qemu_vm(record, force=True)
             _retire_qmp_socket(record)
             if disk_path and os.path.isfile(disk_path):
@@ -907,6 +941,13 @@ def delete_vm(name: str, vms: Dict[str, Dict[str, Any]], purge: bool = False, fo
 
 def start_vm(name: str, request: VMStartRequest, vms: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     record = _resolve_vm(vms, name)
+    validate_vm_name(name)
+    if record.get("name") != name:
+        raise _bad_request("VM name must match its registry entry")
+    if request.iso_path is not None and not request.use_iso:
+        raise _bad_request("Set use_iso to true when supplying iso_path")
+    if request.use_iso and record.get("provider") != "qemu":
+        raise _bad_request("Selecting ISO media at start requires QEMU")
     if record.get("provider") == "qemu":
         _start_qemu_vm(record, request)
     elif record.get("provider") == "virtualbox":

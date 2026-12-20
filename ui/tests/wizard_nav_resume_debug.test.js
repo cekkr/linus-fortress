@@ -47,6 +47,8 @@ function startStubApi(port, options = {}) {
   } = options;
   const upgrades = [];
   const vmQueries = [];
+  const vmOperations = [];
+  let vmState = "stopped";
   const vmSnapshotRequests = [];
   const snapshots = [];
   const recipePlans = [];
@@ -316,12 +318,25 @@ function startStubApi(port, options = {}) {
     if (pathname === "/vms") {
       const url = new URL(req.url, `http://127.0.0.1:${port}`);
       vmQueries.push(url.searchParams.get("include_validation"));
-      jsonResponse(res, { vms: [
-        { name: "lab-ready", state: "stopped", provider: "qemu", validation: { valid: true } },
+      jsonResponse(res, { can_manage: req.headers["x-user-token"] === "test-session", vms: [
+        { name: "lab-ready", state: vmState, iso_configured: true, provider: "qemu", validation: { valid: true } },
         { name: "lab-old", state: "stopped", provider: "qemu", validation: { valid: false, message: "disk_path must be inside FORTRESS_VM_ROOT" } },
         { name: "lab-live", state: "running", provider: "qemu", live_snapshots: true, snapshots },
       ] });
       return;
+    }
+    if (pathname.startsWith("/vms/lab-ready/")) {
+      const action = pathname.split("/").pop();
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      vmOperations.push([req.method, action, body ? JSON.parse(body) : null]);
+      res.setHeader("X-Fortress-Request-ID", `vm-request-${vmOperations.length}`);
+      if (req.headers["x-user-token"] !== "test-session" && action !== "status") {
+        return jsonResponse(res, { detail: "Forbidden" }, 403);
+      }
+      if (action === "start") vmState = "running";
+      if (action === "stop") vmState = "stopped";
+      return jsonResponse(res, { state: vmState, message: `VM ${vmState}`, vm: { disk_path: "/private/disk" } });
     }
     if (pathname.startsWith("/vms/lab-live/snapshots") && ["POST", "DELETE"].includes(req.method)) {
       const url = new URL(req.url, `http://127.0.0.1:${port}`);
@@ -356,6 +371,7 @@ function startStubApi(port, options = {}) {
       accountRequests,
       mountRequests,
       vmQueries,
+      vmOperations,
       vmSnapshotRequests,
       setPreflightFailure: (enabled) => { failPreflight = enabled; },
       setUpgradeEntries: (entries) => { upgradeEntries = entries; },
@@ -991,6 +1007,75 @@ test("Firewall displays live connection-limit diagnostics from the session proxy
     assert.equal((await failure).status(), 503);
     await page.waitForFunction(() => !document.querySelector("#preview")?.textContent.includes("Loading firewall"));
     assert.equal(await page.$(panel), null);
+  } finally {
+    if (browser) await browser.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("VM Labs confirms ISO boot and stop, refreshes state and limits viewer controls", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness();
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const open = async (token, width) => {
+      const context = await browser.createBrowserContext();
+      const page = await context.newPage();
+      await page.setViewport({ width, height: 900 });
+      await page.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "networkidle0" });
+      await login(page, token);
+      await page.locator('.app-card[data-node-id="vms"] .card-icon-button').click();
+      await page.waitForSelector('#app-grid [data-action-id="vm-status"]');
+      return page;
+    };
+    const page = await open("test-session", 390);
+    const button = (action) => `#app-grid [data-action-id="vm-${action}"][data-vm="lab-ready"]`;
+    const receipt = (id) => page.waitForFunction(
+      (n) => document.querySelector("#app-grid").textContent.includes(`vm-request-${n}`), {}, id
+    );
+    assert.equal(await page.$('[data-vm="lab-old"][data-action-id="vm-start"]'), null);
+    page.once("dialog", dialog => dialog.dismiss());
+    await page.locator(button("start-iso")).click();
+    page.once("dialog", dialog => dialog.accept());
+    const started = page.waitForResponse(r => r.url().endsWith("/lab-ready/start"));
+    await page.locator(button("start-iso")).click();
+    assert.deepEqual(await (await started).json(), { message: "VM running" });
+    await receipt(1);
+    assert.equal(await page.$(button("start")), null);
+    await page.locator(button("status")).click();
+    await receipt(2);
+    assert.match(await page.$eval("#app-grid", el => el.textContent), /Status for lab-ready: running/);
+    page.once("dialog", dialog => dialog.dismiss());
+    await page.locator(button("stop")).click();
+    page.once("dialog", dialog => dialog.accept());
+    await page.locator(button("stop")).click();
+    await receipt(3);
+    await page.locator(button("start")).click();
+    await receipt(4);
+    assert.deepEqual(harness.api.vmOperations, [
+      ["POST", "start", { headless: true, use_iso: true }],
+      ["GET", "status", null],
+      ["POST", "stop", { force: false }],
+      ["POST", "start", { headless: true, use_iso: false }],
+    ]);
+    await page.evaluate(() => handleLogout());
+    assert.deepEqual(await page.evaluate(() => [state.vms.length, state.vmReceipts.size, state.vmCanManage]), [0, 0, false]);
+    const reader = await open("read-only", 1400);
+    assert.equal(await reader.$$eval('[data-vm]:not([data-action-id="vm-status"])', els => els.length), 0);
+    await reader.locator(button("status")).click();
+    await reader.waitForFunction(() => document.querySelector("#app-grid").textContent.includes("vm-request-5"));
+    const denied = await reader.evaluate(async () => {
+      const response = await fetch("/api/vms/lab-ready/start", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ headless: false, iso_path: "/private/other.iso", use_iso: "false" }),
+      });
+      return [response.status, response.headers.get("x-fortress-request-id")];
+    });
+    assert.deepEqual(denied, [403, "vm-request-6"]);
+    assert.deepEqual(harness.api.vmOperations.at(-1), ["POST", "start", { headless: true, use_iso: false }]);
   } finally {
     if (browser) await browser.close();
     harness.proc.kill("SIGTERM");
