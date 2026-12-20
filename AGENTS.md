@@ -661,7 +661,7 @@ diff <(grep -hoE '@(app|router)\.(get|post|put|delete)\("[^"]+"' py/server.py py
 git diff --check
 ```
 
-The [GitHub Actions workflow](.github/workflows/tests.yml) checks pinned Python 3.9, 3.10, and 3.12 installs, runs Chromium interaction tests, and compares README screenshots on pushes and pull requests targeting `main`. The full local UI command also checks the platform-specific screenshot hashes.
+The [GitHub Actions workflow](.github/workflows/tests.yml) checks pinned Python 3.9, 3.10, and 3.12 installs, runs Chromium interaction tests, and compares README screenshots on pushes and pull requests targeting `main`. The full local UI command also checks the platform-specific screenshot hashes. The separate [LXD image catalog workflow](.github/workflows/lxd-images.yml) imports and removes a metadata-only image on an ephemeral LXD 5.21 runner and checks Fedora cloud discovery against the public remote.
 
 Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`), followed by `POST /migrations/apply` when schemas change.
 
@@ -689,7 +689,7 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 - Route registry ↔ `api-v1.yaml` parity and `$ref` resolution → [`tests/test_api_spec.py`](tests/test_api_spec.py)
 - Monitoring helpers, alerts, anomaly detection, history persistence → [`tests/test_monitoring.py`](tests/test_monitoring.py)
 - Hosts/VMs lifecycle, VM input allowlists, re-entrant store lock, host/VM/recipe route locking → [`tests/test_hosts_vms.py`](tests/test_hosts_vms.py)
-- **Known test gap:** The automated suite does not run against a real LXD daemon.
+- **Live integration:** [Image catalog smoke test](tests/integration/lxd_image_catalog.py); separate from the mocked unit suite. Uses a disposable x86-64 runner and the public Fedora image catalog.
 
 ## Data, Security, Privacy, and Compatibility Boundaries
 
@@ -721,7 +721,7 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 - **Concurrency:** API users, routes, recipe health history, and monitoring history use `update_json`. Recipes and site creation use `_holds_store_lock`. Site deploy, backup, rollback, update, delete, and restart use `_site_mutation`. Hosts and VMs use `_locked_store_operation` and merge provision/probe results through `_long_store_operation`. Terminal sessions and UI sessions are in-process memory.
 - **Visual baselines:** screenshot hashes depend on the browser and platform. Tests select a macOS arm64 variant where available and retain the default hashes for other environments.
 - **Dependencies:** Python 3.9 and 3.10 select compatible releases where package support has changed. Some legacy pins lack upstream security fixes. Use a maintained interpreter such as Python 3.12 for production. Enumerate routes via `app.openapi()` because FastAPI versions represent included routers differently. Code still uses Pydantic v1-style `.dict()`.
-- **LXD coverage:** CI uses mocked LXD commands. Real LXD smoke tests are run separately in the QEMU lab.
+- **LXD coverage:** The CI smoke test covers image discovery only. Live container, storage, and networking workflows still require the QEMU lab.
 
 ### Near-Term Priorities
 

@@ -40,6 +40,25 @@ class ContainerImageRemoteTests(unittest.TestCase):
             remotes = container_ops.list_lxd_remotes()
         self.assertEqual(remotes, {"images", "ubuntu"})
 
+    def test_discover_fedora_cloud_uses_remote_name_variants(self) -> None:
+        images = [
+            {"aliases": [{"name": "fedora/9/cloud"}]},
+            {"aliases": [{"name": "fedora/10/cloud"}], "properties": {"release": "10"}},
+            {"aliases": [{"name": "fedora/11/cloud-extra"}]},
+        ]
+        for remotes in ([{"NAME": "images"}], {"images": {"Addr": "https://example.test"}}):
+            with self.subTest(remotes=remotes):
+                with mock.patch.object(
+                    container_ops, "run_command",
+                    side_effect=[json.dumps(remotes), json.dumps(images)],
+                ), mock.patch.object(
+                    container_ops, "discover_popular_images_from_public_catalog", return_value=[],
+                ):
+                    discovered = container_ops.discover_popular_images()
+                self.assertEqual(len(discovered), 1)
+                self.assertEqual(discovered[0]["resolved_name"], "images:fedora/10/cloud")
+                self.assertEqual(discovered[0]["release"], "10")
+
     def test_ensure_image_available_uses_remote_and_alias_lookup(self) -> None:
         calls = []
 

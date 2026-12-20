@@ -116,7 +116,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Check app-card bridge and tab alignment with Puppeteer at desktop, tablet, and phone widths.
 - Done: Add per-VM status checks, disk and ISO boot choices, and confirmed stops to VM Labs. Show request IDs, hide write controls from viewers and clear VM data on sign-out. Verify the controls and cancellation in Chromium at phone width.
 - Next: Continue expanding route and site quick controls, container sub-app homes, and visual regression coverage for stage rendering.
-- Next: Add a CI lane with a real LXD daemon fixture (including Fedora remotes output variants) to validate image availability discovery end-to-end beyond mocked unit tests.
+- Next: Verify the new LXD image catalog CI lane on GitHub Actions. It exercises local daemon image metadata and exact public Fedora cloud aliases; the unit suite still covers alternate remote JSON shapes.
 - Done: Add xterm.js Terminal app (host + recursive container sub-app) backed by server-side `/terminal/sessions*` APIs with delegated-token scope checks and OS-user mapping policies.
 - Next: Add terminal session recording/replay controls (opt-in, redacted) and alert hooks for suspicious shell activity patterns.
 - Next: Add optional WebSocket transport for terminal streams to reduce polling overhead on high-latency links.
