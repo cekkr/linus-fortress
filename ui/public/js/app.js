@@ -28,6 +28,7 @@ const state = {
   siteDetailsLoading: new Set(),
   siteBackups: new Map(),
   siteBackupsLoading: new Set(),
+  siteHealth: new Map(),
   sites: [],
   sitesLoading: false,
   routes: [],
@@ -2018,6 +2019,7 @@ function renderHomeItemCards(items, emptyText, fallbackNodeId = "") {
               ${item.detail ? `<div class="app-home-item-detail">${escapeHtml(item.detail)}</div>` : ""}
               ${pillMarkup ? `<div class="card-meta">${pillMarkup}</div>` : ""}
               ${actionMarkup ? `<div class="card-actions app-home-item-actions">${actionMarkup}</div>` : ""}
+              ${item.siteHealth ? renderSiteHealth(item.siteHealth) : ""}
             </article>
           `;
         })
@@ -2407,6 +2409,7 @@ function buildAppHomeModel(node) {
       return {
         title: siteId || "site",
         detail: `${domain} • ${container}`,
+        siteHealth: state.siteHealth.get(siteId),
         nodeId: nodeId,
         pills: [
           { label: status, tone: status.trim().toLowerCase() === "active" ? "running" : "stopped" },
@@ -2417,6 +2420,7 @@ function buildAppHomeModel(node) {
             ? [
                 { id: "site-deploy", label: "Deploy", variant: "ghost", params: { site: siteId } },
                 { id: "site-backup", label: "Backup", variant: "ghost", params: { site: siteId } },
+                { id: "site-health", label: "Check health", variant: "ghost", params: { site: siteId }, disabled: state.siteHealth.get(siteId)?.loading },
               ]
             : [],
       };
@@ -4031,6 +4035,31 @@ function renderVmsPreview(node) {
   `;
 }
 
+function renderSiteHealth(receipt) {
+  const request = receipt.requestId
+    ? `<div class="catalog-item-code">Request ID <code>${escapeHtml(receipt.requestId)}</code></div>`
+    : "";
+  if (receipt.loading) {
+    return '<div class="event-item" role="status" data-site-health>Checking site health…</div>';
+  }
+  if (receipt.unavailable) {
+    return `<div class="event-item error" role="alert" data-site-health>${escapeHtml(receipt.unavailable)}${request}</div>`;
+  }
+  const names = { docroot: "Document root", web: "Web server", "php-fpm": "PHP-FPM", db: "Database service" };
+  const failed = receipt.status !== "ok" || receipt.checks.some((check) => check.status !== "ok");
+  return `
+    <div class="event-item${failed ? " error" : ""}" role="status" aria-label="Site health" data-site-health>
+      <strong>${failed ? "Site needs attention" : "All site checks passed"}</strong>
+      <div class="card-meta">
+        ${receipt.checks.map((check) => `<span class="pill ${check.status === "ok" ? "running" : "danger"}">${escapeHtml(
+          Object.hasOwn(names, check.check) ? names[check.check] : check.check
+        )}: ${check.status === "ok" ? "OK" : check.status === "error" ? "Failed" : "Unknown"}</span>`).join("")}
+      </div>
+      ${request}
+    </div>
+  `;
+}
+
 function renderSiteRenewalHistory(history) {
   if (history === undefined) {
     return "";
@@ -4198,8 +4227,9 @@ function renderSitesPreview(node) {
             <button class="action ghost" data-action-id="site-rollback" data-site="${site.id}" data-node-id="${node.id}">Rollback</button>
             <button class="action ghost" data-action-id="site-services" data-site="${site.id}" data-node-id="${node.id}">Runtime & services</button>
             <button class="action ghost" data-action-id="site-logs" data-site="${site.id}" data-node-id="${node.id}">Logs</button>
-            <button class="action ghost" data-action-id="site-health" data-site="${site.id}" data-node-id="${node.id}">Health</button>
+            <button class="action ghost" data-action-id="site-health" data-site="${escapeHtml(siteId || "")}" data-node-id="${escapeHtml(node.id)}" ${!siteId || state.siteHealth.get(siteId)?.loading ? "disabled" : ""}>Check health</button>
           </div>
+          ${state.siteHealth.has(siteId) ? renderSiteHealth(state.siteHealth.get(siteId)) : ""}
         </div>
       `;
     })
@@ -7543,6 +7573,7 @@ function setAdminState(payload) {
   state.admin.storePath = payload && payload.admin_db ? payload.admin_db : null;
   state.admin.error = payload && payload.error ? payload.error : null;
   if (!state.admin.active) {
+    clearSiteHealth();
     closeAdminSecurity();
     closeAdminActivity();
     clearUpgradeHistory();
@@ -7602,6 +7633,7 @@ function updateAdminUI() {
 }
 
 function showAdminOverlay(message) {
+  clearSiteHealth();
   state.admin.active = false;
   closeAdminSecurity();
   closeAdminActivity();
@@ -7902,6 +7934,7 @@ function setAuthState(payload) {
   if (!state.auth.active || state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
   if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
   if (!state.auth.active) {
+    clearSiteHealth();
     clearMonitoringSnapshot();
     clearRoutingView();
     clearVms();
@@ -7935,6 +7968,7 @@ function updateAuthUI() {
 }
 
 function showAuthOverlay(message) {
+  clearSiteHealth();
   disconnectTerminalSession({ log: false, disposeTerm: true, detachNode: true }).catch(() => {});
   state.auth.active = false;
   state.auth.mode = "none";
@@ -8130,6 +8164,7 @@ async function handleLogin(event) {
 }
 
 async function handleLogout() {
+  clearSiteHealth();
   closeAdminSecurity();
   closeAdminActivity();
   clearUpgradeHistory();
@@ -8950,6 +8985,42 @@ async function vmAction(name, actionId) {
   await loadVms();
 }
 
+function clearSiteHealth() {
+  if (!state.siteHealth.size) return;
+  state.siteHealth = new Map();
+  renderPreview();
+  refreshSelectedLeafHome();
+}
+
+async function checkSiteHealth(siteId) {
+  if (!state.auth.active || !state.sites.some((site) => (site.id || site.name) === siteId)) return;
+  const receipts = state.siteHealth;
+  if (receipts.get(siteId)?.loading) return;
+  const pending = { loading: true };
+  receipts.set(siteId, pending);
+  renderPreview();
+  refreshSelectedLeafHome();
+  const current = () => state.siteHealth === receipts && receipts.get(siteId) === pending;
+  try {
+    const response = await apiRequest(`/api/sites/${encodeURIComponent(siteId)}/health`, { withRequestId: true });
+    if (!current()) return;
+    const checks = Array.isArray(response.checks)
+      ? response.checks.filter((check) => check && typeof check.check === "string")
+      : [];
+    receipts.set(siteId, checks.length
+      ? { status: response.status, checks, requestId: response.requestId }
+      : { unavailable: "No health results returned. Try again.", requestId: response.requestId });
+  } catch (error) {
+    if (!current()) return;
+    const unavailable = [403, 404].includes(error.status)
+      ? "Health check isn’t available for this site."
+      : "Could not check site health. Try again.";
+    receipts.set(siteId, { unavailable, requestId: error.requestId });
+  }
+  renderPreview();
+  refreshSelectedLeafHome();
+}
+
 async function loadSites(options = {}) {
   state.sitesLoading = true;
   renderPreview();
@@ -8957,6 +9028,9 @@ async function loadSites(options = {}) {
     const payload = await apiRequest("/api/sites");
     state.sites = payload && Array.isArray(payload.sites) ? payload.sites : [];
     const keepIds = new Set(state.sites.map((site) => site.id || site.name).filter(Boolean));
+    for (const key of state.siteHealth.keys()) {
+      if (!keepIds.has(key)) state.siteHealth.delete(key);
+    }
     for (const key of Array.from(state.siteDetails.keys())) {
       if (!keepIds.has(key)) {
         state.siteDetails.delete(key);
@@ -8974,6 +9048,7 @@ async function loadSites(options = {}) {
     }
     return state.sites;
   } catch (err) {
+    clearSiteHealth();
     logEvent("error", err.message || "Failed to load sites");
     throw err;
   } finally {
@@ -9561,13 +9636,7 @@ async function handleAction(actionId, node, params = {}) {
   }
 
   if (actionId === "site-health") {
-    const siteId = params.site;
-    if (!siteId) {
-      logEvent("error", "Site ID missing");
-      return;
-    }
-    const response = await apiRequest(`/api/sites/${encodeURIComponent(siteId)}/health`);
-    logEvent("success", response.message || `Health: ${JSON.stringify(response)}`);
+    await checkSiteHealth(params.site);
     return;
   }
 

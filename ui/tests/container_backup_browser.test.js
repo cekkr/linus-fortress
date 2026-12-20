@@ -28,7 +28,7 @@ function json(res, status, payload) {
 }
 
 function fixtureApi() {
-  const state = { seen: [], verifyingAllowed: false, expiry: false, queued: false, restores: [], restored: [] };
+  const state = { seen: [], verifyingAllowed: false, expiry: false, queued: false, restores: [], restored: [], healthMode: "degraded" };
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const route = url.pathname;
@@ -51,6 +51,20 @@ function fixtureApi() {
     }
     if (route === "/sites/demo/backups") return json(res, 200, { backups: [] });
     if (route === "/sites/demo/tls/status") return json(res, 200, { tls_status: { status: "disabled" } });
+    if (route === "/sites/demo/health") {
+      res.setHeader("X-Fortress-Request-ID", `fixture-health-${state.healthMode}`);
+      if (state.healthMode === "denied") return json(res, 403, { detail: "Permission denied" });
+      if (state.healthMode === "empty") return json(res, 200, { status: "ok", checks: [] });
+      const degraded = state.healthMode === "degraded";
+      return json(res, 200, {
+        status: degraded ? "error" : "ok",
+        checks: [
+          { check: "docroot", status: "ok" },
+          { check: "php-fpm", status: degraded ? "error" : "ok", detail: "internal process output" },
+        ],
+      });
+    }
+
     if (route === "/sites/demo/services/restart" && req.method === "POST") {
       req.resume();
       return json(res, 200, { message: "Some services failed to restart", restarted: ["httpd"], failed: ["php-fpm"] });
@@ -267,4 +281,59 @@ test("live container backups UI verifies, downloads, queues, and restores throug
   await page.waitForSelector("#auth-overlay", { visible: true });
   await waitForText(page, "#auth-overlay", "API token expired");
   assert.deepEqual(errors, []);
+});
+
+test("Sites Home shows current health and request receipts at phone width", { timeout: 30000 }, async (t) => {
+  let puppeteer;
+  try { puppeteer = await import("puppeteer"); } catch {
+    t.skip("Puppeteer not installed");
+    return;
+  }
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "fortress-ui-site-health-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const { server, state } = fixtureApi();
+  const apiPort = await listen(server);
+  t.after(() => server.close());
+  const ui = await startUi(t, apiPort, directory);
+  const browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setViewport({ width: 390, height: 844 });
+  await page.setRequestInterception(true);
+  page.on("request", (req) => (req.url().startsWith(ui) ? req.continue() : req.abort()).catch(() => {}));
+  await page.goto(ui, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#auth-token", { visible: true });
+  await page.type("#auth-token", `user-token:${token}`);
+  await page.click('#auth-form button[type="submit"]');
+  await page.waitForSelector("#auth-overlay", { hidden: true });
+
+  await openCard(page, "sites");
+  const button = '.app-home-shell [data-action-id="site-health"][data-site="demo"]';
+  const receipt = ".app-home-shell [data-site-health]";
+  await click(page, button);
+  await waitForText(page, receipt, "Site needs attention");
+  const degraded = await page.$eval(receipt, (element) => element.textContent);
+  assert.match(degraded, /PHP-FPM: Failed/);
+  assert.match(degraded, /Document root: OK/);
+  assert.match(degraded, /fixture-health-degraded/);
+  assert.doesNotMatch(degraded, /internal process output/);
+
+  state.healthMode = "ok";
+  await click(page, button);
+  await waitForText(page, receipt, "All site checks passed");
+  assert.doesNotMatch(await page.$eval(receipt, (element) => element.textContent), /Failed/);
+  assert.ok(state.seen.some((request) => request.route === "/sites/demo/health" && request.method === "GET" && request.token === token));
+
+  state.healthMode = "empty";
+  await click(page, button);
+  await waitForText(page, receipt, "No health results returned");
+  state.healthMode = "denied";
+  await click(page, button);
+  await waitForText(page, receipt, "fixture-health-denied");
+  assert.doesNotMatch(await page.$eval(receipt, (element) => element.textContent), /All site checks passed/);
+
+  state.expiry = true;
+  await click(page, button);
+  await page.waitForSelector("#auth-overlay", { visible: true });
+  await page.waitForSelector(receipt, { hidden: true });
 });

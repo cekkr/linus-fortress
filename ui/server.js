@@ -2053,7 +2053,7 @@ app.get(
 app.get(
   "/api/sites/:site_id/health",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "GET", `/sites/${encodeURIComponent(req.params.site_id)}/health`);
+    const payload = await fortressRequestFor(req, "GET", `/sites/${encodeURIComponent(req.params.site_id)}/health`, undefined, { clientResponse: res });
     res.json(payload);
   })
 );

@@ -275,6 +275,8 @@ Website (PHP site) Pydantic models and record helpers; execution lives in server
 - **Database operations:** use the container's local socket and stream credentials and provisioning SQL through the LXD file API to an owner-only staging file. Unlink the input before starting the client. Do not expose SQL client stderr through the API or audit log. During rollback, the database must be dedicated to the site and quiescent. Database and document-root recovery are attempted independently.
 - **Common mistakes:** always return `sanitize_site_record(...)` from routes, never the raw record.
 
+- **Sites Home health:** The Sites app uses the existing scoped health endpoint for its on-demand check. Keep receipts in memory, clear them on access loss, omit raw command output, and relay the API request ID through the UI proxy.
+
 ### [`py/fortress/migrations.py`](py/fortress/migrations.py)
 
 Schema-registry migrations for JSON stores.

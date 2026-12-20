@@ -530,7 +530,7 @@ Body:
 - Query params: `service` (`apache|nginx|php-fpm|app`), `lines` (default `200`), optional `since` timestamp.
 
 #### `GET /sites/{site_id}/health` (permission `sites_read`)
-- Returns health check status and any failed checks.
+- Returns health check status and any failed checks. In Lizard UI, **Sites → Check health** shows results for the document root, web server, PHP-FPM, and database service on the site card, with the request ID for audit lookup. It does not restart services.
 
 #### `POST /sites/{site_id}/services/restart` (permission `sites_manage`)
 - Restarts one or more site services (defaults to web + PHP-FPM).
