@@ -4461,24 +4461,82 @@ def backup_site(site_id: str, payload: SiteBackupRequest, x_api_key: Optional[st
         audit_api("sites_backup", target=site_id, details={"backup_id": backup_id, "include_db": bool(dump_path)})
         return {"message": "Backup created", "backup_id": backup_id, "path": backup_path}
 
+def _plan_site_rollback(
+    sites: Dict[str, Dict[str, Any]], record: Dict[str, Any], site_id: str, backup_id: str,
+) -> Tuple[str, os.stat_result, str, Optional[str], Optional[Dict[str, Any]]]:
+    container_name = record["container_name"]
+    backup_path, meta_path = _site_backup_paths(backup_id)
+    meta = load_json_dict(meta_path, label="Site backup metadata")
+    if meta.get("site_id") != site_id or meta.get("container_name", container_name) != container_name:
+        raise HTTPException(404, "Backup not found")
+    try:
+        archive = os.stat(backup_path)
+    except FileNotFoundError:
+        raise HTTPException(404, "Backup not found") from None
+    except OSError:
+        raise HTTPException(500, "Could not read backup information") from None
+    if not stat.S_ISREG(archive.st_mode):
+        raise HTTPException(404, "Backup not found")
+    if archive.st_size == 0:
+        raise HTTPException(409, "Backup archive is empty")
+    docroot = _validate_site_docroot(record["docroot"])
+    dump_name = f"{backup_id}.sql" if meta.get("include_database") else None
+    database = _site_rollback_database(sites, record, site_id) if dump_name else None
+    if database and meta.get("database_name", database["name"]) != database["name"]:
+        raise HTTPException(409, "Site backup database does not match the current site binding")
+    return backup_path, archive, docroot, dump_name, database
+
+
+def _site_rollback_revision(
+    site_id: str, backup_id: str, container_name: str, archive: os.stat_result, docroot: str,
+    database: Optional[Dict[str, Any]], restart_services: bool,
+) -> str:
+    # Optimistic concurrency marker, not archive authentication or authorization.
+    data = (
+        site_id, backup_id, container_name, archive.st_dev, archive.st_ino,
+        archive.st_size, archive.st_mtime_ns, archive.st_ctime_ns, docroot,
+        database and (database["name"], database["username"]), restart_services,
+    )
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
+@app.get("/sites/{site_id}/rollback/plan")
+def plan_site_rollback(
+    site_id: str, backup_id: str, restart_services: bool = True,
+    x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None),
+):
+    action = "sites_rollback_plan"
+    auth_context = authorize(action, "sites_manage", x_api_key, x_user_token)
+    with _site_mutation(action, auth_context, site_id) as (sites, record):
+        _, archive, docroot, _, database = _plan_site_rollback(sites, record, site_id, backup_id)
+        result = {
+            "site_id": site_id,
+            "backup_id": backup_id,
+            "container_name": record["container_name"],
+            "docroot": docroot,
+            "archive_bytes": archive.st_size,
+            "includes_database": database is not None,
+            "restart_services": restart_services,
+            "revision": _site_rollback_revision(
+                site_id, backup_id, record["container_name"], archive, docroot, database, restart_services,
+            ),
+        }
+        audit_api(action, target=site_id, details={"backup_id": backup_id, "includes_database": database is not None})
+        return result
+
+
 @app.post("/sites/{site_id}/rollback")
 def rollback_site(site_id: str, payload: SiteRollbackRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
     auth_context = authorize("sites_rollback", "sites_manage", x_api_key, x_user_token)
     with _site_mutation("sites_rollback", auth_context, site_id) as (sites, record):
         container_name = record["container_name"]
-        backup_path, meta_path = _site_backup_paths(payload.backup_id)
-        meta = load_json_dict(meta_path, label="Site backup metadata")
-        if (
-            meta.get("site_id") != site_id
-            or meta.get("container_name", container_name) != container_name
-            or not os.path.isfile(backup_path)
-        ):
-            raise HTTPException(status_code=404, detail="Backup not found")
-        docroot = _validate_site_docroot(record["docroot"])
-        dump_name = f"{payload.backup_id}.sql" if meta.get("include_database") else None
-        database = _site_rollback_database(sites, record, site_id) if dump_name else None
-        if database and meta.get("database_name", database["name"]) != database["name"]:
-            raise HTTPException(409, "Site backup database does not match the current site binding")
+        backup_path, archive, docroot, dump_name, database = _plan_site_rollback(sites, record, site_id, payload.backup_id)
+        if payload.plan_revision is not None:
+            current = _site_rollback_revision(
+                site_id, payload.backup_id, container_name, archive, docroot, database, payload.restart_services,
+            )
+            if payload.plan_revision != current:
+                raise HTTPException(409, "Rollback plan changed; check the backup again")
         with _site_staging_dir(container_name) as staging:
             archive_path = f"{staging}/archive.tar.gz"
             input_dump = f"{staging}/restore-database.sql"

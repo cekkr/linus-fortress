@@ -962,7 +962,7 @@ async function resumePendingWizard() {
   }
   if (scopedRecipe) state.wizard.recipe.target = snapshot.container;
   if (snapshot.mode !== "system-upgrade") {
-    const maxRestoredStep = snapshot.mode === "network" ? 0 : scopedRecipe ? 1 : snapshot.maxStep;
+    const maxRestoredStep = ["network", "site-rollback"].includes(snapshot.mode) ? 0 : scopedRecipe ? 1 : snapshot.maxStep;
     state.wizard.maxStep = Math.min(snapshot.maxStep, maxRestoredStep);
     state.wizard.step = Math.min(snapshot.step, maxRestoredStep);
     state.wizard.prevStep = state.wizard.step;
@@ -1426,6 +1426,7 @@ function resetSiteRollbackWizard(siteId) {
     site_id: siteId || "",
     backup_id: "",
     restart_services: true,
+    review: null,
   };
 }
 
@@ -1538,10 +1539,15 @@ function setWizardStep(nextStep) {
     state.wizard.maxStep = Math.min(state.wizard.maxStep, 1);
   }
   if ((state.wizard.mode === "network" || state.wizard.mode === "accounts") && bounded === 0) state.wizard.maxStep = 0;
+  if (state.wizard.mode === "site-rollback" && bounded === 0) {
+    state.wizard.siteRollback.review = null;
+    state.wizard.maxStep = 0;
+  }
 }
 
 function closeWizardState() {
   state.wizard.accounts = null;
+  if (state.wizard.mode === "site-rollback") state.wizard.siteRollback.review = null;
   if (state.wizard.mode === "recipe-apply") resetRecipeWizard();
   if (state.wizard.mode === "network") state.wizard.network = null;
   state.wizard.active = false;
@@ -6019,8 +6025,9 @@ function renderWizard() {
     }
   } else if (wizard.mode === "site-rollback") {
     const siteId = wizard.siteRollback.site_id;
-    steps = ["Rollback", "Confirm"];
+    steps = ["Backup", "Review rollback"];
     if (wizard.step === 0) {
+      nextLabel = wizard.busy ? "Checking backup..." : "Check backup";
       bodyMarkup = `
         <div class="wizard-field">
           <label for="wiz-site-rollback-id">Site</label>
@@ -6038,14 +6045,21 @@ function renderWizard() {
         </div>
       `;
     } else {
-      nextLabel = wizard.busy ? "Rolling back..." : "Rollback";
-      bodyMarkup = `
-        <div>Rollback site ${escapeHtml(siteId || "(missing)")}.</div>
+      const plan = wizard.siteRollback.review;
+      nextLabel = wizard.busy ? "Rolling back..." : "Restore backup";
+      bodyMarkup = plan ? `
+        <div class="event-item" role="status">Compatibility checks passed. Nothing has been restored yet.</div>
         <div class="preview-meta">
-          <div><strong>Backup</strong><span>${escapeHtml(wizard.siteRollback.backup_id || "(missing)")}</span></div>
-          <div><strong>Restart</strong><span>${wizard.siteRollback.restart_services ? "yes" : "no"}</span></div>
+          <div><strong>Site</strong><span>${escapeHtml(plan.site_id)}</span></div>
+          <div><strong>Container</strong><span>${escapeHtml(plan.container_name)}</span></div>
+          <div><strong>Document root to replace</strong><span>${escapeHtml(plan.docroot)}</span></div>
+          <div><strong>Backup</strong><span>${escapeHtml(plan.backup_id)} · ${escapeHtml(formatBackupSize(plan.archive_bytes))}</span></div>
+          <div><strong>Database</strong><span>${plan.includes_database ? "Replace from this backup" : "Leave unchanged"}</span></div>
+          <div><strong>Restart services</strong><span>${plan.restart_services ? "yes" : "no"}</span></div>
+          ${plan.requestId ? `<div><strong>Request ID</strong><span><code>${escapeHtml(plan.requestId)}</code></span></div>` : ""}
         </div>
-      `;
+        <p>Stop application writes before restoring. This check does not verify archive contents, guest disk space, or database grants.</p>
+      ` : '<div>Go back and check the backup before restoring.</div>';
     }
   } else if (wizard.mode === "site-services") {
     const siteId = wizard.siteServices.site_id;
@@ -7634,6 +7648,10 @@ function updateAdminUI() {
 
 function showAdminOverlay(message) {
   clearSiteHealth();
+  if (state.wizard.mode === "site-rollback") {
+    closeWizardState();
+    renderWizard();
+  }
   state.admin.active = false;
   closeAdminSecurity();
   closeAdminActivity();
@@ -7985,7 +8003,7 @@ function showAuthOverlay(message) {
   clearImagePresetState();
   state.tokenInventory = null;
   state.containerBackups.clear();
-  if (state.wizard.mode === "container-restore") {
+  if (["container-restore", "site-rollback"].includes(state.wizard.mode)) {
     closeWizardState();
     renderWizard();
   }
@@ -9978,8 +9996,54 @@ async function handleAction(actionId, node, params = {}) {
   logEvent("error", `Unhandled action: ${actionId}`);
 }
 
+function siteRollbackInput(form) {
+  return {
+    site_id: form.site_id.trim(),
+    backup_id: form.backup_id.trim(),
+    restart_services: Boolean(form.restart_services),
+  };
+}
+
+async function reviewSiteRollback() {
+  const form = state.wizard.siteRollback;
+  const input = siteRollbackInput(form);
+  if (!input.site_id || !input.backup_id) {
+    state.wizard.error = "Site ID and backup ID are required";
+    renderWizard();
+    return;
+  }
+  const ownsWizard = () => state.wizard.mode === "site-rollback" && state.wizard.siteRollback === form;
+  state.wizard.busy = true;
+  state.wizard.error = null;
+  renderWizard();
+  try {
+    const query = new URLSearchParams({ backup_id: input.backup_id, restart_services: String(input.restart_services) });
+    const plan = await apiRequest(`/api/sites/${encodeURIComponent(input.site_id)}/rollback/plan?${query}`, { withRequestId: true });
+    if (!ownsWizard()) return;
+    if (JSON.stringify(input) !== JSON.stringify(siteRollbackInput(form))) {
+      throw new Error("The inputs changed. Check the backup again.");
+    }
+    if (!plan || plan.site_id !== input.site_id || plan.backup_id !== input.backup_id
+      || plan.restart_services !== input.restart_services || typeof plan.includes_database !== "boolean"
+      || typeof plan.container_name !== "string" || typeof plan.docroot !== "string"
+      || !Number.isSafeInteger(plan.archive_bytes) || plan.archive_bytes <= 0
+      || typeof plan.revision !== "string" || !plan.revision) {
+      throw new Error("The API did not return a valid rollback plan.");
+    }
+    form.review = plan;
+    setWizardStep(1);
+  } catch (error) {
+    if (ownsWizard()) state.wizard.error = backupMessage(error.message || "Could not check the backup.", error.requestId);
+  } finally {
+    if (ownsWizard()) {
+      state.wizard.busy = false;
+      renderWizard();
+    }
+  }
+}
+
 async function handleWizardAction(action, payload = {}) {
-  if (!state.wizard.active || (state.wizard.busy && ["container-restore", "recipe-apply", "network"].includes(state.wizard.mode))) {
+  if (!state.wizard.active || (state.wizard.busy && ["container-restore", "recipe-apply", "network", "site-rollback"].includes(state.wizard.mode))) {
     return;
   }
   if (action === "add-image") {
@@ -10061,6 +10125,10 @@ async function handleWizardAction(action, payload = {}) {
     return;
   }
   if (action === "next") {
+    if (state.wizard.mode === "site-rollback" && state.wizard.step === 0) {
+      await reviewSiteRollback();
+      return;
+    }
     if (state.wizard.mode === "system-upgrade") {
       const upgrade = state.wizard.upgrade;
       if (state.wizard.step === 0) {
@@ -10159,11 +10227,13 @@ async function handleWizardAction(action, payload = {}) {
     const recipeAttempt = state.wizard.mode === "recipe-apply" ? state.wizard.recipe : null;
     const networkAttempt = state.wizard.mode === "network" ? state.wizard.network : null;
     const accountAttempt = state.wizard.mode === "accounts" ? state.wizard.accounts : null;
+    const rollbackAttempt = state.wizard.mode === "site-rollback" ? state.wizard.siteRollback : null;
     const ownsWizard = () =>
       (!restoreAttempt || (state.wizard.mode === "container-restore" && state.wizard.containerRestore === restoreAttempt)) &&
       (!recipeAttempt || (state.wizard.mode === "recipe-apply" && state.wizard.recipe === recipeAttempt)) &&
       (!networkAttempt || (state.wizard.mode === "network" && state.wizard.network === networkAttempt)) &&
-      (!accountAttempt || (state.wizard.mode === "accounts" && state.wizard.accounts === accountAttempt));
+      (!accountAttempt || (state.wizard.mode === "accounts" && state.wizard.accounts === accountAttempt)) &&
+      (!rollbackAttempt || (state.wizard.mode === "site-rollback" && state.wizard.siteRollback === rollbackAttempt));
     state.wizard.busy = true;
     state.wizard.error = null;
     renderWizard();
@@ -10556,24 +10626,23 @@ async function handleWizardAction(action, payload = {}) {
           closeWizardState();
           refreshBackupHome();
         }
-      } else if (state.wizard.mode === "site-rollback") {
-        const siteId = state.wizard.siteRollback.site_id.trim();
-        const backupId = state.wizard.siteRollback.backup_id.trim();
-        if (!siteId || !backupId) {
-          throw new Error("Site ID and backup ID are required");
+      } else if (rollbackAttempt) {
+        const { site_id: siteId, ...payload } = siteRollbackInput(rollbackAttempt);
+        const plan = rollbackAttempt.review;
+        if (!plan || plan.site_id !== siteId || plan.backup_id !== payload.backup_id
+          || plan.restart_services !== payload.restart_services) {
+          setWizardStep(0);
+          throw new Error("Check the backup again before restoring.");
         }
-        const payload = {
-          backup_id: backupId,
-          restart_services: Boolean(state.wizard.siteRollback.restart_services),
-        };
         const response = await apiRequest(`/api/sites/${encodeURIComponent(siteId)}/rollback`, {
           method: "POST",
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, plan_revision: plan.revision }),
+          withRequestId: true,
         });
-        logEvent("success", response.message || `Rollback started for ${siteId}`);
+        if (!ownsWizard()) return;
+        logEvent("success", backupMessage(response.message || `Rollback complete for ${siteId}`, response.requestId));
+        closeWizardState();
         await loadSiteDetails(siteId, { includeBackups: true, silent: true });
-        state.wizard.active = false;
-        state.wizard.mode = null;
       } else if (state.wizard.mode === "site-services") {
         const siteId = state.wizard.siteServices.site_id.trim();
         if (!siteId) {
@@ -10681,7 +10750,8 @@ async function handleWizardAction(action, payload = {}) {
     } catch (err) {
       const message = err.message || "Wizard action failed";
       if (ownsWizard()) {
-        state.wizard.error = (networkAttempt || accountAttempt) && err.requestId ? `${message} (Request ID ${err.requestId})` : message;
+        if (rollbackAttempt && err.status === 409) setWizardStep(0);
+        state.wizard.error = (networkAttempt || accountAttempt || rollbackAttempt) && err.requestId ? `${message} (Request ID ${err.requestId})` : message;
       } else {
         logEvent("error", message);
       }

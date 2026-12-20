@@ -519,8 +519,12 @@ Body:
 - Returns a unique `backup_id`. The optional label must be printable and omit path separators.
 - Database backups record the database name. Keep these archives readable only by trusted operators.
 
+#### `GET /sites/{site_id}/rollback/plan` (permission `sites_manage`, scoped to the site's container)
+- Supply `backup_id` and optionally `restart_services=false`. The plan reports the target container and document root, archive size, whether the database will be replaced, and a revision. It checks metadata and the database binding without running any guest commands. It does not verify archive contents, free space, or database grants.
+- In Lizard UI, **Check backup** opens the review before **Restore backup**. From the CLI, run `fortress-cli sites rollback SITE BACKUP --plan`. To require the same reviewed plan when applying, pass `--plan-revision REVISION` with the same restart option.
+
 #### `POST /sites/{site_id}/rollback` (permission `sites_manage`)
-- Restores a backup listed for the site by `GET /sites/{site_id}/backups`. A missing archive or mismatched backup metadata returns `404`. A malformed identifier returns `400`.
+- Restores a backup listed for the site by `GET /sites/{site_id}/backups`. A missing archive or mismatched backup metadata returns `404`. A malformed identifier returns `400`. An optional `plan_revision` returns `409` if the destination, archive stamp, database binding, or restart option changed since review.
 - For backups containing a database dump, stop application writes and schema changes before rollback. Use a dedicated local MySQL or MariaDB database and an account with a direct `ALL PRIVILEGES` grant on it. The account also needs to be able to dump its routines, events, and triggers. Leave space under `/tmp` for both the staged backup and the recovery checkpoint.
 - Fortress checks the current database binding against backups that record a database name. It rejects a changed binding, a shared database registered to another site in the same container, or missing database-wide privileges with `409`. Legacy archives use the current binding.
 - Fortress checkpoints the database before replacing site files. If the SQL import or a requested service restart fails, it restores the previous database and attempts file recovery independently. If the database was absent before rollback, recovery removes the one created by the failed operation.

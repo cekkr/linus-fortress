@@ -28,7 +28,7 @@ function json(res, status, payload) {
 }
 
 function fixtureApi() {
-  const state = { seen: [], verifyingAllowed: false, expiry: false, queued: false, restores: [], restored: [], healthMode: "degraded" };
+  const state = { seen: [], verifyingAllowed: false, expiry: false, queued: false, restores: [], restored: [], healthMode: "degraded", siteRestoreRequests: [], planStale: false };
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const route = url.pathname;
@@ -51,6 +51,29 @@ function fixtureApi() {
     }
     if (route === "/sites/demo/backups") return json(res, 200, { backups: [] });
     if (route === "/sites/demo/tls/status") return json(res, 200, { tls_status: { status: "disabled" } });
+    if (route === "/sites/demo/rollback/plan" && req.method === "GET") {
+      res.setHeader("X-Fortress-Request-ID", "fixture-rollback-plan");
+      const backup = url.searchParams.get("backup_id");
+      if (backup !== "demo-backup") return json(res, 404, { detail: "Backup not found" });
+      const restart = url.searchParams.get("restart_services") === "true";
+      return json(res, 200, {
+        site_id: "demo", backup_id: backup, container_name: "web01", docroot: "/srv/demo",
+        archive_bytes: 4096, includes_database: true, restart_services: restart, revision: `review-${restart}`,
+      });
+    }
+    if (route === "/sites/demo/rollback" && req.method === "POST") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        state.siteRestoreRequests.push(JSON.parse(body));
+        res.setHeader("X-Fortress-Request-ID", "fixture-rollback-receipt");
+        return state.planStale
+          ? json(res, 409, { detail: "Rollback plan changed; check the backup again" })
+          : json(res, 200, { message: "Rollback complete" });
+      });
+      return;
+    }
+
     if (route === "/sites/demo/health") {
       res.setHeader("X-Fortress-Request-ID", `fixture-health-${state.healthMode}`);
       if (state.healthMode === "denied") return json(res, 403, { detail: "Permission denied" });
@@ -336,4 +359,60 @@ test("Sites Home shows current health and request receipts at phone width", { ti
   await click(page, button);
   await page.waitForSelector("#auth-overlay", { visible: true });
   await page.waitForSelector(receipt, { hidden: true });
+});
+
+test("site rollback checks compatibility and requires a fresh review after a stale plan", { timeout: 30000 }, async (t) => {
+  let puppeteer;
+  try { puppeteer = await import("puppeteer"); } catch {
+    t.skip("Puppeteer not installed");
+    return;
+  }
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "fortress-ui-site-rollback-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const { server, state } = fixtureApi();
+  const apiPort = await listen(server);
+  t.after(() => server.close());
+  const ui = await startUi(t, apiPort, directory);
+  const browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setViewport({ width: 390, height: 844 });
+  await page.setRequestInterception(true);
+  page.on("request", (req) => (req.url().startsWith(ui) ? req.continue() : req.abort()).catch(() => {}));
+  await page.goto(ui, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#auth-token", { visible: true });
+  await page.type("#auth-token", `user-token:${token}`);
+  await page.click('#auth-form button[type="submit"]');
+  await page.waitForSelector("#auth-overlay", { hidden: true });
+  await openCard(page, "sites");
+
+  await click(page, '[data-action-id="site-rollback"][data-site="demo"]');
+  const next = '#wizard [data-wizard-action="next"]';
+  const backup = "#wiz-site-backup-id";
+  await page.locator(backup).fill("not-our-backup");
+  await click(page, next);
+  await waitForText(page, "#wizard .event-item.error", "Backup not found");
+  assert.deepEqual(state.siteRestoreRequests, []);
+
+  await page.locator(backup).fill("demo-backup");
+  await click(page, next);
+  await waitForText(page, "#wizard", "fixture-rollback-plan");
+  await waitForText(page, "#wizard", "Replace from this backup");
+  assert.deepEqual(state.siteRestoreRequests, []);
+  state.planStale = true;
+  await click(page, next);
+  await waitForText(page, "#wizard .event-item.error", "Rollback plan changed");
+  await page.waitForSelector(backup, { visible: true });
+  assert.equal(state.siteRestoreRequests[0].plan_revision, "review-true");
+
+  state.planStale = false;
+  await click(page, "#wiz-site-rollback-restart");
+  await click(page, next);
+  await waitForText(page, "#wizard", "fixture-rollback-plan");
+  assert.equal(state.siteRestoreRequests.length, 1);
+  await click(page, next);
+  await page.waitForSelector("#wizard-stage", { hidden: true });
+  assert.deepEqual(state.siteRestoreRequests[1], {
+    backup_id: "demo-backup", restart_services: false, plan_revision: "review-false",
+  });
 });

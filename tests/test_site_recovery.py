@@ -252,6 +252,55 @@ class SiteRecoveryTests(unittest.TestCase):
 
         return self.server.SiteRollbackRequest(backup_id=backup_id, restart_services=False)
 
+    def test_rollback_plan_is_read_only_scoped_and_checks_the_reviewed_destination(self):
+        payload = self.database_backup()
+        plan = self.server.plan_site_rollback(
+            "app", payload.backup_id, False, x_api_key=None, x_user_token="scoped",
+        )
+        self.assertEqual(plan["container_name"], "alpha")
+        self.assertEqual(plan["docroot"], str(self.docroot))
+        self.assertTrue(plan["includes_database"])
+        self.assertFalse(plan["restart_services"])
+        self.assertGreater(plan["archive_bytes"], 0)
+        self.assertNotIn("database", plan)
+        self.assertEqual(len(plan["revision"]), 64)
+        self.assert_audit("sites_rollback_plan", "success")
+
+        with self.assertRaises(HTTPException) as caught:
+            self.server.plan_site_rollback("app", payload.backup_id, False, x_api_key=None, x_user_token="missing")
+        self.assertEqual(caught.exception.status_code, 401)
+
+        site_path = Path(self.server.SITES_DB)
+        sites = json.loads(site_path.read_text())
+        sites["app"]["container_name"] = "beta"
+        site_path.write_text(json.dumps(sites))
+        with self.assertRaises(HTTPException) as caught:
+            self.server.plan_site_rollback("app", payload.backup_id, False, x_api_key=None, x_user_token="scoped")
+        self.assertEqual(caught.exception.status_code, 403)
+
+        sites["app"]["container_name"] = "alpha"
+        sites["app"]["docroot"] = str(self.root / "different target")
+        site_path.write_text(json.dumps(sites))
+        payload.plan_revision = plan["revision"]
+        with self.assertRaises(HTTPException) as caught:
+            self.server.rollback_site("app", payload, x_api_key=None, x_user_token="scoped")
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("plan changed", caught.exception.detail)
+        self.exec_mock.assert_not_called()
+        self.push_mock.assert_not_called()
+        self.assert_previous_release()
+
+    def test_plan_rejects_an_empty_backup_without_guest_commands(self):
+        payload = self.database_backup()
+        archive = Path(self.server.SITE_BACKUP_DIR) / f"{payload.backup_id}.tar.gz"
+        archive.write_bytes(b"")
+        with self.assertRaises(HTTPException) as caught:
+            self.server.plan_site_rollback("app", payload.backup_id, False, x_api_key=None, x_user_token="scoped")
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assert_audit("sites_rollback_plan", "error")
+        self.exec_mock.assert_not_called()
+        self.push_mock.assert_not_called()
+
     def replace_with_backed_up_files(self, container, archive, docroot, **kwargs):
         # The shell checkpoint is exercised against real files. Stub the archive
         # extraction with a DB member exclusion, which requires GNU tar.
@@ -260,6 +309,9 @@ class SiteRecoveryTests(unittest.TestCase):
 
     def test_db_failure_during_rollback_restores_database_and_document_root(self):
         payload = self.database_backup()
+        payload.plan_revision = self.server.plan_site_rollback(
+            "app", payload.backup_id, False, x_api_key=None, x_user_token="scoped",
+        )["revision"]
 
         def import_dump(container, database, path, *, checkpoint=False):
             if not checkpoint:

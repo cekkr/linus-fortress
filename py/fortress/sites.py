@@ -130,6 +130,7 @@ class SiteBackupRequest(BaseModel):
 class SiteRollbackRequest(BaseModel):
     backup_id: str
     restart_services: bool = True
+    plan_revision: Optional[str] = None
 
 
 class SiteServiceActionRequest(BaseModel):

@@ -118,6 +118,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Next: Continue expanding route and site quick controls, container sub-app homes, and visual regression coverage for stage rendering.
 - Done: Verify the real-LXD image catalog workflow on GitHub Actions. The local image metadata and Fedora cloud alias checks passed on main.
 - Done: Add read-only, on-demand site health receipts in Sites Home and the site inspector, with per-check outcomes and request IDs.
+- Done: Preview site rollback impact in the CLI and Lizard before replacing live files. Bind the reviewed target, archive revision and restart options to the restore; return to review if anything changed.
 - Done: Add xterm.js Terminal app (host + recursive container sub-app) backed by server-side `/terminal/sessions*` APIs with delegated-token scope checks and OS-user mapping policies.
 - Next: Add terminal session recording/replay controls (opt-in, redacted) and alert hooks for suspicious shell activity patterns.
 - Next: Add optional WebSocket transport for terminal streams to reduce polling overhead on high-latency links.

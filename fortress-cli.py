@@ -814,7 +814,16 @@ def sites_command(args: argparse.Namespace) -> None:
         return
     if args.subcommand == "rollback":
         payload = {"backup_id": args.backup_id, "restart_services": not args.no_restart}
-        result = client.request("POST", f"/sites/{args.site_id}/rollback", json_body=payload, auth_override=auth_override)
+        if args.plan:
+            result = client.request(
+                "GET", f"/sites/{quote(args.site_id, safe='')}/rollback/plan",
+                params={"backup_id": args.backup_id, "restart_services": str(not args.no_restart).lower()},
+                auth_override=auth_override,
+            )
+        else:
+            if args.plan_revision is not None:
+                payload["plan_revision"] = args.plan_revision
+            result = client.request("POST", f"/sites/{quote(args.site_id, safe='')}/rollback", json_body=payload, auth_override=auth_override)
         print(json.dumps(result, indent=2))
         return
     if args.subcommand == "logs":
@@ -1636,6 +1645,9 @@ def build_parser() -> argparse.ArgumentParser:
     sites_rollback.add_argument("site_id")
     sites_rollback.add_argument("backup_id")
     sites_rollback.add_argument("--no-restart", action="store_true")
+    rollback_mode = sites_rollback.add_mutually_exclusive_group()
+    rollback_mode.add_argument("--plan", action="store_true", help="Check backup compatibility without restoring")
+    rollback_mode.add_argument("--plan-revision", help="Refuse the restore if the reviewed plan changed")
     sites_rollback.set_defaults(func=sites_command)
     sites_logs = sites_sub.add_parser("logs", help="Fetch site logs")
     sites_logs.add_argument("site_id")

@@ -1102,12 +1102,50 @@ paths:
                 $ref: "#/components/schemas/SiteBackupResponse"
         "400":
           description: Invalid backup label or document root
+  /sites/{site_id}/rollback/plan:
+    get:
+      summary: Check website rollback compatibility without restoring
+      description: Requires sites_manage and container scope. Does not read archive contents or run guest commands.
+      tags: [Sites]
+      parameters:
+        - in: path
+          name: site_id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: backup_id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: restart_services
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: The planned backup, destination, database action and revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SiteRollbackPlan"
+        "400":
+          description: Invalid backup identifier, document root, or database configuration
+        "401":
+          description: Authentication required
+        "403":
+          description: Insufficient permission or container scope
+        "404":
+          description: Site or its backup not found
+        "409":
+          description: Empty backup or incompatible database binding
   /sites/{site_id}/rollback:
     post:
       summary: Roll back a website to a backup
       tags: [Sites]
       description: |
-        Restores an archive with metadata matching the site. Same-site mutations are serialized.
+        Restores an archive with metadata matching the site. Same-site mutations are serialized. When supplied, plan_revision must still match.
         For a database-bearing backup, quiesce the dedicated local database before rollback.
         Fortress requires a direct database-wide grant and checkpoints the database before file
         replacement. An import or restart failure triggers independent database and file recovery.
@@ -1137,7 +1175,7 @@ paths:
         "404":
           description: Site or matching backup not found
         "409":
-          description: Changed or shared database binding, or insufficient database recovery privileges
+          description: Changed plan, empty backup, incompatible database binding, or insufficient recovery privileges
           content:
             application/json:
               schema:
@@ -5740,6 +5778,31 @@ components:
         restart_services:
           type: boolean
           default: true
+        plan_revision:
+          type: string
+          description: Optional revision from the plan endpoint; a changed plan returns 409.
+    SiteRollbackPlan:
+      type: object
+      required: [site_id, backup_id, container_name, docroot, archive_bytes, includes_database, restart_services, revision]
+      properties:
+        site_id:
+          type: string
+        backup_id:
+          type: string
+        container_name:
+          type: string
+        docroot:
+          type: string
+        archive_bytes:
+          type: integer
+          minimum: 1
+        includes_database:
+          type: boolean
+        restart_services:
+          type: boolean
+        revision:
+          type: string
+          description: Opaque compatibility revision for the exact target and options. Does not authenticate archive contents.
     SiteLogResponse:
       type: object
       properties:

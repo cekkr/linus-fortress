@@ -2021,10 +2021,25 @@ app.post(
   })
 );
 
+app.get(
+  "/api/sites/:site_id/rollback/plan",
+  asyncHandler(async (req, res) => {
+    const query = new URLSearchParams();
+    for (const key of ["backup_id", "restart_services"]) {
+      if (req.query[key] === undefined) continue;
+      if (typeof req.query[key] !== "string") return res.status(400).json({ error: `Invalid ${key} parameter` });
+      query.set(key, req.query[key]);
+    }
+    const route = `/sites/${encodeURIComponent(req.params.site_id)}/rollback/plan?${query}`;
+    const payload = await fortressRequestFor(req, "GET", route, undefined, { clientResponse: res });
+    res.json(payload);
+  })
+);
+
 app.post(
   "/api/sites/:site_id/rollback",
   asyncHandler(async (req, res) => {
-    const payload = await fortressRequestFor(req, "POST", `/sites/${encodeURIComponent(req.params.site_id)}/rollback`, req.body || {});
+    const payload = await fortressRequestFor(req, "POST", `/sites/${encodeURIComponent(req.params.site_id)}/rollback`, req.body || {}, { clientResponse: res });
     res.json(payload);
   })
 );
