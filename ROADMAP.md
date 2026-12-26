@@ -132,7 +132,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Add first-run delegated token prompts (server + client) with copy/paste helpers for UI/CLI bootstrap.
 - Done: On a freshly installed AlmaLinux 10.2 QEMU guest, initialize LXD 5.21.9 and verify the normal Lizard UI delegated-token sign-in with SELinux enforcing. Use signed snapd RPMs from the 10.2 EPEL stream because the newer policy from the default EPEL stream failed to load.
 - Done: Report the detected AlmaLinux minor release when Snap reports a SquashFS mount failure and the SELinux policy is missing. Keep Snap's exit status and direct the operator to matching signed EPEL packages.
-- Next: add CLI config crypto-versioning + re-encrypt stored secrets when hashing/crypto algorithms evolve.
+- Done: Version the CLI's stored credential format, read older values, and add `credentials status`, `upgrade`, and `rotate`. An interrupted key rotation is completed or undone by the next command.
 
 ## Path 10: Production HTTP hosting readiness (near term)
 ### Path 10.1: Firewall management + anti-DDoS

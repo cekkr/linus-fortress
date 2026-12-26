@@ -52,8 +52,8 @@ class CliCryptoTests(unittest.TestCase):
                 module.generate_rsa_keypair(bits=2048, passphrase=passphrase)
                 public_key = module.load_public_key()
                 private_key = module.load_private_key(passphrase)
-                ciphertext = module.encrypt_secret(secret, public_key)
-                plaintext = module.decrypt_secret(ciphertext, private_key)
+                ciphertext = module.cli_credentials.encrypt(secret, public_key, "api_key")
+                plaintext = module.cli_credentials.decrypt(ciphertext, private_key, "api_key")
                 self.assertEqual(secret, plaintext)
             finally:
                 sys.modules.pop(name, None)

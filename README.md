@@ -1407,6 +1407,13 @@ Common helpers include `recipes *`, `sites *`, `migrations *`, `system upgrade`,
    - `python fortress-cli.py system update-reload --mode auto` (add `--no-auto-stash` only when you want dirty-tree pulls to fail instead of stashing)
 3. Download an encrypted archive by its listed filename. Use `python fortress-cli.py backup verify ./foo.enc` to check integrity or `python fortress-cli.py backup decrypt ./foo.enc --output ./foo.tar.gz` to write a private decrypted archive. The verify and decrypt commands work offline with the backup password.
 
+Stored credentials carry a format number, so a later CLI can change the encryption and still read older files. Manage them with:
+- `python fortress-cli.py credentials status` shows the key size, fingerprint, and the format of each stored value. It needs no passphrase.
+- `python fortress-cli.py credentials upgrade` re-encrypts the stored values in the current format with the same key. The CLI prints a reminder on stderr while older values remain.
+- `python fortress-cli.py credentials rotate` creates a new keypair and moves every stored value to it. The new passphrase comes from `--new-passphrase`, then `FORTRESS_PASSPHRASE`, then a prompt. If the command is interrupted, the next command finishes the rotation or returns to the previous key.
+
+Older CLI versions cannot read upgraded values. Rotation protects the local files only: if someone may have copied them together with the passphrase, also revoke the credentials on the server.
+
 Recipe CLI examples:
 - Create a recipe: `python fortress-cli.py recipes create --name base-python --package python3 --package python3-pip`
 - Apply to a container: `python fortress-cli.py recipes apply base-python --container web01`

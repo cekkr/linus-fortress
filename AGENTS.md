@@ -331,7 +331,9 @@ Package markers only.
 
 Standalone client. Stores credentials in `~/.fortress-cli/config.json` encrypted with a passphrase-protected 4096-bit RSA keypair; decrypts backups locally.
 
-- **Key functions and subparts:** `setup_command` (keys, server URL, TLS mode/CA bundle), `CredentialContext.get_secret`, `FortressClient.request` / `stream_download` (`FORTRESS_API_KEY` / `FORTRESS_USER_TOKEN` env override stored secrets), `build_parser` (subcommands: `setup`, `info`, `call`, `status`, `api-users list|create|expire|delete` (`--ttl 30d` / `--expires-at` / `--never`, via `parse_duration_seconds`), `backup list|trigger|download|verify|decrypt`, `recipes`, `firewall`, `sites`, `packages list`, `migrations`, `system upgrade|upgrade-history|update-reload`, `tls renew`, `terminal open|read|write|resize|close`, `vms`, `hosts`), per-group `*_command` handlers.
+- **Credential format:** [`fortress.cli_credentials`](py/fortress/cli_credentials.py) writes scheme 2 (AES-256-GCM with an RSA-OAEP wrapped key, bound to the credential name) and still reads scheme 1 (a bare base64 RSA-OAEP string). A format change needs a new scheme number and a reader for every earlier one. `credentials rotate` writes `*.pem.pending` keys, then commits by saving a config with the new `keys.fingerprint`. `finish_rotation` runs before each config load and settles an interrupted rotation by comparing that fingerprint. Keep the config write as the only commit point.
+
+- **Key functions and subparts:** `setup_command` (keys, server URL, TLS mode/CA bundle), `CredentialContext.get_secret`, `FortressClient.request` / `stream_download` (`FORTRESS_API_KEY` / `FORTRESS_USER_TOKEN` env override stored secrets), `build_parser` (subcommands: `setup`, `credentials status|upgrade|rotate`, `info`, `call`, `status`, `api-users list|create|expire|delete` (`--ttl 30d` / `--expires-at` / `--never`, via `parse_duration_seconds`), `backup list|trigger|download|verify|decrypt`, `recipes`, `firewall`, `sites`, `packages list`, `migrations`, `system upgrade|upgrade-history|update-reload`, `tls renew`, `terminal open|read|write|resize|close`, `vms`, `hosts`), per-group `*_command` handlers.
 - **Tests:** [`tests/test_cli_crypto.py`](tests/test_cli_crypto.py), [`tests/test_cli_terminal.py`](tests/test_cli_terminal.py), [`tests/test_cli_api_users.py`](tests/test_cli_api_users.py).
 - **Common mistakes:** a new API route needs a CLI handler and parser entry. Container lifecycle, routing, package mutations, and monitoring use `call`.
 - **Client VM recovery:** `vms create --json-file ... --use-existing-disk --disk-path ...` reads configuration on the client and registers an already staged server-side QCOW2 disk. `--disk-path` overrides the JSON path in this mode. The API requires `vm_manage` and `vm_import` and registers the VM stopped after checking its disk.
@@ -687,6 +689,10 @@ Release: servers update via `git pull` (`/system/update-reload` or `restart.sh`)
 - Container lifecycle, snapshots, exec, scope and connectivity → [`tests/test_container_routes.py`](tests/test_container_routes.py)
 - Site models and site mutation serialization → [`tests/test_sites.py`](tests/test_sites.py), [`tests/test_permissions_matrix.py`](tests/test_permissions_matrix.py)
 - Terminal helpers → [`tests/test_terminal.py`](tests/test_terminal.py)
+- CLI credential formats, upgrade, and interrupted key rotation → [`tests/test_cli_credentials.py`](tests/test_cli_credentials.py)
+- Update branch pinning and signature policy → [`tests/test_updates.py`](tests/test_updates.py)
+- Alert webhook transitions, signing, and retries → [`tests/test_webhooks.py`](tests/test_webhooks.py)
+- Unfinished site operations and database binding checks → [`tests/test_site_recovery.py`](tests/test_site_recovery.py)
 - CLI crypto, terminal, and api-users expiry commands → [`tests/test_cli_crypto.py`](tests/test_cli_crypto.py), [`tests/test_cli_terminal.py`](tests/test_cli_terminal.py), [`tests/test_cli_api_users.py`](tests/test_cli_api_users.py)
 - UI admin gate, proxying, rendering, visuals → [`ui/tests/`](ui/tests/)
 - Wizard keyboard/swipe navigation and resume, Debug export, fast-action ordering → [`ui/tests/wizard_nav_resume_debug.test.js`](ui/tests/wizard_nav_resume_debug.test.js)

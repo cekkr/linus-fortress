@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import sys
+import tempfile
 import textwrap
 from dataclasses import dataclass, field
 from getpass import getpass
@@ -24,10 +27,11 @@ from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import quote
 
 import requests
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "py"))
+from fortress import cli_credentials
 from fortress.backups import InvalidBackup, backup_output, decrypt_backup
 
 
@@ -35,7 +39,10 @@ CONFIG_DIR = Path(os.environ.get("FORTRESS_HOME", Path.home() / ".fortress-cli")
 CONFIG_PATH = CONFIG_DIR / "config.json"
 PRIVATE_KEY_PATH = CONFIG_DIR / "private_key.pem"
 PUBLIC_KEY_PATH = CONFIG_DIR / "public_key.pem"
+PENDING_PRIVATE_KEY_PATH = CONFIG_DIR / "private_key.pem.pending"
+PENDING_PUBLIC_KEY_PATH = CONFIG_DIR / "public_key.pem.pending"
 DEFAULT_KEY_BITS = 4096
+MIN_KEY_BITS = 2048
 DEFAULT_TIMEOUT = 60
 
 
@@ -44,7 +51,59 @@ class FortressCLIError(RuntimeError):
 
 
 def ensure_storage_dir() -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """Atomically replace a file that only its owner can read."""
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
+        raise
+
+
+@contextlib.contextmanager
+def storage_lock():
+    ensure_storage_dir()
+    fd = os.open(CONFIG_DIR / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def finish_rotation() -> None:
+    """Complete or drop a key rotation that stopped partway. The saved config decides which key is current."""
+    if not PENDING_PRIVATE_KEY_PATH.exists() and not PENDING_PUBLIC_KEY_PATH.exists():
+        return
+    with storage_lock():
+        # Another process may have finished while we waited for the lock.
+        if not PENDING_PUBLIC_KEY_PATH.exists():
+            if PENDING_PRIVATE_KEY_PATH.exists():
+                PENDING_PRIVATE_KEY_PATH.unlink()
+            return
+        config = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
+        pending = serialization.load_pem_public_key(PENDING_PUBLIC_KEY_PATH.read_bytes())
+        _settle_pending_keys(config.get("keys", {}).get("fingerprint") == cli_credentials.fingerprint(pending))
+
+
+def _settle_pending_keys(committed: bool) -> None:
+    # The public key goes last because its pending copy identifies the rotation.
+    for source, target in ((PENDING_PRIVATE_KEY_PATH, PRIVATE_KEY_PATH), (PENDING_PUBLIC_KEY_PATH, PUBLIC_KEY_PATH)):
+        if not source.exists():
+            continue
+        if committed:
+            os.replace(source, target)
+        else:
+            source.unlink()
 
 
 def keys_exist() -> bool:
@@ -68,9 +127,14 @@ def get_passphrase(confirm: bool = False, preset: Optional[str] = None) -> str:
     return first
 
 
-def generate_rsa_keypair(bits: int = DEFAULT_KEY_BITS, passphrase: Optional[str] = None) -> str:
+def generate_rsa_keypair(
+    bits: int = DEFAULT_KEY_BITS, passphrase: Optional[str] = None,
+    private_path: Path = PRIVATE_KEY_PATH, public_path: Path = PUBLIC_KEY_PATH,
+) -> str:
     """Generate a RSA keypair and persist it to disk. Returns the passphrase used."""
     ensure_storage_dir()
+    if bits < MIN_KEY_BITS:
+        raise FortressCLIError(f"Key size must be at least {MIN_KEY_BITS} bits")
     passphrase = get_passphrase(confirm=True, preset=passphrase)
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
     private_bytes = private_key.private_bytes(
@@ -83,9 +147,8 @@ def generate_rsa_keypair(bits: int = DEFAULT_KEY_BITS, passphrase: Optional[str]
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    PRIVATE_KEY_PATH.write_bytes(private_bytes)
-    PUBLIC_KEY_PATH.write_bytes(public_bytes)
-    print(f"Generated {bits}-bit RSA keypair under {CONFIG_DIR}")
+    write_private(private_path, private_bytes)
+    write_private(public_path, public_bytes)
     return passphrase
 
 
@@ -107,39 +170,36 @@ def load_public_key():
         raise FortressCLIError("Public key missing, run `fortress-cli setup` first") from exc
 
 
-def load_private_key(passphrase: Optional[str] = None):
-    if not PRIVATE_KEY_PATH.exists():
+def load_private_key(passphrase: Optional[str] = None, path: Path = PRIVATE_KEY_PATH):
+    if not path.exists():
         raise FortressCLIError("Private key missing, run `fortress-cli setup` first")
     pw = passphrase or get_passphrase()
     try:
-        return serialization.load_pem_private_key(PRIVATE_KEY_PATH.read_bytes(), password=pw.encode())
+        return serialization.load_pem_private_key(path.read_bytes(), password=pw.encode())
     except ValueError as exc:
         raise FortressCLIError("Unable to unlock private key (wrong passphrase?)") from exc
 
 
-def encrypt_secret(raw: str, public_key) -> str:
-    ciphertext = public_key.encrypt(
-        raw.encode(),
-        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
-    )
-    return base64.b64encode(ciphertext).decode()
-
-
-def decrypt_secret(ciphertext: str, private_key) -> str:
-    data = base64.b64decode(ciphertext.encode())
-    plaintext = private_key.decrypt(
-        data,
-        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
-    )
-    return plaintext.decode()
+def decrypt_stored(stored: Dict[str, Any], name: str, private_key) -> str:
+    try:
+        return cli_credentials.decrypt(stored[name], private_key, name)
+    except cli_credentials.UnknownScheme as exc:
+        raise FortressCLIError("Stored credentials were written by a newer fortress-cli. Update this client.") from exc
+    except ValueError as exc:
+        raise FortressCLIError(
+            "Stored credentials cannot be decrypted. This usually means the CLI keypair was reset "
+            "or the config was copied from another machine. Re-run `fortress-cli setup --force-keys` "
+            "and re-enter the API key/token (or clear stored secrets with empty values)."
+        ) from exc
 
 
 def save_config(config: Dict[str, Any]) -> None:
     ensure_storage_dir()
-    CONFIG_PATH.write_text(json.dumps(config, indent=2))
+    write_private(CONFIG_PATH, json.dumps(config, indent=2).encode())
 
 
 def load_config() -> Dict[str, Any]:
+    finish_rotation()
     if not CONFIG_PATH.exists():
         raise FortressCLIError("Configuration not initialized. Run `fortress-cli setup` first.")
     return json.loads(CONFIG_PATH.read_text())
@@ -223,15 +283,9 @@ class CredentialContext:
             return None
         if name in self.cache:
             return self.cache[name]
-        private_key = self.unlock(passphrase)
-        try:
-            secret = decrypt_secret(value, private_key)
-        except ValueError as exc:
-            raise FortressCLIError(
-                "Stored credentials cannot be decrypted. This usually means the CLI keypair was reset "
-                "or the config was copied from another machine. Re-run `fortress-cli setup --force-keys` "
-                "and re-enter the API key/token (or clear stored secrets with empty values)."
-            ) from exc
+        secret = decrypt_stored(stored, name, self.unlock(passphrase))
+        if cli_credentials.scheme_of(value) < cli_credentials.CURRENT_SCHEME and not self.cache:
+            print("Stored credentials use an older format. Run `fortress-cli credentials upgrade`.", file=sys.stderr)
         self.cache[name] = secret
         return secret
 
@@ -319,10 +373,12 @@ class FortressClient:
 
 def setup_command(args: argparse.Namespace) -> None:
     ensure_storage_dir()
+    finish_rotation()
     passphrase_used: Optional[str] = None
     keys_regenerated = args.force_keys or not keys_exist()
     if keys_regenerated:
         passphrase_used = generate_rsa_keypair(bits=args.key_bits, passphrase=args.key_passphrase)
+        print(f"Generated {args.key_bits}-bit RSA keypair under {CONFIG_DIR}")
     else:
         print("Existing RSA keypair found, keeping current keys.")
 
@@ -355,13 +411,13 @@ def setup_command(args: argparse.Namespace) -> None:
             stored.pop(name, None)
             return None
         if provided:
-            stored[name] = encrypt_secret(provided, public_key)
+            stored[name] = cli_credentials.encrypt(provided, public_key, name)
             return stored[name]
         if stored.get(name):
             return stored[name]
         value = prompt_secret(prompt_label + " (leave blank to skip)")
         if value:
-            stored[name] = encrypt_secret(value, public_key)
+            stored[name] = cli_credentials.encrypt(value, public_key, name)
         return stored.get(name)
 
     capture_secret("api_key", args.api_key, "API master key")
@@ -381,7 +437,8 @@ def setup_command(args: argparse.Namespace) -> None:
         "keys": {
             "public": str(PUBLIC_KEY_PATH),
             "private": str(PRIVATE_KEY_PATH),
-            "bits": args.key_bits,
+            "bits": public_key.key_size,
+            "fingerprint": cli_credentials.fingerprint(public_key),
         },
         "preferences": {
             "auth_mode": auth_mode,
@@ -397,6 +454,50 @@ def setup_command(args: argparse.Namespace) -> None:
             print(f"Passphrase: {passphrase_used}")
         else:
             print("Passphrase: (not available; rerun setup with --force-keys and --key-passphrase or FORTRESS_PASSPHRASE)")
+
+
+def _reencrypt_stored(config: Dict[str, Any], old_private_key, public_key) -> Dict[str, Any]:
+    secrets = {name: decrypt_stored(config["stored"], name, old_private_key) for name in config.get("stored", {})}
+    return {
+        **config,
+        "stored": {name: cli_credentials.encrypt(value, public_key, name) for name, value in secrets.items()},
+        "keys": {
+            **config.get("keys", {}), "bits": public_key.key_size, "fingerprint": cli_credentials.fingerprint(public_key),
+        },
+    }
+
+
+def credentials_command(args: argparse.Namespace) -> None:
+    config = load_config()
+    if args.subcommand != "status":
+        with storage_lock():
+            # Read again under the lock so a concurrent change is not lost.
+            config = json.loads(CONFIG_PATH.read_text())
+            private_key = load_private_key(args.passphrase)
+            if args.subcommand == "upgrade":
+                config = _reencrypt_stored(config, private_key, private_key.public_key())
+                save_config(config)
+            else:
+                passphrase = generate_rsa_keypair(
+                    args.key_bits, args.new_passphrase, PENDING_PRIVATE_KEY_PATH, PENDING_PUBLIC_KEY_PATH,
+                )
+                rotated = load_private_key(passphrase, PENDING_PRIVATE_KEY_PATH)
+                updated = _reencrypt_stored(config, private_key, rotated.public_key())
+                for name in updated["stored"]:
+                    if decrypt_stored(updated["stored"], name, rotated) != decrypt_stored(config["stored"], name, private_key):
+                        raise FortressCLIError("New credentials failed verification; the current keys are unchanged")
+                # Saving the config commits the rotation. An interruption after this is completed on the next run.
+                save_config(updated)
+                _settle_pending_keys(True)
+                config = updated
+    schemes = {name: cli_credentials.scheme_of(value) for name, value in config.get("stored", {}).items()}
+    print(json.dumps({
+        "key_bits": load_public_key().key_size,
+        "key_fingerprint": cli_credentials.fingerprint(load_public_key()),
+        "current_scheme": cli_credentials.CURRENT_SCHEME,
+        "stored": schemes,
+        "upgrade_available": any(scheme < cli_credentials.CURRENT_SCHEME for scheme in schemes.values()),
+    }, indent=2))
 
 
 def info_command(_: argparse.Namespace) -> None:
@@ -1419,6 +1520,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     setup_parser.add_argument("--key-passphrase", help="Passphrase for new keys (non-interactive environments)")
     setup_parser.set_defaults(func=setup_command)
+
+    credentials_parser = subparsers.add_parser("credentials", help="Inspect or re-encrypt stored credentials")
+    credentials_sub = credentials_parser.add_subparsers(dest="subcommand", required=True)
+    credentials_sub.add_parser("status", help="Show the key and storage format without unlocking anything")
+    credentials_sub.add_parser("upgrade", help="Re-encrypt stored credentials in the current format")
+    rotate = credentials_sub.add_parser("rotate", help="Create a new keypair and move stored credentials to it")
+    rotate.add_argument("--key-bits", type=int, default=DEFAULT_KEY_BITS)
+    rotate.add_argument("--new-passphrase", help="Passphrase for the new key (prompts if omitted)")
+    credentials_parser.set_defaults(func=credentials_command)
 
     info_parser = subparsers.add_parser("info", help="Show current configuration metadata")
     info_parser.set_defaults(func=info_command)
