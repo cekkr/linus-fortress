@@ -114,6 +114,22 @@ def json_store_lock(path: str) -> Iterator[None]:
                 os.close(fd)
 
 
+def json_store_lock_held(path: str) -> bool:
+    """Whether any thread or process holds ``json_store_lock(path)``. The kernel drops the lock if its owner dies."""
+    try:
+        fd = os.open(_lock_path(path), os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        # A shared request keeps concurrent status checks from reporting each other as the owner.
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
 def _atomic_write_json(path: str, payload: Any, indent: int, mode: Optional[int]) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     if mode is None:

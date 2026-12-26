@@ -2044,6 +2044,22 @@ app.post(
   })
 );
 
+app.get(
+  "/api/sites/:site_id/recovery",
+  asyncHandler(async (req, res) => {
+    const payload = await fortressRequestFor(req, "GET", `/sites/${encodeURIComponent(req.params.site_id)}/recovery`, undefined, { clientResponse: res });
+    res.json(payload);
+  })
+);
+
+app.post(
+  "/api/sites/:site_id/recovery",
+  asyncHandler(async (req, res) => {
+    const payload = await fortressRequestFor(req, "POST", `/sites/${encodeURIComponent(req.params.site_id)}/recovery`, req.body || {}, { clientResponse: res });
+    res.json(payload);
+  })
+);
+
 app.post(
   "/api/sites/:site_id/services/restart",
   asyncHandler(async (req, res) => {

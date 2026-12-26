@@ -28,6 +28,29 @@ class CliTerminalTests(unittest.TestCase):
     def tearDown(self) -> None:
         sys.modules.pop(self.module_name, None)
 
+    def test_sites_recovery_reads_or_resolves_the_named_operation(self) -> None:
+        cases = [
+            ([], ("GET", "/sites/team%2Fapp/recovery"), {}),
+            (["--restore", "op-1", "--no-restart"], ("POST", "/sites/team%2Fapp/recovery"),
+             {"json_body": {"operation_id": "op-1", "action": "restore", "restart_services": False}}),
+            (["--discard", "op-1"], ("POST", "/sites/team%2Fapp/recovery"),
+             {"json_body": {"operation_id": "op-1", "action": "discard", "restart_services": True}}),
+        ]
+        for options, call, body in cases:
+            args = self.parser.parse_args(["sites", "recovery", "team/app", *options])
+            client = mock.Mock()
+            client.request.return_value = {}
+            with (
+                self.subTest(options=options),
+                mock.patch.object(self.module, "load_config", return_value={"server_url": "https://fortress.local:8443"}),
+                mock.patch.object(self.module, "FortressClient", return_value=client),
+                mock.patch("builtins.print"),
+            ):
+                args.func(args)
+                client.request.assert_called_once_with(*call, auth_override=None, **body)
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            self.parser.parse_args(["sites", "recovery", "app", "--restore", "a", "--discard", "a"])
+
     def test_terminal_open_builds_payload(self) -> None:
         args = self.parser.parse_args(
             [

@@ -826,6 +826,18 @@ def sites_command(args: argparse.Namespace) -> None:
             result = client.request("POST", f"/sites/{quote(args.site_id, safe='')}/rollback", json_body=payload, auth_override=auth_override)
         print(json.dumps(result, indent=2))
         return
+    if args.subcommand == "recovery":
+        route = f"/sites/{quote(args.site_id, safe='')}/recovery"
+        operation_id = args.restore or args.discard
+        if operation_id:
+            result = client.request("POST", route, json_body={
+                "operation_id": operation_id, "action": "restore" if args.restore else "discard",
+                "restart_services": not args.no_restart,
+            }, auth_override=auth_override)
+        else:
+            result = client.request("GET", route, auth_override=auth_override)
+        print(json.dumps(result, indent=2))
+        return
     if args.subcommand == "logs":
         params = {}
         if args.service:
@@ -1649,6 +1661,13 @@ def build_parser() -> argparse.ArgumentParser:
     rollback_mode.add_argument("--plan", action="store_true", help="Check backup compatibility without restoring")
     rollback_mode.add_argument("--plan-revision", help="Refuse the restore if the reviewed plan changed")
     sites_rollback.set_defaults(func=sites_command)
+    sites_recovery = sites_sub.add_parser("recovery", help="Show or resolve an unfinished deploy or rollback")
+    sites_recovery.add_argument("site_id")
+    recovery_action = sites_recovery.add_mutually_exclusive_group()
+    recovery_action.add_argument("--restore", metavar="OPERATION_ID", help="Put back the files and database saved before the operation")
+    recovery_action.add_argument("--discard", metavar="OPERATION_ID", help="Keep the current files and delete the saved copies")
+    sites_recovery.add_argument("--no-restart", action="store_true", help="Leave site services alone after a restore")
+    sites_recovery.set_defaults(func=sites_command)
     sites_logs = sites_sub.add_parser("logs", help="Fetch site logs")
     sites_logs.add_argument("site_id")
     sites_logs.add_argument("--service")

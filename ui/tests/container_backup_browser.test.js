@@ -28,7 +28,7 @@ function json(res, status, payload) {
 }
 
 function fixtureApi() {
-  const state = { seen: [], verifyingAllowed: false, expiry: false, queued: false, restores: [], restored: [], healthMode: "degraded", siteRestoreRequests: [], planStale: false };
+  const state = { seen: [], verifyingAllowed: false, expiry: false, queued: false, restores: [], restored: [], healthMode: "degraded", siteRestoreRequests: [], planStale: false, siteRecovery: null, recoveryRequests: [], recoveryError: false };
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const route = url.pathname;
@@ -44,7 +44,19 @@ function fixtureApi() {
     if (route === "/containers/web01/snapshots") return json(res, 200, { snapshots: [] });
     if (route === "/containers/probe") return json(res, 200, { health_checks: [], detected_services: [] });
     if (route === "/sites") {
-      return json(res, 200, { sites: [{ id: "demo", primary_domain: "demo.example.com", status: "active" }] });
+      return json(res, 200, { sites: [{ id: "demo", primary_domain: "demo.example.com", status: "active", pending_recovery: state.siteRecovery }] });
+    }
+    if (route === "/sites/demo/recovery" && req.method === "POST") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        state.recoveryRequests.push(JSON.parse(body));
+        res.setHeader("X-Fortress-Request-ID", "fixture-recovery-receipt");
+        if (state.recoveryError) return json(res, 409, { detail: "A command from the unfinished operation is still running in the container" });
+        state.siteRecovery = null;
+        return json(res, 200, { message: "Previous site restored", restored: ["document_root"], staging_removed: true, staging_path: null, restart: {} });
+      });
+      return;
     }
     if (route === "/sites/demo") {
       return json(res, 200, { site: { id: "demo", primary_domain: "demo.example.com", container_name: "web01" } });
@@ -359,6 +371,69 @@ test("Sites Home shows current health and request receipts at phone width", { ti
   await click(page, button);
   await page.waitForSelector("#auth-overlay", { visible: true });
   await page.waitForSelector(receipt, { hidden: true });
+});
+
+test("Sites shows an unfinished deploy and resolves it only after confirmation", { timeout: 30000 }, async (t) => {
+  let puppeteer;
+  try { puppeteer = await import("puppeteer"); } catch {
+    t.skip("Puppeteer not installed");
+    return;
+  }
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "fortress-ui-site-recovery-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const { server, state } = fixtureApi();
+  state.siteRecovery = { state: "interrupted", action: "<b>deploy</b>", operation_id: "op-1", started_at: "2026-12-20T10:00:00+00:00" };
+  const apiPort = await listen(server);
+  t.after(() => server.close());
+  const ui = await startUi(t, apiPort, directory);
+  const browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setViewport({ width: 390, height: 844 });
+  await page.setRequestInterception(true);
+  page.on("request", (req) => (req.url().startsWith(ui) ? req.continue() : req.abort()).catch(() => {}));
+  const prompts = [];
+  let accept = false;
+  page.on("dialog", (dialog) => {
+    prompts.push(dialog.message());
+    return accept ? dialog.accept() : dialog.dismiss();
+  });
+  await page.goto(ui, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#auth-token", { visible: true });
+  await page.type("#auth-token", `user-token:${token}`);
+  await page.click('#auth-form button[type="submit"]');
+  await page.waitForSelector("#auth-overlay", { hidden: true });
+  await openCard(page, "sites");
+
+  const notice = '[data-site-recovery="demo"]';
+  const home = ".app-home-shell";
+  await waitForText(page, notice, "Recovery needed");
+  assert.match(await page.$eval(notice, (element) => element.textContent), /The <b>deploy<\/b> started/);
+  assert.equal(await page.$(`${notice} b`), null);
+  assert.equal(await page.$(`${home} [data-action-id="site-deploy"]`), null);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+  await click(page, `${home} [data-action-id="site-recovery-restore"]`);
+  await page.waitForFunction(() => !document.querySelector('[data-action-id="site-recovery-restore"]').disabled);
+  assert.match(prompts[0], /will be lost/);
+  assert.deepEqual(state.recoveryRequests, []);
+
+  accept = true;
+  state.recoveryError = true;
+  await click(page, `${home} [data-action-id="site-recovery-discard"]`);
+  await waitForText(page, "body", "still running in the container (Request ID fixture-recovery-receipt)");
+  assert.match(prompts[1], /previous version will be deleted/);
+  await waitForText(page, notice, "Recovery needed");
+
+  state.recoveryError = false;
+  await click(page, `${home} [data-action-id="site-recovery-restore"]`);
+  await waitForText(page, "body", "Previous site restored. Request ID fixture-recovery-receipt");
+  await page.waitForSelector(notice, { hidden: true });
+  await page.waitForSelector(`${home} [data-action-id="site-deploy"]`);
+  assert.deepEqual(state.recoveryRequests, [
+    { operation_id: "op-1", action: "discard" },
+    { operation_id: "op-1", action: "restore" },
+  ]);
 });
 
 test("site rollback checks compatibility and requires a fresh review after a stale plan", { timeout: 30000 }, async (t) => {

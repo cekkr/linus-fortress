@@ -64,7 +64,7 @@ class SiteRecoveryTests(unittest.TestCase):
         self.addCleanup(transport.stop)
 
     def guest_path(self, path):
-        prefix = "/tmp/fortress-site-"
+        prefix = "/var/tmp/fortress-site-"
         if path.startswith(prefix):
             return str(self.root / f"fortress-site-{path[len(prefix):]}")
         return path
@@ -483,3 +483,266 @@ class SiteRecoveryTests(unittest.TestCase):
         result = self.deploy(token="local-importer", source=str(self.archive))
         self.assertEqual(result["message"], "Site deployed")
         self.assertEqual(self.push_mock.call_args.args[0][:4], ["lxc", "file", "push", "--"])
+
+    def run_killed(self, call, dies_at):
+        """Run ``call`` in a child process that dies without cleanup at a guest command."""
+        def exec_or_die(container, command, **kwargs):
+            if dies_at(command):
+                os._exit(9)
+            return self.exec_container(container, command, **kwargs)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                # Apple's SQLite is not usable after fork, and the parent owns the register.
+                self.server.command_logger = mock.Mock()
+                self.exec_mock.side_effect = exec_or_die
+                call()
+            finally:
+                os._exit(1)
+        self.assertEqual(os.WEXITSTATUS(os.waitpid(pid, 0)[1]), 9)
+
+    def recovery(self, token="scoped"):
+        return self.server.get_site_recovery("app", x_api_key=None, x_user_token=token)["recovery"]
+
+    def resolve(self, operation_id, action="restore", token="scoped", restart_services=False):
+        return self.server.resolve_site_recovery("app", self.server.SiteRecoveryRequest(
+            operation_id=operation_id, action=action, restart_services=restart_services,
+        ), x_api_key=None, x_user_token=token)
+
+    def assert_status(self, status, call, *args, **kwargs):
+        with self.assertRaises(HTTPException) as caught:
+            call(*args, **kwargs)
+        self.assertEqual(caught.exception.status_code, status, caught.exception.detail)
+        return caught.exception.detail
+
+    def kill_deploy(self):
+        self.run_killed(lambda: self.deploy(post_deploy_commands=["die here"]), lambda command: command[-1] == "die here")
+        self.assertEqual((self.docroot / "new.html").read_text(), "new release")
+
+    def test_killed_deploy_is_reported_blocks_changes_and_can_be_restored(self):
+        self.kill_deploy()
+        recovery = self.recovery()
+        self.assertEqual(
+            (recovery["state"], recovery["action"], recovery["phase"], recovery["changed"]),
+            ("interrupted", "deploy", "replacing_files", ["document_root"]),
+        )
+        checkpoint = Path(self.guest_path(recovery["staging_path"]))
+        self.assertEqual((checkpoint / "previous-docroot" / "index.html").read_text(), "old release")
+        records = list(Path(f"{self.server.SITES_DB}.operations").glob("*.json"))
+        self.assertEqual([record.stat().st_mode & 0o777 for record in records], [0o600])
+
+        user = {"x_api_key": None, "x_user_token": "scoped"}
+        backup = self.database_backup()
+        detail = self.assert_status(409, self.deploy)
+        self.assertEqual(detail["operation_id"], recovery["operation_id"])
+        self.assert_status(409, self.server.rollback_site, "app", backup, **user)
+        self.assert_status(409, self.server.plan_site_rollback, "app", backup.backup_id, **user)
+        self.assert_status(409, self.server.backup_site, "app", self.server.SiteBackupRequest(), **user)
+        self.assert_status(409, self.server.update_site, "app", self.server.SiteUpdateRequest(database={"name": "other"}), **user)
+        self.assert_status(409, self.server.delete_site, "app", **user)
+
+        self.assert_status(409, self.resolve, "0" * 32)
+        result = self.resolve(recovery["operation_id"])
+        self.assertEqual((result["restored"], result["staging_removed"]), (["document_root"], True))
+        self.assert_previous_release()
+        self.assertFalse(checkpoint.exists())
+        self.assertIsNone(self.recovery())
+        self.assert_audit("sites_recovery", "success")
+        self.assert_status(404, self.resolve, recovery["operation_id"])
+        self.assertEqual(self.deploy()["message"], "Site deployed")
+        self.assertIsNone(self.recovery())
+
+    def test_discard_keeps_the_live_files_and_removes_the_checkpoint(self):
+        self.kill_deploy()
+        result = self.resolve(self.recovery()["operation_id"], action="discard")
+        self.assertEqual((result["restored"], result["staging_removed"]), ([], True))
+        self.assertEqual((self.docroot / "new.html").read_text(), "new release")
+        self.assertEqual(list(self.root.glob("fortress-site-*")), [])
+        self.assertIsNone(self.recovery())
+
+    def test_discard_releases_the_site_when_its_container_is_unavailable(self):
+        self.kill_deploy()
+        recovery = self.recovery()
+        self.exec_mock.side_effect = HTTPException(500, "Container is gone")
+        self.assert_status(500, self.resolve, recovery["operation_id"])
+        self.assertEqual(self.recovery()["operation_id"], recovery["operation_id"])
+        result = self.resolve(recovery["operation_id"], action="discard")
+        self.assertEqual((result["staging_removed"], result["staging_path"]), (False, recovery["staging_path"]))
+        self.assertIsNone(self.recovery())
+
+    def test_kill_before_replacement_leaves_live_files_out_of_the_recovery(self):
+        self.run_killed(self.deploy, lambda command: command[0] == "curl")
+        recovery = self.recovery()
+        self.assertEqual((recovery["phase"], recovery["changed"]), ("preparing", []))
+        self.assertEqual(self.resolve(recovery["operation_id"])["restored"], [])
+        self.assert_previous_release()
+
+    def test_missing_checkpoint_never_clears_the_live_files(self):
+        self.kill_deploy()
+        recovery = self.recovery()
+        shutil.rmtree(Path(self.guest_path(recovery["staging_path"])) / "previous-docroot")
+        detail = self.assert_status(500, self.resolve, recovery["operation_id"])
+        self.assertEqual(detail["remaining"], ["document_root"])
+        self.assertEqual((self.docroot / "new.html").read_text(), "new release")
+        self.assertEqual(self.recovery()["state"], "recovery_failed")
+        self.assert_audit("site_docroot_restore_failed", "error")
+
+    def test_recovery_refuses_to_race_a_command_left_running_in_the_guest(self):
+        self.kill_deploy()
+        operation_id = self.recovery()["operation_id"]
+
+        def busy(container, command, **kwargs):
+            if "fortress-site-check" in command:
+                return "busy"
+            return self.exec_container(container, command, **kwargs)
+
+        self.exec_mock.side_effect = busy
+        for action in ("restore", "discard"):
+            self.assertIn("still running", self.assert_status(409, self.resolve, operation_id, action=action))
+        self.assertEqual((self.docroot / "new.html").read_text(), "new release")
+        self.assertEqual(self.recovery()["state"], "interrupted")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires Linux procfs")
+    def test_leftover_guest_command_is_found_by_argument_or_open_file(self):
+        self.kill_deploy()
+        recovery = self.recovery()
+        staging = Path(self.guest_path(recovery["staging_path"]))
+        open_file = staging / "import.sql"
+        open_file.write_text("example")
+        with open_file.open() as stdin:
+            commands = [
+                subprocess.Popen(["sleep", "60"], stdin=stdin),
+                subprocess.Popen(["sh", "-c", "sleep 60; :", "guest", str(staging)], start_new_session=True),
+            ]
+        for command in commands:
+            with self.subTest(command=command.args):
+                self.assertIn("still running", self.assert_status(409, self.resolve, recovery["operation_id"]))
+            if command.args[0] == "sh":
+                os.killpg(command.pid, 9)
+            command.kill()
+            command.wait()
+            commands = commands[1:]
+        self.assertEqual(self.resolve(recovery["operation_id"])["restored"], ["document_root"])
+        self.assert_previous_release()
+
+    def test_running_operation_is_active_and_visible_in_site_listings(self):
+        seen = []
+
+        def observe(container, command, **kwargs):
+            if command[-1] == "observe":
+                seen.append(self.recovery())
+                seen.append(self.server.summarize_operation(self.server.SITES_DB, "app"))
+                return ""
+            return self.exec_container(container, command, **kwargs)
+
+        self.exec_mock.side_effect = observe
+        self.deploy(post_deploy_commands=["observe"])
+        self.assertEqual([item["state"] for item in seen], ["active", "active"])
+        self.assertNotIn("staging_path", seen[1])
+        self.assertIsNone(self.recovery())
+
+        self.kill_deploy()
+        users = json.loads(Path(self.server.API_USERS_DB).read_text())
+        users["reader"] = {"permissions": ["sites_read"], "allowed_containers": ["alpha"]}
+        users["other"] = {"permissions": ["sites_manage"], "allowed_containers": ["beta"]}
+        Path(self.server.API_USERS_DB).write_text(json.dumps(users))
+        site = self.server.list_sites(x_api_key=None, x_user_token="reader")["sites"][0]
+        self.assertEqual((site["pending_recovery"]["state"], site["pending_recovery"]["action"]), ("interrupted", "deploy"))
+        operation_id = site["pending_recovery"]["operation_id"]
+        for token in ("reader", "other"):
+            self.assert_status(403, self.recovery, token=token)
+            self.assert_status(403, self.resolve, operation_id, token=token)
+
+    def test_failed_compensation_can_be_replayed_after_the_cause_is_fixed(self):
+        def fail_recovery(container, command, **kwargs):
+            if command[:2] == ["sh", "-ec"] and 'rmdir -- "$root"' in command[2]:
+                raise HTTPException(500, "Injected restore failure")
+            return self.exec_container(container, command, **kwargs)
+
+        self.exec_mock.side_effect = fail_recovery
+        self.assert_status(500, self.deploy, post_deploy_commands=["exit 1"])
+        recovery = self.recovery()
+        self.assertEqual((recovery["state"], recovery["changed"]), ("recovery_failed", ["document_root"]))
+        self.exec_mock.side_effect = self.exec_container
+        self.resolve(recovery["operation_id"])
+        self.assert_previous_release()
+
+    def kill_rollback_during_import(self):
+        payload = self.database_backup()
+
+        def import_dump(container, database, path, *, checkpoint=False):
+            os._exit(9)
+
+        with (
+            mock.patch.object(self.server, "_extract_site_archive", side_effect=self.replace_with_backed_up_files),
+            mock.patch.object(self.server, "_checkpoint_site_db"),
+            mock.patch.object(self.server, "_restore_site_db", side_effect=import_dump),
+        ):
+            self.run_killed(
+                lambda: self.server.rollback_site("app", payload, x_api_key=None, x_user_token="scoped"), lambda command: False,
+            )
+        self.assertEqual((self.docroot / "new.html").read_text(), "restored files")
+
+    def test_killed_rollback_recovers_database_and_files_independently(self):
+        self.kill_rollback_during_import()
+        recovery = self.recovery()
+        self.assertEqual(
+            (recovery["action"], recovery["phase"], recovery["changed"], recovery["backup_id"]),
+            ("rollback", "importing_database", ["document_root", "database"], "app-with-db"),
+        )
+        with mock.patch.object(self.server, "_restore_site_db", side_effect=HTTPException(500, "DB unavailable")):
+            detail = self.assert_status(500, self.resolve, recovery["operation_id"])
+        self.assertEqual((detail["restored"], detail["remaining"]), (["document_root"], ["database"]))
+        self.assert_previous_release()
+        with mock.patch.object(self.server, "_restore_site_db") as restore:
+            result = self.resolve(recovery["operation_id"])
+        self.assertEqual(result["restored"], ["database"])
+        self.assertEqual(restore.call_args.args[2], f"{recovery['staging_path']}/previous-database.sql")
+        self.assertTrue(restore.call_args.kwargs["checkpoint"])
+        self.assert_audit("site_database_restore_failed", "error")
+        self.assert_audit("site_database_restored", "success")
+
+    def test_unfinished_rollback_reserves_its_database_from_other_sites(self):
+        self.kill_rollback_during_import()
+        user = {"x_api_key": None, "x_user_token": "scoped"}
+        site_path = Path(self.server.SITES_DB)
+        sites = json.loads(site_path.read_text())
+        sites["other"] = {"name": "other", "container_name": "alpha", "docroot": "/srv/other", "primary_domain": "other.example.test"}
+        site_path.write_text(json.dumps(sites))
+        before = site_path.read_text()
+        binding = {"name": "APP", "username": "other-user"}
+        create = self.server.SiteCreateRequest(
+            name="third", container_name="alpha", docroot="/srv/third", primary_domain="third.example.test", database=binding,
+        )
+        self.exec_mock.reset_mock()
+        self.assert_status(409, self.server.create_site, create, **user)
+        self.assert_status(409, self.server.update_site, "other", self.server.SiteUpdateRequest(database=binding), **user)
+        self.exec_mock.assert_not_called()
+        self.assertEqual(site_path.read_text(), before)
+        self.resolve(self.recovery()["operation_id"], action="discard")
+        self.server.update_site("other", self.server.SiteUpdateRequest(database=binding), **user)
+
+    def test_rollback_rechecks_a_binding_claimed_after_its_plan(self):
+        payload = self.database_backup()
+        check_plan = self.server._plan_site_rollback
+
+        def claim_after_check(sites, record, site_id, backup_id):
+            plan = check_plan(sites, record, site_id, backup_id)
+            sites = dict(sites, other={"container_name": "alpha", "database": {"name": "app", "username": "other-user"}})
+            Path(self.server.SITES_DB).write_text(json.dumps(sites))
+            return plan
+
+        with mock.patch.object(self.server, "_plan_site_rollback", side_effect=claim_after_check):
+            self.assert_status(409, self.server.rollback_site, "app", payload, x_api_key=None, x_user_token="scoped")
+        self.exec_mock.assert_not_called()
+        self.assertIsNone(self.recovery())
+
+    def test_unreadable_record_stops_changes_without_touching_the_guest(self):
+        self.kill_deploy()
+        record = next(Path(f"{self.server.SITES_DB}.operations").glob("*.json"))
+        record.write_text("{")
+        self.exec_mock.reset_mock()
+        self.assert_status(500, self.deploy)
+        self.exec_mock.assert_not_called()
+        self.assertEqual(self.server.summarize_operation(self.server.SITES_DB, "app"), {"state": "unreadable"})

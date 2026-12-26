@@ -29,6 +29,7 @@ const state = {
   siteBackups: new Map(),
   siteBackupsLoading: new Set(),
   siteHealth: new Map(),
+  siteRecoveryBusy: new Set(),
   sites: [],
   sitesLoading: false,
   routes: [],
@@ -2412,6 +2413,7 @@ function buildAppHomeModel(node) {
       const domain = detail.primary_domain || site.primary_domain || "domain pending";
       const container = detail.container_name || site.container_name || "container ?";
       const status = String(site.status || "unknown");
+      const recoveryActions = siteRecoveryActions(siteId, site.pending_recovery);
       return {
         title: siteId || "site",
         detail: `${domain} • ${container}`,
@@ -2419,13 +2421,18 @@ function buildAppHomeModel(node) {
         nodeId: nodeId,
         pills: [
           { label: status, tone: status.trim().toLowerCase() === "active" ? "running" : "stopped" },
+          siteRecoveryPill(site.pending_recovery),
           detail.runtime && detail.runtime.php_version ? { label: `PHP ${detail.runtime.php_version}` } : null,
         ].filter(Boolean),
         actions:
           siteId && String(siteId).trim()
             ? [
-                { id: "site-deploy", label: "Deploy", variant: "ghost", params: { site: siteId } },
-                { id: "site-backup", label: "Backup", variant: "ghost", params: { site: siteId } },
+                ...(recoveryActions.length
+                  ? recoveryActions
+                  : [
+                      { id: "site-deploy", label: "Deploy", variant: "ghost", params: { site: siteId } },
+                      { id: "site-backup", label: "Backup", variant: "ghost", params: { site: siteId } },
+                    ]),
                 { id: "site-health", label: "Check health", variant: "ghost", params: { site: siteId }, disabled: state.siteHealth.get(siteId)?.loading },
               ]
             : [],
@@ -4098,6 +4105,38 @@ function renderSiteRenewalHistory(history) {
   `;
 }
 
+function siteRecoveryPill(recovery) {
+  if (!recovery || typeof recovery !== "object") return null;
+  if (recovery.state === "active") return { label: `${recovery.action || "change"} in progress`, tone: "soon" };
+  return { label: "Recovery needed", tone: "danger" };
+}
+
+function siteRecoveryActions(siteId, recovery) {
+  if (!recovery || !recovery.operation_id || recovery.state === "active") return [];
+  const params = { site: siteId, operation: recovery.operation_id };
+  const disabled = state.siteRecoveryBusy.has(siteId);
+  return [
+    { id: "site-recovery-restore", label: "Restore previous", variant: "primary", params, disabled },
+    { id: "site-recovery-discard", label: "Keep current", variant: "ghost", params, disabled },
+  ];
+}
+
+function renderSiteRecovery(siteId, recovery, nodeId) {
+  const actions = siteRecoveryActions(siteId, recovery);
+  if (!actions.length) return "";
+  const started = new Date(recovery.started_at);
+  const when = Number.isNaN(started.getTime()) ? "" : ` started ${started.toLocaleString()}`;
+  return `
+    <div class="event-item" data-site-recovery="${escapeHtml(siteId)}">
+      <div><strong>Recovery needed</strong></div>
+      <div>The ${escapeHtml(recovery.action || "change")}${escapeHtml(when)} did not finish. Other changes to this site are paused until you restore the previous version or keep the current one.</div>
+      <div class="card-actions">
+        ${actions.map((action) => `<button class="action ${action.variant}" data-action-id="${action.id}" data-site="${escapeHtml(siteId)}" data-operation="${escapeHtml(recovery.operation_id)}" data-node-id="${escapeHtml(nodeId)}" ${action.disabled ? "disabled" : ""}>${action.label}</button>`).join("")}
+      </div>
+    </div>
+  `;
+}
+
 function renderSitesPreview(node) {
   if (state.sitesLoading) {
     elements.preview.innerHTML = `<div class="preview-title">${escapeHtml(node.title)}</div><div>Loading sites...</div>`;
@@ -4112,6 +4151,7 @@ function renderSitesPreview(node) {
       const status = site.status || "unknown";
       const pill = `<span class="pill ${status.trim().toLowerCase() === "active" ? "running" : "stopped"}">${status}</span>`;
       const siteId = site.id || site.name;
+      const recoveryPill = siteRecoveryPill(site.pending_recovery);
       const detail = siteId ? state.siteDetails.get(siteId) || site : site;
       const runtime = detail.runtime || {};
       const routing = detail.routing || {};
@@ -4185,6 +4225,7 @@ function renderSitesPreview(node) {
           <div><strong>${site.id || site.name}</strong> — ${site.primary_domain} (${site.container_name})</div>
           <div class="card-meta">
             ${pill}
+            ${recoveryPill ? `<span class="pill ${recoveryPill.tone}">${escapeHtml(recoveryPill.label)}</span>` : ""}
             ${detailsLoading ? `<span class="pill">loading...</span>` : ""}
             ${site.runtime && site.runtime.php_version ? `<span class="pill">PHP ${site.runtime.php_version}</span>` : ""}
             <span class="pill">${domains.length ? `${domains.length + 1} domains` : "1 domain"}</span>
@@ -4225,6 +4266,7 @@ function renderSitesPreview(node) {
               <span>${dbLabel}</span>
             </div>
           </div>
+          ${renderSiteRecovery(siteId, site.pending_recovery, node.id)}
           ${renderSiteRenewalHistory(tlsStatus.renewal_history)}
           ${backupBlock}
           <div class="card-actions">
@@ -9039,6 +9081,39 @@ async function checkSiteHealth(siteId) {
   refreshSelectedLeafHome();
 }
 
+async function resolveSiteRecovery(siteId, operationId, action) {
+  if (!siteId || !operationId || state.siteRecoveryBusy.has(siteId)) return;
+  const prompt = action === "restore"
+    ? `Restore ${siteId} to the version saved before the unfinished change? Files and database changes made since then will be lost.`
+    : `Keep the current files and database for ${siteId}? The saved previous version will be deleted.`;
+  if (!window.confirm(prompt)) return;
+  const refresh = () => {
+    renderPreview();
+    refreshSelectedLeafHome();
+  };
+  state.siteRecoveryBusy.add(siteId);
+  refresh();
+  try {
+    const response = await apiRequest(`/api/sites/${encodeURIComponent(siteId)}/recovery`, {
+      method: "POST",
+      body: JSON.stringify({ operation_id: operationId, action }),
+      withRequestId: true,
+    });
+    const incomplete = response.staging_removed === false || response.restart?.failed?.length;
+    const notes = [`${siteId}: ${response.message}`];
+    if (response.staging_removed === false) notes.push(`Saved files remain in the container at ${response.staging_path}`);
+    if (response.restart?.failed?.length) notes.push(`Restart failed for ${response.restart.failed.join(", ")}`);
+    if (response.requestId) notes.push(`Request ID ${response.requestId}`);
+    logEvent(incomplete ? "error" : "success", notes.join(". "));
+  } catch (error) {
+    logEvent("error", `${siteId}: ${error.message}${error.requestId ? ` (Request ID ${error.requestId})` : ""}`);
+  } finally {
+    state.siteRecoveryBusy.delete(siteId);
+  }
+  if (state.auth.active) await loadSites();
+  refresh();
+}
+
 async function loadSites(options = {}) {
   state.sitesLoading = true;
   renderPreview();
@@ -9655,6 +9730,11 @@ async function handleAction(actionId, node, params = {}) {
 
   if (actionId === "site-health") {
     await checkSiteHealth(params.site);
+    return;
+  }
+
+  if (actionId === "site-recovery-restore" || actionId === "site-recovery-discard") {
+    await resolveSiteRecovery(params.site, params.operation, actionId.slice("site-recovery-".length));
     return;
   }
 

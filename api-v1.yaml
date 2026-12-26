@@ -1139,7 +1139,7 @@ paths:
         "404":
           description: Site or its backup not found
         "409":
-          description: Empty backup or incompatible database binding
+          description: Empty backup, incompatible database binding, or an unfinished deploy or rollback
   /sites/{site_id}/rollback:
     post:
       summary: Roll back a website to a backup
@@ -1175,7 +1175,7 @@ paths:
         "404":
           description: Site or matching backup not found
         "409":
-          description: Changed plan, empty backup, incompatible database binding, or insufficient recovery privileges
+          description: Changed plan, empty backup, incompatible database binding, insufficient recovery privileges, or an unfinished deploy or rollback
           content:
             application/json:
               schema:
@@ -1202,6 +1202,102 @@ paths:
                           document_root_recovery_failed:
                             type: boolean
                         additionalProperties: true
+  /sites/{site_id}/recovery:
+    get:
+      summary: Locate an active or unfinished deploy or rollback
+      description: Requires sites_manage and container scope. Reads the progress record without running guest commands.
+      tags: [Sites]
+      parameters:
+        - in: path
+          name: site_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The recorded operation, or null when nothing is pending
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [site_id, recovery]
+                properties:
+                  site_id:
+                    type: string
+                  recovery:
+                    nullable: true
+                    allOf:
+                      - $ref: "#/components/schemas/SiteRecovery"
+        "401":
+          description: Authentication required
+        "403":
+          description: Insufficient permission or container scope
+        "404":
+          description: Site not found
+        "500":
+          description: The recovery record could not be read
+    post:
+      summary: Restore or discard an unfinished deploy or rollback
+      description: |
+        Requires sites_manage and container scope. Waits for an active operation on the site to finish.
+        restore replays the saved database and document root independently. discard keeps the live data and removes the saved copies.
+      tags: [Sites]
+      parameters:
+        - in: path
+          name: site_id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SiteRecoveryRequest"
+      responses:
+        "200":
+          description: The site accepts changes again
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SiteRecoveryResult"
+        "401":
+          description: Authentication required
+        "403":
+          description: Insufficient permission or container scope
+        "404":
+          description: Site or unfinished operation not found
+        "409":
+          description: Different operation, changed container or database binding, or a guest command is still running
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Recovery is incomplete. The detail lists restored and remaining parts and the retained staging path.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail:
+                    oneOf:
+                      - type: string
+                      - type: object
+                        required: [message]
+                        properties:
+                          message:
+                            type: string
+                          restored:
+                            type: array
+                            items:
+                              $ref: "#/components/schemas/SiteRecoveryPart"
+                          remaining:
+                            type: array
+                            items:
+                              $ref: "#/components/schemas/SiteRecoveryPart"
+                          staging_path:
+                            type: string
   /sites/{site_id}/logs:
     get:
       summary: Fetch website logs
@@ -5643,6 +5739,8 @@ components:
           type: string
         status:
           type: string
+        pending_recovery:
+          $ref: "#/components/schemas/SitePendingRecovery"
     Site:
       allOf:
         - $ref: "#/components/schemas/SiteSummary"
@@ -5781,6 +5879,96 @@ components:
         plan_revision:
           type: string
           description: Optional revision from the plan endpoint; a changed plan returns 409.
+    SiteRecoveryPart:
+      type: string
+      enum: [document_root, database]
+    SiteRecovery:
+      type: object
+      required: [operation_id, action, state, phase, changed, container_name, docroot, staging_path, started_at, updated_at]
+      properties:
+        operation_id:
+          type: string
+        action:
+          type: string
+          enum: [deploy, rollback]
+        state:
+          type: string
+          enum: [active, interrupted, recovery_failed]
+        phase:
+          type: string
+          enum: [preparing, replacing_files, importing_database, recovering, recovery_failed, cleanup]
+        changed:
+          type: array
+          description: Live data that may differ from the version saved before the operation.
+          items:
+            $ref: "#/components/schemas/SiteRecoveryPart"
+        container_name:
+          type: string
+        docroot:
+          type: string
+        backup_id:
+          type: string
+          nullable: true
+        staging_path:
+          type: string
+          description: Owner-only directory inside the container that holds the saved copies.
+        request_id:
+          type: string
+          nullable: true
+        started_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SitePendingRecovery:
+      type: object
+      nullable: true
+      required: [state]
+      description: Set while a deploy or rollback is active or unfinished.
+      properties:
+        state:
+          type: string
+          enum: [active, interrupted, recovery_failed, unreadable]
+        operation_id:
+          type: string
+        action:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+    SiteRecoveryRequest:
+      type: object
+      required: [operation_id, action]
+      properties:
+        operation_id:
+          type: string
+        action:
+          type: string
+          enum: [restore, discard]
+        restart_services:
+          type: boolean
+          default: true
+          description: Restart web and PHP-FPM services after a restore. Failures are reported without undoing the restore.
+    SiteRecoveryResult:
+      type: object
+      required: [message, restored, staging_removed]
+      properties:
+        message:
+          type: string
+        restored:
+          type: array
+          items:
+            $ref: "#/components/schemas/SiteRecoveryPart"
+        staging_removed:
+          type: boolean
+        staging_path:
+          type: string
+          nullable: true
+          description: Set when the saved copies could not be removed from the container.
+        restart:
+          type: object
+          additionalProperties: true
     SiteRollbackPlan:
       type: object
       required: [site_id, backup_id, container_name, docroot, archive_bytes, includes_database, restart_services, revision]

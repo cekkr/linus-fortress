@@ -105,6 +105,7 @@ from fortress.sites import (
     SiteUpdateRequest,
     SiteDeployRequest,
     SiteBackupRequest,
+    SiteRecoveryRequest,
     SiteRollbackRequest,
     SiteServiceActionRequest,
     build_database_provisioning_sql,
@@ -120,6 +121,15 @@ from fortress.sites import (
     save_sites,
     update_site_record,
     validate_site_name,
+)
+from fortress.site_operations import (
+    DATABASE,
+    DOCUMENT_ROOT,
+    SiteOperation,
+    describe_operation,
+    iter_operations,
+    site_lock_path,
+    summarize_operation,
 )
 from fortress.system import command_audit, run_command
 from fortress.routing import (
@@ -3356,7 +3366,10 @@ def _audit_site_failure(action: str, site_id: str):
 
 
 @contextmanager
-def _site_mutation(action: str, auth_context: Dict[str, Any], site_id: str, *, write_store: bool = False, new_id: Optional[str] = None):
+def _site_mutation(
+    action: str, auth_context: Dict[str, Any], site_id: str,
+    *, write_store: bool = False, new_id: Optional[str] = None, allow_pending: bool = False,
+):
     with _audit_site_failure(action, site_id):
         # Check scope before allocating a lock, then recheck against the locked record.
         record = _resolve_site_record(_load_site_store(), site_id)
@@ -3366,19 +3379,89 @@ def _site_mutation(action: str, auth_context: Dict[str, Any], site_id: str, *, w
         with ExitStack() as locks:
             # Always acquire site locks first, in the same order for both sides of a rename.
             for name in sorted({site_id, new_id or site_id}):
-                key = hashlib.sha256(name.encode()).hexdigest()
-                locks.enter_context(json_store_lock(os.path.join(f"{SITES_DB}.locks", key)))
+                locks.enter_context(json_store_lock(site_lock_path(SITES_DB, name)))
             if write_store:
                 locks.enter_context(json_store_lock(SITES_DB))
             sites = _load_site_store()
             record = _resolve_site_record(sites, site_id)
             enforce_container_scope(auth_context, record["container_name"])
+            if not allow_pending:
+                pending = _load_site_operation(site_id)
+                if pending:
+                    # The site lock is ours, so its previous owner did not finish.
+                    raise HTTPException(409, {
+                        "message": f"An unfinished {pending.record['action']} needs recovery before this site can change",
+                        "operation_id": pending.record["operation_id"],
+                    })
             yield sites, record
 
 
+def _load_site_operation(site_id: str) -> Optional[SiteOperation]:
+    try:
+        return SiteOperation.load(SITES_DB, site_id)
+    except (OSError, ValueError):
+        raise HTTPException(500, "Could not read the site recovery record") from None
+
+
+def _require_site_database_available(container_name: str, database: Optional[Dict[str, Any]], site_id: str) -> None:
+    """Call with the site store locked. Rollbacks register their database under the same lock."""
+    name = (database or {}).get("name")
+    if not isinstance(name, str):
+        return
+    try:
+        operations = list(iter_operations(SITES_DB))
+    except (OSError, ValueError):
+        raise HTTPException(500, "Could not read the site recovery records") from None
+    for operation in operations:
+        if (
+            operation["site_id"] != site_id
+            and operation["container_name"] == container_name
+            and (operation.get("database_name") or "").casefold() == name.casefold()
+        ):
+            raise HTTPException(409, "Database is in use by an unfinished rollback of another site")
+
+
+def _new_site_staging_path() -> str:
+    # Guests clear /tmp at boot. Recovery checkpoints have to outlive a restart.
+    return f"/var/tmp/fortress-site-{uuid.uuid4().hex}"
+
+
 @contextmanager
-def _site_staging_dir(container_name: str):
-    path = f"/tmp/fortress-site-{uuid.uuid4().hex}"
+def _site_operation(
+    action: str, site_id: str, record: Dict[str, Any], docroot: str,
+    *, backup_id: Optional[str] = None, database: Optional[Dict[str, Any]] = None,
+):
+    container_name = record["container_name"]
+    operation = SiteOperation.create(
+        SITES_DB, site_id, action=action, container_name=container_name, docroot=docroot, backup_id=backup_id,
+        database_name=database["name"] if database else None, staging_path=_new_site_staging_path(),
+        request_id=(REQUEST_CONTEXT.get() or {}).get("request_id"),
+    )
+    with json_store_lock(SITES_DB):
+        if database:
+            # Another site may have claimed this database since the plan was checked.
+            _site_rollback_database(_load_site_store(), record, site_id)
+        operation.save()
+    recovery_failed = False
+    try:
+        with _site_staging_dir(container_name, operation.staging):
+            try:
+                yield operation
+            except _SiteRecoveryFailed:
+                recovery_failed = True
+                operation.note("recovery_failed")
+                raise
+            finally:
+                if not recovery_failed:
+                    operation.settle()
+    finally:
+        if not recovery_failed:
+            operation.finish()
+
+
+@contextmanager
+def _site_staging_dir(container_name: str, path: Optional[str] = None):
+    path = path or _new_site_staging_path()
     exec_in_container(container_name, ["mkdir", "-m", "700", "--", path])
     keep_checkpoint = False
     try:
@@ -3442,39 +3525,18 @@ def _validate_site_docroot(docroot: str) -> str:
     return docroot
 
 
-@contextmanager
-def _site_docroot_change(container_name: str, docroot: str, staging: str, site_id: str, *, keep_dotfiles: bool = False):
-    def run_docroot(script: str) -> None:
-        exec_in_container(container_name, [
-            "sh", "-ec", _SITE_DOCROOT_GUARD + script, "fortress-site", docroot, staging,
-            "keep-dotfiles" if keep_dotfiles else "replace",
-        ])
+def _run_docroot_script(container_name: str, docroot: str, staging: str, *, script: str, mode: str = "replace") -> None:
+    exec_in_container(container_name, ["sh", "-ec", _SITE_DOCROOT_GUARD + script, "fortress-site", docroot, staging, mode])
 
-    run_docroot(r"""
-if [ -L "$root" ] || { [ -e "$root" ] && [ ! -d "$root" ]; }; then
-    echo 'Document root must be a directory' >&2
+
+def _restore_site_docroot(container_name: str, docroot: str, staging: str) -> None:
+    # Check that the checkpoint is complete before clearing anything. Replaying it is safe.
+    _run_docroot_script(container_name, docroot, staging, script=_SITE_DOCROOT_CLEAR + r"""
+if [ ! -f "$workspace/docroot-path" ] ||
+    { [ ! -d "$workspace/previous-docroot" ] && [ ! -f "$workspace/previous-docroot-absent" ]; }; then
+    echo 'Document root checkpoint is missing' >&2
     exit 1
 fi
-if [ -d "$root" ]; then
-    cp -a -- "$root" "$workspace/previous-docroot"
-fi
-printf '%s\n' "$root" > "$workspace/docroot-path"
-""")
-    audit_internal("site_docroot_checkpoint", target=site_id, details={"staging_path": staging})
-    try:
-        run_docroot(_SITE_DOCROOT_CLEAR + r"""
-test ! -L "$root"
-mkdir -p -- "$root"
-if [ "$3" = keep-dotfiles ]; then
-    clear_docroot ! -path './.*'
-else
-    clear_docroot
-fi
-""")
-        yield
-    except BaseException as failure:
-        try:
-            run_docroot(_SITE_DOCROOT_CLEAR + r"""
 if [ -L "$root" ] || { [ -e "$root" ] && [ ! -d "$root" ]; }; then
     rm -f -- "$root"
 fi
@@ -3488,6 +3550,44 @@ elif [ -d "$root" ]; then
     rmdir -- "$root"
 fi
 """)
+
+
+@contextmanager
+def _site_docroot_change(operation: SiteOperation, *, keep_dotfiles: bool = False):
+    container_name, docroot, staging, site_id = (
+        operation.record[key] for key in ("container_name", "docroot", "staging_path", "site_id")
+    )
+    mode = "keep-dotfiles" if keep_dotfiles else "replace"
+    _run_docroot_script(container_name, docroot, staging, mode=mode, script=r"""
+if [ -L "$root" ] || { [ -e "$root" ] && [ ! -d "$root" ]; }; then
+    echo 'Document root must be a directory' >&2
+    exit 1
+fi
+if [ -d "$root" ]; then
+    cp -a -- "$root" "$workspace/previous-docroot"
+else
+    : > "$workspace/previous-docroot-absent"
+fi
+printf '%s\n' "$root" > "$workspace/docroot-path"
+sync -f "$workspace" 2>/dev/null || sync
+""")
+    audit_internal("site_docroot_checkpoint", target=site_id, details={"staging_path": staging})
+    operation.changing(DOCUMENT_ROOT, "replacing_files")
+    try:
+        _run_docroot_script(container_name, docroot, staging, mode=mode, script=_SITE_DOCROOT_CLEAR + r"""
+test ! -L "$root"
+mkdir -p -- "$root"
+if [ "$3" = keep-dotfiles ]; then
+    clear_docroot ! -path './.*'
+else
+    clear_docroot
+fi
+""")
+        yield
+    except BaseException as failure:
+        operation.note("recovering")
+        try:
+            _restore_site_docroot(container_name, docroot, staging)
         except BaseException:
             audit_internal("site_docroot_restore_failed", target=site_id, details={"staging_path": staging}, status="error")
             detail = {"message": "Could not recover the site document root", "staging_path": staging}
@@ -3499,6 +3599,7 @@ fi
                 status_code=500,
                 detail=detail,
             ) from None
+        operation.note("recovering", restored=DOCUMENT_ROOT)
         audit_internal("site_docroot_restored", target=site_id)
         raise
 
@@ -4163,10 +4264,13 @@ def _restore_site_db(container_name: str, database: Dict[str, Any], dump_path: s
 
 
 @contextmanager
-def _site_database_change(container_name: str, database: Dict[str, Any], checkpoint: str, site_id: str):
+def _site_database_change(operation: SiteOperation, database: Dict[str, Any], checkpoint: str):
+    container_name, site_id = operation.record["container_name"], operation.record["site_id"]
+    operation.changing(DATABASE, "importing_database")
     try:
         yield
     except BaseException:
+        operation.note("recovering")
         try:
             _restore_site_db(container_name, database, checkpoint, checkpoint=True)
         except BaseException:
@@ -4176,6 +4280,7 @@ def _site_database_change(container_name: str, database: Dict[str, Any], checkpo
                 "staging_path": posixpath.dirname(checkpoint),
                 "database_checkpoint": checkpoint,
             }) from None
+        operation.note("recovering", restored=DATABASE)
         audit_internal("site_database_restored", target=site_id)
         raise
 
@@ -4212,10 +4317,10 @@ def list_sites(x_api_key: Optional[str] = Header(default=None), x_user_token: Op
     sites = _load_site_store()
     allowed = auth_context.get("allowed_containers")
     response = []
-    for site in sites.values():
+    for site_id, site in sites.items():
         if allowed and site.get("container_name") not in allowed:
             continue
-        response.append(build_site_summary(site))
+        response.append({**build_site_summary(site), "pending_recovery": summarize_operation(SITES_DB, site_id)})
     audit_api("sites_list", details={"count": len(response)})
     return {"sites": response}
 
@@ -4232,6 +4337,7 @@ def _create_site(payload: SiteCreateRequest):
     record = create_site_record(payload, sites)
     record["docroot"] = _validate_site_docroot(record["docroot"])
     database = record.get("database")
+    _require_site_database_available(payload.container_name, database, record["name"])
     database_sql = None
     if database and (payload.create_database or payload.create_user):
         database_sql = build_database_provisioning_sql(
@@ -4284,6 +4390,7 @@ def get_site(site_id: str, x_api_key: Optional[str] = Header(default=None), x_us
     audit_api("sites_get", target=site_id)
     response = sanitize_site_record(record)
     response["tls_status"] = _resolve_site_tls_status(record)
+    response["pending_recovery"] = summarize_operation(SITES_DB, site_id)
     return {"site": response}
 
 
@@ -4339,6 +4446,8 @@ def update_site(site_id: str, payload: SiteUpdateRequest, x_api_key: Optional[st
     with _site_mutation("sites_update", auth_context, site_id, write_store=True, new_id=payload.name) as (sites, record):
         previous_domain = record.get("primary_domain")
         record = update_site_record(site_id, payload, sites)
+        if payload.database is not None:
+            _require_site_database_available(record["container_name"], record.get("database"), site_id)
         runtime_changes: Dict[str, Any] = {}
         restart_targets: set[str] = set()
         if payload.docroot is not None:
@@ -4394,7 +4503,8 @@ def deploy_site(site_id: str, payload: SiteDeployRequest, x_api_key: Optional[st
                 raise HTTPException(status_code=403, detail="Deploying from host files requires unrestricted container scope")
 
         docroot = _validate_site_docroot(record["docroot"])
-        with _site_staging_dir(container_name) as staging:
+        with _site_operation("deploy", site_id, record, docroot) as operation:
+            staging = operation.staging
             if payload.source_type == "git":
                 checkout = f"{staging}/source"
                 exec_in_container(container_name, ["git", "clone", "--", payload.source, checkout], audit_arguments=False)
@@ -4406,7 +4516,7 @@ def deploy_site(site_id: str, payload: SiteDeployRequest, x_api_key: Optional[st
                     exec_in_container(container_name, ["curl", "-fsSL", "-o", archive_path, "--", payload.source], audit_arguments=False)
                 else:
                     run_command(["lxc", "file", "push", "--", payload.source, f"{container_name}{archive_path}"])
-            with _site_docroot_change(container_name, docroot, staging, site_id, keep_dotfiles=True):
+            with _site_docroot_change(operation, keep_dotfiles=True):
                 if payload.source_type == "git":
                     exec_in_container(container_name, ["cp", "-a", "--", f"{src_path}/.", f"{docroot}/"])
                 elif payload.source_type == "archive":
@@ -4537,7 +4647,10 @@ def rollback_site(site_id: str, payload: SiteRollbackRequest, x_api_key: Optiona
             )
             if payload.plan_revision != current:
                 raise HTTPException(409, "Rollback plan changed; check the backup again")
-        with _site_staging_dir(container_name) as staging:
+        with _site_operation(
+            "rollback", site_id, record, docroot, backup_id=payload.backup_id, database=database,
+        ) as operation:
+            staging = operation.staging
             archive_path = f"{staging}/archive.tar.gz"
             input_dump = f"{staging}/restore-database.sql"
             checkpoint = f"{staging}/previous-database.sql"
@@ -4549,14 +4662,131 @@ def rollback_site(site_id: str, payload: SiteRollbackRequest, x_api_key: Optiona
                 ])
                 _checkpoint_site_db(container_name, database, checkpoint)
                 audit_internal("site_database_checkpoint", target=site_id, details={"checkpoint": checkpoint})
-            with _site_docroot_change(container_name, docroot, staging, site_id), ExitStack() as recovery:
+            with _site_docroot_change(operation), ExitStack() as recovery:
                 _extract_site_archive(container_name, archive_path, docroot, dump_name=dump_name)
                 if database:
-                    recovery.enter_context(_site_database_change(container_name, database, checkpoint, site_id))
+                    recovery.enter_context(_site_database_change(operation, database, checkpoint))
                     _restore_site_db(container_name, database, input_dump)
                 restart_result = _restart_site_after_publish(container_name, record.get("runtime") or {}, payload.restart_services)
         audit_api("sites_rollback", target=site_id, details={"backup_id": payload.backup_id})
         return {"message": "Rollback complete", "restart": restart_result}
+
+@app.get("/sites/{site_id}/recovery")
+def get_site_recovery(site_id: str, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
+    auth_context = authorize("sites_recovery_get", "sites_manage", x_api_key, x_user_token)
+    with _audit_site_failure("sites_recovery_get", site_id):
+        # Read without the site lock so an active operation stays visible.
+        record = _resolve_site_record(_load_site_store(), site_id)
+        enforce_container_scope(auth_context, record["container_name"])
+        operation = _load_site_operation(site_id)
+        recovery = describe_operation(SITES_DB, operation.record) if operation else None
+        audit_api("sites_recovery_get", target=site_id, details={"state": recovery["state"] if recovery else "none"})
+        return {"site_id": site_id, "recovery": recovery}
+
+
+# A killed API worker can leave its guest command running. Those commands name
+# the staging directory in their arguments or hold a file open inside it.
+_SITE_STAGING_BUSY = r"""
+workspace=$1
+for match in $(grep -lF -e "$workspace" /proc/[0-9]*/cmdline 2>/dev/null); do
+    process=${match%/cmdline}
+    # Skip this shell, and matches that have ended, such as the grep itself.
+    if [ "$process" != "/proc/$$" ] && [ -d "$process" ]; then
+        echo busy
+        exit 0
+    fi
+done
+if ls -l /proc/[0-9]*/fd 2>/dev/null | grep -qF -e "$workspace"; then
+    echo busy
+fi
+"""
+
+
+def _require_site_staging_idle(container_name: str, staging: str) -> None:
+    if exec_in_container(container_name, ["sh", "-c", _SITE_STAGING_BUSY, "fortress-site-check", staging]) == "busy":
+        raise HTTPException(409, "A command from the unfinished operation is still running in the container")
+
+
+def _replay_site_checkpoints(operation: SiteOperation, record: Dict[str, Any]) -> List[str]:
+    container_name, docroot, staging, site_id = (
+        operation.record[key] for key in ("container_name", "docroot", "staging_path", "site_id")
+    )
+    database = record.get("database") or {}
+    if DATABASE in operation.record["changed"] and database.get("name") != operation.record.get("database_name"):
+        raise HTTPException(409, "Site database binding changed since the unfinished operation")
+    checkpoint = f"{staging}/previous-database.sql"
+    steps = (
+        (DATABASE, "site_database", lambda: _restore_site_db(container_name, database, checkpoint, checkpoint=True)),
+        (DOCUMENT_ROOT, "site_docroot", lambda: _restore_site_docroot(container_name, docroot, staging)),
+    )
+    restored: List[str] = []
+    operation.note("recovering")
+    for part, audit_action, restore in steps:
+        if part not in operation.record["changed"]:
+            continue
+        try:
+            restore()
+        except (HTTPException, OSError):
+            # Keep the checkpoint and try the other part. Either can be replayed again.
+            audit_internal(f"{audit_action}_restore_failed", target=site_id, details={"staging_path": staging}, status="error")
+            continue
+        operation.note("recovering", restored=part)
+        audit_internal(f"{audit_action}_restored", target=site_id)
+        restored.append(part)
+    if operation.record["changed"]:
+        operation.note("recovery_failed")
+        raise HTTPException(500, {
+            "message": "Could not recover the site completely",
+            "restored": restored, "remaining": operation.record["changed"], "staging_path": staging,
+        })
+    return restored
+
+
+@app.post("/sites/{site_id}/recovery")
+def resolve_site_recovery(
+    site_id: str, payload: SiteRecoveryRequest,
+    x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None),
+):
+    auth_context = authorize("sites_recovery", "sites_manage", x_api_key, x_user_token)
+    with _site_mutation("sites_recovery", auth_context, site_id, allow_pending=True) as (_, record):
+        operation = _load_site_operation(site_id)
+        if operation is None:
+            raise HTTPException(404, "No unfinished operation for this site")
+        if payload.operation_id != operation.record["operation_id"]:
+            raise HTTPException(409, "The unfinished operation changed; check it again")
+        container_name, staging = record["container_name"], operation.staging
+        if operation.record["container_name"] != container_name:
+            raise HTTPException(409, "Site container changed since the unfinished operation")
+        restored: List[str] = []
+        restart: Dict[str, Any] = {}
+        if payload.action == "restore":
+            _require_site_staging_idle(container_name, staging)
+            restored = _replay_site_checkpoints(operation, record)
+            if payload.restart_services:
+                restart = _restart_site_services(container_name, record.get("runtime") or {}, None)
+        try:
+            if payload.action == "discard":
+                _require_site_staging_idle(container_name, staging)
+            operation.settle()
+            exec_in_container(container_name, ["rm", "-rf", "--", staging])
+            staging_removed = True
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise
+            # The guest may be gone. Release the site and report where the private files were.
+            staging_removed = False
+        operation.finish()
+        audit_api("sites_recovery", target=site_id, details={
+            "operation_id": payload.operation_id, "action": payload.action, "restored": restored,
+            "staging_removed": staging_removed, **({} if staging_removed else {"staging_path": staging}),
+            **({"restart_failed": restart["failed"]} if restart.get("failed") else {}),
+        })
+        return {
+            "message": "Previous site restored" if payload.action == "restore" else "Unfinished operation discarded",
+            "restored": restored, "staging_removed": staging_removed,
+            "staging_path": None if staging_removed else staging, "restart": restart,
+        }
+
 
 @app.get("/sites/{site_id}/logs")
 def site_logs(

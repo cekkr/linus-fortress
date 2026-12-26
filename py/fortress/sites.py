@@ -133,6 +133,12 @@ class SiteRollbackRequest(BaseModel):
     plan_revision: Optional[str] = None
 
 
+class SiteRecoveryRequest(BaseModel):
+    operation_id: str
+    action: Literal["restore", "discard"]
+    restart_services: bool = True
+
+
 class SiteServiceActionRequest(BaseModel):
     services: Optional[List[str]] = None
 
