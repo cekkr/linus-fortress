@@ -3952,6 +3952,11 @@ components:
         cert_name:
           type: string
           nullable: true
+        challenge:
+          type: string
+          enum: [http-01, dns-01]
+          default: http-01
+          description: dns-01 permits wildcard names, applies only to letsencrypt mode, and also requires tls_dns_issue.
     RoutingEntry:
       allOf:
         - $ref: "#/components/schemas/DomainRoute"
@@ -5720,6 +5725,11 @@ components:
           type: boolean
         cert_name:
           type: string
+        challenge:
+          type: string
+          enum: [http-01, dns-01]
+          default: http-01
+          description: dns-01 permits wildcard names and also requires tls_dns_issue for any change to domains, routing, or TLS.
         listen_port:
           type: integer
         redirect_http:

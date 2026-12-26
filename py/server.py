@@ -151,6 +151,8 @@ from fortress.routing import (
 from fortress.tls import (
     build_certificate_paths,
     ensure_acme_challenge_dir,
+    DnsChallenge,
+    default_certificate_name,
     issue_letsencrypt_certificate,
     renew_letsencrypt,
 )
@@ -253,6 +255,7 @@ RECIPE_HEALTH_HISTORY_DB = "/var/lib/fortress/recipe_health_history.json"
 MIGRATIONS_DIR = "/var/lib/fortress/migrations"
 SCHEMA_DIR = os.environ.get("FORTRESS_SCHEMA_DIR", os.path.join(BASE_DIR, "schemas"))
 ACME_CHALLENGE_DIR = os.environ.get("FORTRESS_ACME_CHALLENGE_DIR", "/var/lib/fortress/acme-challenges")
+ACME_DNS_CHALLENGE = DnsChallenge.from_env()
 FIREWALL_STATE_DIR = "/var/lib/fortress/firewall"
 FIREWALL_ROLLBACK_DIR = os.path.join(FIREWALL_STATE_DIR, "rollbacks")
 FIREWALL_DDOS_POLICY_PATH = os.path.join(FIREWALL_STATE_DIR, "ddos_policy.json")
@@ -620,6 +623,7 @@ class DomainRouteTLS(BaseModel):
     email: Optional[str] = None
     staging: bool = False
     cert_name: Optional[str] = None
+    challenge: Literal["http-01", "dns-01"] = "http-01"
 
 class DomainRoute(BaseModel):
     domain: str
@@ -1120,6 +1124,11 @@ def monitoring_resources(
 @app.post("/routing/add")
 def add_domain_routing(route: DomainRoute, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
     auth_context = authorize("routing_add", "manage_routing", x_api_key, x_user_token, containers=route.container_name)
+    if route.tls and route.tls.challenge == "dns-01":
+        # The DNS credential can validate any name in its zone, including names that point elsewhere.
+        authorize("routing_add", "tls_dns_issue", x_api_key, x_user_token, containers=route.container_name)
+        if route.tls.mode != "letsencrypt":
+            raise HTTPException(status_code=400, detail="challenge applies only to tls.mode=letsencrypt")
     with json_store_lock(ROUTING_DB):
         return _add_domain_routing(route, auth_context)
 
@@ -1152,11 +1161,14 @@ def _add_domain_routing(route: DomainRoute, auth_context: Dict[str, Any]):
             validate_tls_paths(route.tls.cert_path, route.tls.key_path, route.tls.chain_path)
             tls_payload = route.tls.dict()
         elif route.tls.mode == "letsencrypt":
-            ensure_acme_challenge_dir(ACME_CHALLENGE_DIR)
-            cert_name = route.tls.cert_name or route.domain
-            cert_paths = build_certificate_paths(cert_name)
-            cert_ready = os.path.isfile(cert_paths["cert_path"]) and os.path.isfile(cert_paths["key_path"])
-            needs_bootstrap = (not cert_ready) or (previous_config is None) or ("/.well-known/acme-challenge/" not in previous_config)
+            dns_challenge = ACME_DNS_CHALLENGE if route.tls.challenge == "dns-01" else None
+            cert_name = route.tls.cert_name or default_certificate_name(route.domain)
+            needs_bootstrap = False
+            if dns_challenge is None:
+                ensure_acme_challenge_dir(ACME_CHALLENGE_DIR)
+                cert_paths = build_certificate_paths(cert_name)
+                cert_ready = os.path.isfile(cert_paths["cert_path"]) and os.path.isfile(cert_paths["key_path"])
+                needs_bootstrap = (not cert_ready) or (previous_config is None) or ("/.well-known/acme-challenge/" not in previous_config)
             if needs_bootstrap:
                 bootstrap_content = build_nginx_proxy_config(
                     domain=route.domain,
@@ -1176,6 +1188,7 @@ def _add_domain_routing(route: DomainRoute, auth_context: Dict[str, Any]):
                     ACME_CHALLENGE_DIR,
                     staging=route.tls.staging,
                     cert_name=cert_name,
+                    dns=dns_challenge,
                 )
             except Exception:
                 if needs_bootstrap:
@@ -1185,6 +1198,7 @@ def _add_domain_routing(route: DomainRoute, auth_context: Dict[str, Any]):
                 "mode": "letsencrypt",
                 "email": route.tls.email,
                 "staging": route.tls.staging,
+                "challenge": route.tls.challenge,
                 "cert_name": cert_name,
                 "cert_path": cert_paths["cert_path"],
                 "key_path": cert_paths["key_path"],
@@ -4084,6 +4098,10 @@ def _remove_nginx_route(domain: str) -> None:
         raise HTTPException(status_code=500, detail=str(exc))
 
 @_holds_store_lock(lambda: ROUTING_DB)
+def _uses_dns_challenge(tls: Dict[str, Any]) -> bool:
+    return tls.get("mode") == "letsencrypt" and tls.get("challenge") == "dns-01"
+
+
 def _apply_site_routing(site: Dict[str, Any], previous_domain: Optional[str] = None) -> None:
     tls_config = site.get("tls") or {}
     tls_payload = None
@@ -4120,11 +4138,14 @@ def _apply_site_routing(site: Dict[str, Any], previous_domain: Optional[str] = N
     elif tls_mode == "disabled":
         tls_payload = None
     elif tls_mode == "letsencrypt":
-        ensure_acme_challenge_dir(ACME_CHALLENGE_DIR)
-        cert_name = tls_config.get("cert_name") or site["primary_domain"]
-        cert_paths = build_certificate_paths(cert_name)
-        cert_ready = os.path.isfile(cert_paths["cert_path"]) and os.path.isfile(cert_paths["key_path"])
-        needs_bootstrap = (not cert_ready) or (previous_config is None) or ("/.well-known/acme-challenge/" not in previous_config)
+        dns_challenge = ACME_DNS_CHALLENGE if _uses_dns_challenge(tls_config) else None
+        cert_name = tls_config.get("cert_name") or default_certificate_name(site["primary_domain"])
+        needs_bootstrap = False
+        if dns_challenge is None:
+            ensure_acme_challenge_dir(ACME_CHALLENGE_DIR)
+            cert_paths = build_certificate_paths(cert_name)
+            cert_ready = os.path.isfile(cert_paths["cert_path"]) and os.path.isfile(cert_paths["key_path"])
+            needs_bootstrap = (not cert_ready) or (previous_config is None) or ("/.well-known/acme-challenge/" not in previous_config)
         if needs_bootstrap:
             _apply_nginx_route(site["primary_domain"], domain_aliases, payload, previous_config=previous_config)
         try:
@@ -4134,6 +4155,7 @@ def _apply_site_routing(site: Dict[str, Any], previous_domain: Optional[str] = N
                 ACME_CHALLENGE_DIR,
                 staging=bool(tls_config.get("staging")),
                 cert_name=cert_name,
+                dns=dns_challenge,
             )
         except Exception:
             if needs_bootstrap:
@@ -4143,6 +4165,7 @@ def _apply_site_routing(site: Dict[str, Any], previous_domain: Optional[str] = N
             "mode": "letsencrypt",
             "email": tls_config.get("email"),
             "staging": bool(tls_config.get("staging")),
+            "challenge": tls_config.get("challenge") or "http-01",
             "cert_name": cert_name,
             "cert_path": cert_paths["cert_path"],
             "key_path": cert_paths["key_path"],
@@ -4374,6 +4397,8 @@ def list_sites(x_api_key: Optional[str] = Header(default=None), x_user_token: Op
 @_holds_store_lock(lambda: SITES_DB)
 def create_site(payload: SiteCreateRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
     authorize("sites_create", "sites_manage", x_api_key, x_user_token, containers=payload.container_name)
+    if payload.tls and _uses_dns_challenge(payload.tls.dict()):
+        authorize("sites_create", "tls_dns_issue", x_api_key, x_user_token, containers=payload.container_name)
     with _audit_site_failure("sites_create", payload.name):
         return _create_site(payload)
 
@@ -4492,6 +4517,10 @@ def update_site(site_id: str, payload: SiteUpdateRequest, x_api_key: Optional[st
     with _site_mutation("sites_update", auth_context, site_id, write_store=True, new_id=payload.name) as (sites, record):
         previous_domain = record.get("primary_domain")
         record = update_site_record(site_id, payload, sites)
+        changes_routing = bool(payload.primary_domain or payload.domains or payload.routing or payload.tls)
+        if changes_routing and _uses_dns_challenge(record.get("tls") or {}):
+            # Check the merged settings. New names on a site that already uses DNS-01 would be issued too.
+            require_permission(auth_context["permissions"], "tls_dns_issue")
         if payload.database is not None:
             _require_site_database_available(record["container_name"], record.get("database"), site_id)
         runtime_changes: Dict[str, Any] = {}
@@ -4516,7 +4545,7 @@ def update_site(site_id: str, payload: SiteUpdateRequest, x_api_key: Optional[st
                     restart_targets.add("php-fpm")
         if restart_targets:
             runtime_changes["restart"] = _restart_site_services(record["container_name"], record.get("runtime") or {}, sorted(restart_targets))
-        if payload.primary_domain or payload.domains or payload.routing or payload.tls:
+        if changes_routing:
             _apply_site_routing(record, previous_domain=previous_domain)
         save_sites(SITES_DB, sites)
         audit_api("sites_update", target=record["name"], details={"fields": sorted(payload.dict(exclude_unset=True).keys())})

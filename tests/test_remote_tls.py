@@ -141,6 +141,62 @@ class TLSTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(HTTPException):
                 tls.ensure_acme_challenge_dir(bad)
 
+    def dns_challenge(self, directory, mode=0o600, **env):
+        credentials = os.path.join(directory, "dns.ini")
+        with open(credentials, "w") as handle:
+            handle.write("placeholder")
+        os.chmod(credentials, mode)
+        return tls.DnsChallenge.from_env({
+            "FORTRESS_ACME_DNS_PLUGIN": "rfc2136", "FORTRESS_ACME_DNS_CREDENTIALS": credentials, **env,
+        })
+
+    def test_dns_challenge_issues_wildcards_with_operator_settings(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tls, "LE_LIVE_DIR", tmp), \
+                mock.patch.object(tls.shutil, "which", return_value="/usr/bin/certbot"), \
+                mock.patch.object(tls, "ensure_acme_challenge_dir") as webroot, mock.patch.object(tls, "run_command") as run:
+            dns = self.dns_challenge(tmp, FORTRESS_ACME_DNS_PROPAGATION_SECONDS="15")
+            os.makedirs(os.path.join(tmp, "example.com"))
+            for name in ("fullchain.pem", "privkey.pem"):
+                open(os.path.join(tmp, "example.com", name), "w").close()
+            paths = tls.issue_letsencrypt_certificate(["*.example.com", "example.com"], "ops@example.com", "/unused", dns=dns)
+        self.assertEqual(paths["cert_path"], os.path.join(tmp, "example.com", "fullchain.pem"))
+        webroot.assert_not_called()
+        command = run.call_args.args[0]
+        self.assertEqual(command[:9], [
+            "certbot", "certonly", "--dns-rfc2136", "--dns-rfc2136-credentials", dns.credentials,
+            "--dns-rfc2136-propagation-seconds", "15", "--preferred-challenges", "dns",
+        ])
+        self.assertEqual(command[-4:], ["-d", "*.example.com", "-d", "example.com"])
+        self.assertNotIn("--webroot", command)
+
+    def test_dns_challenge_rejects_unsafe_operator_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.dns_challenge(tmp).certbot_options()
+            cases = [
+                (400, tls.DnsChallenge.from_env({})),
+                (500, self.dns_challenge(tmp, FORTRESS_ACME_DNS_PLUGIN="manual-auth-hook")),
+                (500, self.dns_challenge(tmp, FORTRESS_ACME_DNS_CREDENTIALS="dns.ini")),
+                (500, self.dns_challenge(tmp, FORTRESS_ACME_DNS_CREDENTIALS=tmp)),
+                (500, self.dns_challenge(tmp, FORTRESS_ACME_DNS_CREDENTIALS=os.path.join(tmp, "missing"))),
+                (500, self.dns_challenge(tmp, FORTRESS_ACME_DNS_PROPAGATION_SECONDS="0")),
+                (500, self.dns_challenge(tmp, FORTRESS_ACME_DNS_PROPAGATION_SECONDS="a minute")),
+                (500, self.dns_challenge(tmp, mode=0o640)),
+            ]
+            for index, (code, challenge) in enumerate(cases):
+                with self.subTest(index=index), self.assertRaises(HTTPException) as ctx:
+                    challenge.certbot_options()
+                self.assertEqual(ctx.exception.status_code, code)
+                self.assertNotIn(tmp, ctx.exception.detail)
+
+    def test_certificate_name_cannot_leave_the_live_directory(self):
+        with tempfile.TemporaryDirectory() as webroot, mock.patch.object(tls, "run_command") as run, \
+                mock.patch.object(tls.shutil, "which", return_value="/usr/bin/certbot"):
+            for name in ("../archive/other", "-v", "a/b", "*.example.com"):
+                with self.subTest(name=name), self.assertRaises(HTTPException) as ctx:
+                    tls.issue_letsencrypt_certificate(["a.example.com"], "ops@example.com", webroot, cert_name=name)
+                self.assertEqual(ctx.exception.status_code, 400)
+        run.assert_not_called()
+
     def test_certbot_missing(self):
         with mock.patch.object(tls.shutil, "which", return_value=None), self.assertRaises(HTTPException) as ctx:
             tls.renew_letsencrypt()

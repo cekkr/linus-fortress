@@ -74,6 +74,7 @@ Source-of-truth order (higher wins; report and fix mismatches in the same change
 - **Routing changes:** replacing a domain requires container scope for its current and new target. Hold the routes JSON lock across manual and scheduled nginx mutations, including site routing changes. When a site operation also holds a site lock, acquire that lock first.
 - **Scheduled routing refresh:** `fortress.routing_schedule` checks enabled generated nginx files against an exact-name LXD inventory. Require allowed CIDRs in `FORTRESS_ROUTING_REFRESH_NETWORKS`. Keep custom configurations and addresses that remain eligible. Publish only validated IP changes, reload once per batch, and restore previous files after failure. The unrestricted `manage_routing` view receives only aggregate status counts and the run ID under `/routing`'s `scheduled_refresh` field.
 - **Let's Encrypt bootstrap order:** for `tls.mode=letsencrypt` the route first writes an HTTP-only config with the ACME location (`_build_acme_location`), then runs certbot, then writes the TLS config; a certbot failure restores the previous nginx config. Do not reorder.
+- **DNS-01:** routes and sites with `tls.challenge=dns-01` require `tls_dns_issue` besides `manage_routing` or `sites_manage`, because the provider credential can validate any name in its zone. The operator selects the Certbot plugin and credentials file through `FORTRESS_ACME_DNS_*`; never accept either from a request. `DnsChallenge.certbot_options` checks the plugin allowlist and that only the owner can access the credentials file. DNS validation writes no bootstrap config. Site creation checks the permission up front. Site updates check it against the merged TLS record whenever routing is reapplied. Tests: [`tests/test_remote_tls.py`](tests/test_remote_tls.py), permission matrix.
 - **Scheduled TLS:** the opt-in systemd timer runs `fortress.tls_schedule` locally without API credentials. Certbot may renew some certificates before exiting with an error, so test and reload nginx even after a Certbot failure. Only unrestricted `read_status` callers see the latest aggregate outcome under `scheduled_tls_renewal`. Site history remains scoped to named API attempts.
 - **Scheduled host backup:** the opt-in timer runs [`fortress.backup_schedule`](py/fortress/backup_schedule.py), which copies the live SQLite register with the backup API and then calls `scripts/host-recovery.sh backup`. Repository credentials stay in `/etc/fortress/recovery.env` and out of the API environment. The API computes `overdue` from the last recorded success and `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS`, so a dead timer still alerts. Expose only the known steps, reasons, and a validated snapshot ID, and only to unrestricted `read_status` callers. Retention runs from an operator machine with `host-recovery.sh retain`, which uses `--keep-within` and previews by default. Do not add deletion credentials or count-based policies to the host job. Tests: [`tests/test_backup_schedule.py`](tests/test_backup_schedule.py).
 - **Recipe bundles:** export/import use format `fortress.recipe-bundle.v1` with SHA-256 checksum and optional HMAC-SHA256 signature. Verification tries the active key `FORTRESS_RECIPE_BUNDLE_SIGNING_KEY` then every key in `FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS`. Unsigned import requires explicit `require_signature=false` (CLI `--allow-unsigned`). Tests: [`tests/test_recipes.py`](tests/test_recipes.py), permission matrix.
@@ -235,7 +236,7 @@ Pure helpers for nginx reverse-proxy configs and domain rules; owns no persisten
 
 ### [`py/fortress/tls.py`](py/fortress/tls.py)
 
-Certbot HTTP-01 integration: `ensure_certbot_available`, `ensure_acme_challenge_dir`, `build_certificate_paths` (`/etc/letsencrypt/live/<name>`), `validate_letsencrypt_domains` (rejects wildcards — DNS-01 is not supported), `issue_letsencrypt_certificate`, `renew_letsencrypt`.
+Certbot HTTP-01 and DNS-01 integration: `ensure_certbot_available`, `ensure_acme_challenge_dir`, `build_certificate_paths` (`/etc/letsencrypt/live/<name>`), `validate_letsencrypt_domains` (rejects wildcards for HTTP-01), `DnsChallenge` (operator DNS-01 settings), `issue_letsencrypt_certificate`, `renew_letsencrypt`.
 
 - **Called by:** routing and sites flows plus `POST /tls/renew` in [`py/server.py`](py/server.py).
 - **Tests:** [`tests/test_remote_tls.py`](tests/test_remote_tls.py) (certbot mocked).
@@ -496,7 +497,7 @@ Reference material only: `lizardim-main/` (legacy Lizardim PHP/jQuery UI, ~1.4k 
 
 - **Behavior:** nginx reverse proxy per domain with aliases/wildcards, conflict detection, manual or Let's Encrypt TLS (HTTP-01), `/routing/refresh` to re-resolve container IPs, `/tls/renew`. Renewal by domain checks the scope of the matching container and other managed containers using the certificate. Renewal by certificate name or for all certificates requires unrestricted scope. Named attempts write the certificate target and success/error to the SQLite register.
 - **Flow and owners:** `add_domain_routing` ([`py/server.py`](py/server.py)) → [`py/fortress/routing.py`](py/fortress/routing.py) + [`py/fortress/tls.py`](py/fortress/tls.py) → `/etc/nginx`, `routes.json`.
-- **Tests and gaps:** [`tests/test_routing.py`](tests/test_routing.py), [`tests/test_routing_schedule.py`](tests/test_routing_schedule.py), the permission matrix, and [`tests/test_tls_schedule.py`](tests/test_tls_schedule.py). DNS-01 and wildcard certificates remain roadmap items.
+- **Tests and gaps:** [`tests/test_routing.py`](tests/test_routing.py), [`tests/test_routing_schedule.py`](tests/test_routing_schedule.py), the permission matrix, and [`tests/test_tls_schedule.py`](tests/test_tls_schedule.py). Issuance against an ACME test server remains a roadmap item.
 
 ### Recipes (install blueprints) — Shipped
 
@@ -744,7 +745,7 @@ Detailed sequencing lives in [`ROADMAP.md`](ROADMAP.md). Highest-leverage next s
 
 1. Close the remaining Known Gaps above (tracked in ROADMAP Path 11).
 2. Path 11: retire the legacy Python dependency group after updating the affected launch environments.
-3. Path 7 / production checklist: DNS-01 for wildcard certificates.
+3. Path 7 / production checklist: issue and renew a DNS-01 certificate against an ACME test server.
 4. Path 10.5: keep schema coverage current as more JSON stores are adopted.
 
 ## Task Start and Handoff Checklist

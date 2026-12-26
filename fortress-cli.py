@@ -876,6 +876,7 @@ def sites_command(args: argparse.Namespace) -> None:
                     "email": args.tls_email,
                     "staging": args.tls_staging,
                     "cert_name": args.tls_cert_name,
+                    "challenge": args.tls_challenge,
                 }
         result = client.request("POST", "/sites", json_body=payload, auth_override=auth_override)
         print(json.dumps(result, indent=2))
@@ -1735,6 +1736,7 @@ def build_parser() -> argparse.ArgumentParser:
     sites_create.add_argument("--tls-email")
     sites_create.add_argument("--tls-staging", action="store_true")
     sites_create.add_argument("--tls-cert-name")
+    sites_create.add_argument("--tls-challenge", choices=["http-01", "dns-01"], default="http-01")
     sites_create.add_argument("--json")
     sites_create.add_argument("--json-file")
     sites_create.set_defaults(func=sites_command)

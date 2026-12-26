@@ -9,7 +9,8 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - [x] Routing conflict detection across primary/alias/wildcard domains with 409 responses.
 - [x] System upgrade endpoint (package updates + migrations) with dry-run planning.
 - [x] Scheduled TLS renewals via an opt-in systemd timer, with failure alerts in Lizard UI Monitoring and systemd.
-- [ ] DNS-01 wildcard support for Let's Encrypt.
+- [x] DNS-01 wildcard support for Let's Encrypt on routes and sites, with operator-selected Certbot plugins and a separate permission.
+- [ ] Issue and renew a DNS-01 certificate against an ACME test server.
 - [x] WebUI surfaces site TLS certificate status and recent named renewal outcomes.
 
 ## Path 1: Core auth and storage modularization (short term)

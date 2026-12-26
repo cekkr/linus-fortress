@@ -68,7 +68,7 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 ## Authentication
 
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
-- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_inventory_read`, `user_management`, `connectivity_read`, `connectivity`, `shared_mount_read`, `shared_mount_host_path`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
+- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_inventory_read`, `user_management`, `connectivity_read`, `connectivity`, `shared_mount_read`, `shared_mount_host_path`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `tls_dns_issue`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
 - Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire. An unparseable `expires_at` is treated as expired.
 - New delegated tokens are stored as SHA-256 verifiers. Save the bearer token when you create it. Use the public `token_id` from the creation or list response for later management. API user administration requires `api_user_admin` and unrestricted container scope.
@@ -374,6 +374,7 @@ Body:
 - Creates an nginx vhost that proxies to the container IP+port and reloads nginx. Useful for dual-homed hosts or segmented container networks.
 - Routes are tracked in `/var/lib/fortress/routes.json` and written to `/etc/nginx/sites-available` with symlinks in `/etc/nginx/sites-enabled`.
 - Conflicting domains (including wildcard overlaps) return HTTP 409 with conflict details.
+- `tls.challenge` (default `http-01`) selects how Let's Encrypt validates the names. `dns-01` allows wildcard names and needs no public port 80. It also requires `tls_dns_issue`, because the DNS credential can obtain a certificate for any name in its zone. See [DNS-01 certificates](#dns-01-certificates).
 - Replacing a primary domain requires scope for both its current container and the requested container.
 - Let's Encrypt mode requires port 80 reachability and certbot installed on the host.
 
@@ -425,6 +426,21 @@ Body:
 - Provide `domain` to target a managed route or site. The token must cover the matching container and any other managed containers using the same certificate.
 - With unrestricted container scope, provide `cert_name` without a domain to target a Certbot certificate, or omit both to renew all certificates.
 - Fortress audits completed and failed calls. Calls that reach the named-certificate renewal step contribute to that certificate's history, including dry runs.
+
+#### DNS-01 certificates
+
+The host operator chooses the DNS provider. API callers cannot select a plugin or a credentials file.
+
+1. Install Certbot's plugin for your provider, for example `python3-certbot-dns-cloudflare`. Supported names are `cloudflare`, `digitalocean`, `dnsimple`, `dnsmadeeasy`, `gehirn`, `google`, `linode`, `luadns`, `nsone`, `ovh`, `rfc2136`, and `sakuracloud`.
+2. Write the plugin's credentials file as the user that runs Fortress, with mode `0600`. Use a provider token limited to the DNS records of the zones this host serves.
+3. Set `FORTRESS_ACME_DNS_PLUGIN` and `FORTRESS_ACME_DNS_CREDENTIALS` (absolute path) in the API environment and restart it. `FORTRESS_ACME_DNS_PROPAGATION_SECONDS` sets the wait before validation, from `1` to `600` (default `60`).
+4. Add the route with `manage_routing` and `tls_dns_issue`:
+
+```bash
+python fortress-cli.py call POST /routing/add --json '{"domain": "*.example.com", "domains": ["example.com"], "container_name": "web01", "container_port": 80, "tls": {"mode": "letsencrypt", "email": "ops@example.com", "challenge": "dns-01"}}'
+```
+
+The certificate name defaults to the domain without `*.`. Fortress writes the nginx configuration after the certificate exists, so a failed validation leaves routing as it was. Other routing changes wait while validation runs. Certbot saves the plugin settings with the certificate, so `/tls/renew` and the scheduled renewal keep working. Websites accept the same `tls.challenge` setting. With `dns-01`, changes to a site's domains, routing, or TLS also require `tls_dns_issue`.
 
 #### Scheduled TLS renewal
 
@@ -483,7 +499,7 @@ Body:
 - `database.root_password` is optional and used to provision DB users/databases when root authentication requires a password.
 - When `runtime.php_ini_overrides` is provided, Fortress writes a per-site ini file inside the container and restarts PHP-FPM.
 - When `runtime.fpm_pool` is provided, Fortress writes a per-site PHP-FPM pool override file (`zz-fortress-<site>.conf`) and restarts PHP-FPM.
-- `tls.mode=letsencrypt` provisions certificates via certbot (HTTP-01) and populates `cert_path`/`key_path` automatically (requires port 80 reachability and certbot installed).
+- `tls.mode=letsencrypt` provisions certificates via certbot and populates `cert_path`/`key_path` automatically. The default HTTP-01 validation needs port 80 to be reachable. Set `tls.challenge=dns-01` (CLI `--tls-challenge dns-01`) for wildcard names, which also requires `tls_dns_issue`. See [DNS-01 certificates](#dns-01-certificates).
 
 #### `GET /sites/{site_id}` (permission `sites_read`)
 - Retrieves full site details plus `tls_status` (certificate presence, expiry, renewal indicators).
@@ -1421,6 +1437,7 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 - `FORTRESS_RESTORE_MAX_BYTES` checks `POST /restore` uploads in bytes (default `0` = unlimited). V2 decryption reads bounded chunks while legacy Fernet decryption reads the whole archive into memory.
 - `FORTRESS_VM_ROOT` (default `/var/lib/fortress/vms`) is the directory that must contain every VM `vm_dir`/`disk_path`; it is read per request.
 - ACME HTTP-01 challenges are served from `/var/lib/fortress/acme-challenges`; override via `FORTRESS_ACME_CHALLENGE_DIR`.
+- `FORTRESS_ACME_DNS_PLUGIN`, `FORTRESS_ACME_DNS_CREDENTIALS`, and `FORTRESS_ACME_DNS_PROPAGATION_SECONDS` configure [DNS-01 certificates](#dns-01-certificates).
 - Ensure the runtime user has permission to run `lxc`, manage firewall (`ufw` or `firewall-cmd`), manage nginx reloads, invoke `certbot`, run package commands (`apt-get`, `dnf`, or `yum`), and manage conn-limit tooling (`iptables` and/or `nft`) when anti-DDoS conn caps are enabled.
 
 ## Client CLI (`fortress-cli.py`)

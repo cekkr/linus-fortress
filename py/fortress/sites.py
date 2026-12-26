@@ -51,6 +51,7 @@ class SiteTls(BaseModel):
     email: Optional[str] = None
     staging: bool = False
     cert_name: Optional[str] = None
+    challenge: Literal["http-01", "dns-01"] = "http-01"
     listen_port: Optional[int] = None
     redirect_http: bool = True
 

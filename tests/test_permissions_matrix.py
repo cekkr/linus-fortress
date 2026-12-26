@@ -141,6 +141,90 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
             self.assertNotIn("scheduled_tls_renewal", client.get(url, headers={"X-User-Token": "scoped-view"}).json())
             self.assertEqual(client.get(url, headers={"X-User-Token": "no-view"}).status_code, 403)
 
+    def test_dns_challenge_needs_its_own_permission_and_skips_the_http_bootstrap(self) -> None:
+        from fastapi.testclient import TestClient
+
+        self._write_users({
+            "routes": {"username": "routes", "permissions": ["manage_routing"], "allowed_containers": ["alpha"]},
+            "dns": {"username": "dns", "permissions": ["manage_routing", "tls_dns_issue"], "allowed_containers": ["alpha"]},
+        })
+        challenge = object()
+        paths = {"cert_path": "/live/example.com/fullchain.pem", "key_path": "/live/example.com/privkey.pem", "chain_path": None}
+
+        def body(container="alpha", mode="letsencrypt"):
+            return {
+                "domain": "*.example.com", "container_name": container, "container_port": 80,
+                "tls": {"mode": mode, "email": "ops@example.com", "challenge": "dns-01"},
+            }
+
+        with TestClient(self.module.app) as client, \
+                mock.patch.object(self.module, "ACME_DNS_CHALLENGE", challenge), \
+                mock.patch.object(self.module, "get_container_ip", return_value="10.0.0.2"), \
+                mock.patch.object(self.module, "_read_nginx_config", return_value=None), \
+                mock.patch.object(self.module, "_apply_nginx_config") as nginx, \
+                mock.patch.object(self.module, "issue_letsencrypt_certificate", return_value=paths) as issue:
+            for token, payload, expected in (
+                ("routes", body(), 403), ("dns", body("beta"), 403), ("dns", body(mode="manual"), 400),
+            ):
+                response = client.post("/routing/add", headers={"X-User-Token": token}, json=payload)
+                self.assertEqual(response.status_code, expected, response.text)
+            issue.assert_not_called()
+
+            issue.side_effect = self.module.HTTPException(500, "certbot failed")
+            self.assertEqual(client.post("/routing/add", headers={"X-User-Token": "dns"}, json=body()).status_code, 500)
+            nginx.assert_not_called()
+            issue.side_effect = None
+
+            response = client.post("/routing/add", headers={"X-User-Token": "dns"}, json=body())
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIs(issue.call_args.kwargs["dns"], challenge)
+            self.assertEqual(issue.call_args.kwargs["cert_name"], "example.com")
+            # One write with TLS. There is no HTTP-only bootstrap configuration for DNS validation.
+            nginx.assert_called_once()
+            self.assertIn(paths["cert_path"], nginx.call_args.args[1])
+            stored = self.module.load_routes()["*.example.com"]["tls"]
+            self.assertEqual((stored["challenge"], stored["cert_name"]), ("dns-01", "example.com"))
+
+    def test_site_dns_challenge_permission_covers_later_domain_changes(self) -> None:
+        from fastapi.testclient import TestClient
+
+        self._write_users({
+            "sites": {"username": "sites", "permissions": ["sites_manage"], "allowed_containers": ["alpha"]},
+            "dns": {"username": "dns", "permissions": ["sites_manage", "tls_dns_issue"], "allowed_containers": ["alpha"]},
+        })
+        paths = {"cert_path": "/live/example.com/fullchain.pem", "key_path": "/live/example.com/privkey.pem", "chain_path": None}
+        site = {
+            "name": "demo", "primary_domain": "example.com", "domains": ["*.example.com"], "container_name": "alpha",
+            "docroot": "/srv/demo", "tls": {"mode": "letsencrypt", "email": "ops@example.com", "challenge": "dns-01"},
+        }
+        with TestClient(self.module.app) as client, \
+                mock.patch.object(self.module, "_resolve_runtime_identity", return_value=("www-data", "www-data")), \
+                mock.patch.object(self.module, "_ensure_docroot"), \
+                mock.patch.object(self.module, "_read_nginx_config", return_value=None), \
+                mock.patch.object(self.module, "_apply_nginx_route") as nginx, \
+                mock.patch.object(self.module, "issue_letsencrypt_certificate", return_value=paths) as issue:
+            self.assertEqual(client.post("/sites", headers={"X-User-Token": "sites"}, json=site).status_code, 403)
+            issue.assert_not_called()
+            response = client.post("/sites", headers={"X-User-Token": "dns"}, json=site)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIs(issue.call_args.kwargs["dns"], self.module.ACME_DNS_CHALLENGE)
+            nginx.assert_called_once()
+
+            before = self.module._load_site_store()
+            for change in ({"domains": ["other.example.com"]}, {"routing": {"container_port": 8080}}, {"tls": {"staging": True}}):
+                response = client.put("/sites/demo", headers={"X-User-Token": "sites"}, json=change)
+                self.assertEqual(response.status_code, 403, response.text)
+            self.assertEqual(self.module._load_site_store(), before)
+            issue.assert_called_once()
+            response = client.put("/sites/demo", headers={"X-User-Token": "dns"}, json={"domains": ["other.example.com"]})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(issue.call_args.args[0], ["example.com", "other.example.com"])
+            # HTTP-01 needs no extra permission.
+            with mock.patch.object(self.module, "ensure_acme_challenge_dir"):
+                response = client.put("/sites/demo", headers={"X-User-Token": "sites"}, json={"tls": {"challenge": "http-01"}})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIsNone(issue.call_args.kwargs["dns"])
+
     def test_host_backup_report_is_host_only_and_turns_overdue(self) -> None:
         from fastapi.testclient import TestClient
 
