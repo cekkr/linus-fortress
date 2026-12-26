@@ -451,6 +451,24 @@ def recipe_health_failure_alerts(
     )
 
 
+def recipe_health_transition(entries: List[Any], entry: Dict[str, Any], threshold: int) -> Optional[Dict[str, Any]]:
+    """Describe an alert that ``entry`` opens or clears when appended to ``entries``."""
+    target = (entry["container_name"], entry["requested_recipe"])
+
+    def active(history: List[Any]) -> Optional[Dict[str, Any]]:
+        alerts = recipe_health_failure_alerts(history, threshold)
+        return next((alert for alert in alerts if (alert["container_name"], alert["recipe_name"]) == target), None)
+
+    before, after = active(entries), active([*entries, entry])
+    if bool(before) == bool(after):
+        return None
+    return {
+        "event": "recipe_health.failing" if after else "recipe_health.recovered",
+        "container_name": target[0], "recipe_name": target[1], "occurred_at": entry["timestamp"],
+        "failed_runs": (after or before)["failed_runs"], "threshold": threshold, "run_id": entry["id"],
+    }
+
+
 def _bundle_payload_for_digest(bundle: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "format": bundle.get("format"),

@@ -92,6 +92,7 @@ from fortress.recipes import (
     save_recipes,
     prepare_import_recipe_record,
     recipe_health_failure_alerts,
+    recipe_health_transition,
     resolve_recipe_plan,
     verify_recipe_bundle,
     update_recipe_record,
@@ -133,6 +134,7 @@ from fortress.site_operations import (
 )
 from fortress.system import command_audit, run_command
 from fortress.updates import UpdatePolicy, UpdateRefused, pull_update
+from fortress.webhooks import AlertWebhook
 from fortress.routing import (
     build_nginx_proxy_config,
     ensure_nginx_site,
@@ -231,6 +233,7 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 RESTART_SCRIPT_PATH = os.path.join(BASE_DIR, "restart.sh")
 UPDATE_RELOAD_LOG_PATH = os.environ.get("FORTRESS_UPDATE_RELOAD_LOG", os.path.join(BASE_DIR, ".update-reload.log"))
 UPDATE_POLICY = UpdatePolicy.from_env()
+ALERT_WEBHOOK = AlertWebhook.from_env()
 BACKUP_DIR = "/var/lib/fortress/backups"
 RESTORE_MAX_BYTES = max(0, int(os.environ.get("FORTRESS_RESTORE_MAX_BYTES", "0") or "0"))
 NGINX_CONFIG_DIR = "/etc/nginx/sites-available"
@@ -2815,7 +2818,7 @@ def _append_recipe_health_history_entry(
     requested_recipe: str,
     applied_recipes: List[str],
     report: Dict[str, Any],
-) -> Dict[str, Any]:
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
     checks = _sanitize_recipe_health_checks(report.get("checks"))
     now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
@@ -2834,16 +2837,36 @@ def _append_recipe_health_history_entry(
         "checks": checks,
     }
     max_entries = max(1, int(RECIPE_HEALTH_HISTORY_MAX))
+    transition: Optional[Dict[str, Any]] = None
 
     def _append(current: Any) -> Dict[str, Any]:
+        nonlocal transition
         entries = _normalize_recipe_health_history_payload(current)["entries"]
+        # Decide under the store lock so parallel runs open or clear an alert once.
+        transition = recipe_health_transition(entries, entry, RECIPE_HEALTH_ALERT_FAILURE_STREAK)
         entries.append(entry)
         if len(entries) > max_entries:
             entries = entries[-max_entries:]
         return {"entries": entries}
 
     update_json(RECIPE_HEALTH_HISTORY_DB, {"entries": []}, _append, label="recipe health history")
-    return entry
+    return entry, transition
+
+
+def _deliver_recipe_health_alert(event: Dict[str, Any], actor: str, request_id: Optional[str]) -> None:
+    context_token = REQUEST_CONTEXT.set({"actor": actor, "endpoint": "alert_webhook_task", "request_id": request_id})
+    try:
+        outcome = ALERT_WEBHOOK.deliver({**event, "request_id": request_id})
+        delivered = outcome.pop("delivered")
+        audit_internal(
+            "alert_webhook", target=event["container_name"],
+            details={"event": event["event"], "recipe": event["recipe_name"], **outcome},
+            status="success" if delivered else "error",
+        )
+        if not delivered:
+            logging.error("Alert webhook delivery %s failed", outcome["delivery_id"])
+    finally:
+        REQUEST_CONTEXT.reset(context_token)
 
 
 def _build_recipe_health_trend(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -3219,7 +3242,10 @@ def _authorize_recipe_target(
 
 
 @app.post("/recipes/apply")
-def apply_recipe(payload: RecipeApplyRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
+def apply_recipe(
+    payload: RecipeApplyRequest, background_tasks: BackgroundTasks = None,
+    x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None),
+):
     _authorize_recipe_target("recipes_apply", payload.container_name, x_api_key, x_user_token)
     recipes = _load_recipe_store()
     if payload.recipe_name not in recipes:
@@ -3301,12 +3327,17 @@ def apply_recipe(payload: RecipeApplyRequest, x_api_key: Optional[str] = Header(
         lamp_targets = collect_lamp_health_targets(applied)
         if lamp_targets.get("detected"):
             probe["health_checks"] = _collect_lamp_health_report(payload.container_name, lamp_targets)
-            health_history_entry = _append_recipe_health_history_entry(
+            health_history_entry, alert_event = _append_recipe_health_history_entry(
                 payload.container_name,
                 payload.recipe_name,
                 applied,
                 probe["health_checks"],
             )
+            if alert_event and ALERT_WEBHOOK and background_tasks is not None:
+                ctx = get_request_context()
+                background_tasks.add_task(
+                    _deliver_recipe_health_alert, alert_event, ctx.get("actor", "system"), ctx.get("request_id"),
+                )
     audit_api(
         "recipes_apply_complete",
         target=payload.container_name or "host",

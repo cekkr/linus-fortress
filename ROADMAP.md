@@ -171,8 +171,9 @@ Done:
 - Add persisted recipe health history storage (`/var/lib/fortress/recipe_health_history.json`) and `/recipes/health-history` trend endpoint.
 - Surface recipe health history trend cards in Lizard UI (run totals, pass rate, failure trend sparkline, recent runs).
 - Add opt-in recipe health failure streak alerts in Monitoring. Apply recipe permissions and container scope, and show failures per recipe and container. Verify scoped alert display in Chromium against the AlmaLinux QEMU API.
+- Send optional signed webhooks when a recipe health failure streak starts and when it clears, with bounded retries and audited outcomes.
 Next:
-- Add optional webhook delivery for recipe health failure alerts.
+- Send resource alerts, anomalies, and overdue host backups to the webhook. Keep undelivered alerts across API restarts.
 
 ### Path 10.3: WebUI admin authentication hardening
 Milestones:
