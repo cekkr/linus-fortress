@@ -594,11 +594,11 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
     def test_system_update_reload_skips_restart_when_no_new_commit(self) -> None:
         payload = self.module.SystemUpdateReloadRequest(apply_migrations=True, restart_mode="auto", auto_stash=False)
         background_tasks = self.module.BackgroundTasks()
-        pull_result = mock.Mock(stdout="Already up to date.\n", stderr="")
+        pull_result = {"stdout": "Already up to date.", "stderr": "", "policy": {}, "verified": None}
         with (
             mock.patch.object(self.module, "_git_has_uncommitted_changes", return_value=False),
             mock.patch.object(self.module, "_git_head_commit", side_effect=["abc123", "abc123"]),
-            mock.patch.object(self.module, "_run_local_checked", return_value=pull_result),
+            mock.patch.object(self.module, "pull_update", return_value=pull_result),
         ):
             response = self.module._run_system_update_reload(payload, background_tasks)
         self.assertFalse(response["updated"])
@@ -659,12 +659,12 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
     def test_system_update_reload_applies_migrations_and_schedules_restart(self) -> None:
         payload = self.module.SystemUpdateReloadRequest(apply_migrations=True, restart_mode="screen", auto_stash=False)
         background_tasks = self.module.BackgroundTasks()
-        pull_result = mock.Mock(stdout="Updating abc..def\n", stderr="")
+        pull_result = {"stdout": "Updating abc..def", "stderr": "", "policy": {}, "verified": None}
         migration_result = {"message": "Migration apply complete", "patch_id": "patch-1", "applied": ["recipes"], "backups": []}
         with (
             mock.patch.object(self.module, "_git_has_uncommitted_changes", return_value=False),
             mock.patch.object(self.module, "_git_head_commit", side_effect=["abc123", "def456"]),
-            mock.patch.object(self.module, "_run_local_checked", return_value=pull_result),
+            mock.patch.object(self.module, "pull_update", return_value=pull_result),
             mock.patch.object(self.module, "MIGRATION_ENGINE") as migration_engine,
         ):
             migration_engine.status.return_value = {"pending": True}
@@ -689,12 +689,13 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
         payload = self.module.SystemUpdateReloadRequest(apply_migrations=False, restart_mode="auto", auto_stash=True)
         background_tasks = self.module.BackgroundTasks()
         stash_push = mock.Mock(stdout="Saved working directory and index state", stderr="", returncode=0)
-        pull_result = mock.Mock(stdout="Already up to date.\n", stderr="", returncode=0)
+        pull_result = {"stdout": "Already up to date.", "stderr": "", "policy": {}, "verified": None}
         stash_pop = mock.Mock(stdout="Dropped refs/stash@{0}", stderr="", returncode=0)
         with (
             mock.patch.object(self.module, "_git_has_local_changes", return_value=True),
             mock.patch.object(self.module, "_git_head_commit", side_effect=["abc123", "abc123"]),
-            mock.patch.object(self.module, "_run_local_checked", side_effect=[stash_push, pull_result, stash_pop]),
+            mock.patch.object(self.module, "_run_local_checked", side_effect=[stash_push, stash_pop]),
+            mock.patch.object(self.module, "pull_update", return_value=pull_result),
         ):
             response = self.module._run_system_update_reload(payload, background_tasks)
         self.assertFalse(response["updated"])

@@ -190,6 +190,24 @@ write_env_line() {
   printf '%s="%s"\n' "$key" "$(escape_env_value "$value")"
 }
 
+# The setup wizard owns these settings and rewrites them. Anything else in the
+# file, such as signing keys or the update policy, belongs to the operator.
+WIZARD_ENV_KEYS=" FORTRESS_HOST_INTERFACE FORTRESS_HOST_PORT FORTRESS_BACKUP_PASSWORD FORTRESS_ACME_CHALLENGE_DIR \
+FORTRESS_DEBUG FORTRESS_API_KEY FORTRESS_RUN_MODE FORTRESS_UI_ENABLED FORTRESS_UI_HOST FORTRESS_UI_PORT \
+FORTRESS_API_URL FORTRESS_UI_API_KEY FORTRESS_UI_USER_TOKEN FORTRESS_UI_INSECURE_TLS "
+
+print_operator_env() {
+  local line key
+  [[ -f "${ENV_FILE}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    key="${line%%=*}"
+    key="${key#export }"
+    if [[ "${line}" == *=* && "${WIZARD_ENV_KEYS}" != *" ${key} "* ]]; then
+      printf '%s\n' "${line}"
+    fi
+  done < "${ENV_FILE}"
+}
+
 set_env_var() {
   local key=$1
   local value=$2
@@ -1432,6 +1450,7 @@ main() {
         fi
         write_env_line "FORTRESS_UI_INSECURE_TLS" "${ui_insecure_tls}"
       fi
+      print_operator_env
     } > "${tmp_env}"
 
     chmod 640 "${tmp_env}"

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -30,6 +31,30 @@ class DelegatedTokenBootstrapTests(unittest.TestCase):
                                             "allowed_containers": None})
             self.assertEqual(records["legacy-fixture"], {"username": "existing"})
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
+class EnvironmentFileTests(unittest.TestCase):
+    def test_reconfiguration_keeps_operator_settings_and_drops_wizard_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fortress.env"
+            kept = (
+                'FORTRESS_UPDATE_BRANCH=main\nFORTRESS_UPDATE_SIGNERS_FILE="/etc/fortress/update signers"\n'
+                'export FORTRESS_VM_ROOT=/srv/vms\nFORTRESS_API_KEY_NOTE="a=b $literal"'
+            )
+            path.write_text(f'FORTRESS_API_KEY="old-key"\n# comment\n\nexport FORTRESS_UI_PORT=1\nFORTRESS_DEBUG="1"\n{kept}')
+            command = ["bash", "-c", 'source "$1"; ENV_FILE=$2; print_operator_env', "env-test", str(RUN_SERVER)]
+            result = subprocess.run([*command, str(path)], capture_output=True, text=True, check=True, timeout=10)
+            self.assertEqual(result.stdout, f"{kept}\n")
+            first_setup = subprocess.run([*command, str(path) + ".missing"], capture_output=True, text=True, check=True, timeout=10)
+            self.assertEqual(first_setup.stdout, "")
+
+    def test_wizard_key_list_matches_the_settings_it_writes(self):
+        script = RUN_SERVER.read_text()
+        block = script[script.index("tmp_env=$(mktemp)"):script.index("print_operator_env\n    } >")]
+        written = set(re.findall(r'write_env_line "(FORTRESS_[A-Z_]+)"', block))
+        listed = re.search(r'WIZARD_ENV_KEYS="([^"]+)"', script).group(1).replace("\\\n", "").split()
+        self.assertGreater(len(written), 10)
+        self.assertEqual(written, set(listed))
 
 
 class NginxBootstrapTests(unittest.TestCase):

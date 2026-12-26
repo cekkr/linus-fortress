@@ -64,6 +64,19 @@ pull_changes() {
     warn "Working tree has uncommitted changes; skipping git pull."
     return 0
   fi
+  if [[ -e "${ENV_FILE}" && ! -r "${ENV_FILE}" ]]; then
+    warn "Cannot read the update policy in ${ENV_FILE}; skipping git pull."
+    return 0
+  fi
+  if [[ -n "${FORTRESS_UPDATE_BRANCH:-}${FORTRESS_UPDATE_SIGNERS_FILE:-}" ]]; then
+    local python_bin="${VENV_DIR}/bin/python"
+    [[ -x "${python_bin}" ]] || python_bin="python3"
+    log "Updating source under the configured update policy."
+    if ! run_cmd env "PYTHONPATH=${ROOT_DIR}/py" "${python_bin}" -m fortress.updates --repo "${ROOT_DIR}"; then
+      warn "Update refused or failed; continuing with the installed version."
+    fi
+    return 0
+  fi
   log "Updating source with git pull --ff-only."
   if ! run_cmd git -C "${ROOT_DIR}" pull --ff-only; then
     warn "git pull failed; continuing with restart."
@@ -332,8 +345,8 @@ main() {
     *) fail "Invalid --mode ${MODE}. Use auto, service, screen, or process." ;;
   esac
 
-  pull_changes
   load_env
+  pull_changes
 
   local systemd_api_active="0"
   local systemd_ui_active="0"

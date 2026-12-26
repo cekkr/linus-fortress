@@ -1290,11 +1290,18 @@ Body:
   "auto_stash": true
 }
 ```
-- Runs `git pull --ff-only` in the Fortress repo.
+- Runs `git pull --ff-only` in the Fortress repo, or applies the update policy below when one is configured.
 - When `auto_stash=true` (default), local tracked/untracked changes are stashed before pull and restored after the update check.
 - If new commits are pulled, applies pending schema migrations (when enabled) and schedules `restart.sh --no-pull` to reload API/UI.
 - Returns commit-before/after metadata and whether reload scheduling occurred.
 - If `auto_stash=false` and the working tree has local tracked changes, the endpoint returns `409` and skips pull/reload.
+
+**Update policy.** Set these in `/etc/fortress/fortress.env` on the API host and restart Fortress. API callers can't change them. `./restart.sh` applies the same policy when it pulls.
+- `FORTRESS_UPDATE_BRANCH=main` pins updates to that branch on the checkout's remote. Fortress refuses to update a checkout that is on another branch or a detached commit.
+- `FORTRESS_UPDATE_SIGNERS_FILE=/etc/fortress/update-signers` requires a trusted SSH signature on the newest commit before any files change. That signature also covers the commits before it. The file uses the OpenSSH `allowed_signers` format, for example `release@example.com namespaces="git" ssh-ed25519 AAAA…`. Keep it outside the checkout, owned by root or the service user, and writable only by its owner.
+- Sign releases with `git -c gpg.format=ssh -c user.signingKey=~/.ssh/release_key commit -S`. OpenPGP and X.509 signatures are not accepted. To revoke a signer, remove its line. The checks need Git 2.34 and OpenSSH 8.2 or later.
+- A refused update returns `409`, restores auto-stashed changes, and leaves the installed commit running. The response and audit entry include the policy, and successful signed updates name the signer and key fingerprint.
+- Local edits restored from the auto-stash are not covered by the signature.
 
 ### Command Register & Auditing
 - The owner-only SQLite register records HTTP outcomes, including rejected credentials, denied permissions and invalid requests. Request records use the route template, actor, method and status code. Operation records carry the action and target. Commands run through Fortress's shared subprocess wrapper record the executable and exit status. The wrapper omits argument values, command output and SSH script contents.

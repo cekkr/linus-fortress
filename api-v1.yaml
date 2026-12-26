@@ -2472,8 +2472,38 @@ paths:
             application/json:
               schema:
                 type: object
+                properties:
+                  message:
+                    type: string
+                  updated:
+                    type: boolean
+                  before_commit:
+                    type: string
+                  after_commit:
+                    type: string
+                  policy:
+                    type: object
+                    description: Update policy configured on the API host.
+                    properties:
+                      branch:
+                        type: string
+                        nullable: true
+                      signature_required:
+                        type: boolean
+                  verified:
+                    type: object
+                    nullable: true
+                    description: Set when a signature was required and a new commit was installed.
+                    properties:
+                      commit:
+                        type: string
+                      signer:
+                        type: string
+                      key_fingerprint:
+                        type: string
+                additionalProperties: true
         "409":
-          description: Local tracked changes prevent fast-forward pull when auto_stash is disabled
+          description: Local tracked changes with auto_stash disabled, or the configured update policy refused the update
           content:
             application/json:
               schema:

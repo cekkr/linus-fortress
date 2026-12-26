@@ -239,9 +239,9 @@ Done:
 - Register the saved firewall DDoS policy as a v1 object store. Test plan, backup, apply, and rollback, preserve unknown fields, and block rollback if the policy changed after migration. Verify the migration and its permission checks with a temporary policy file on AlmaLinux 10.2 under QEMU.
 - Show the ten latest System Upgrade preflight and execution outcomes in Lizard UI Settings and the CLI. Use the SQLite audit register, include request IDs, and limit access to unrestricted credentials with `upgrade_history_read`.
 - On AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing, verify DNF preflight, migration execution and lock failure, matching SQLite request IDs in the CLI and desktop and phone Chromium, and scoped access denial. The UI lab uses an empty LXD inventory fixture.
+- Pin the update branch and require an SSH signature on the fetched commit when the operator sets a policy. Apply the same policy in update-reload and `restart.sh`, and keep the settings when `run-server.sh --configure` rewrites the environment file.
 Next:
 - Extend schema and migration test coverage to new JSON stores, including the UI admin store if adopted server-side.
-- Add optional branch/channel pinning and signed-update verification for update-reload workflows.
 
 Design: migration engine (schema registry + patch tracking)
 - Registry: keep `schemas/*.json` with `schema_version`, `schema_hash`, defaults, and `aliases` for renamed fields.

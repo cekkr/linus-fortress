@@ -132,6 +132,7 @@ from fortress.site_operations import (
     summarize_operation,
 )
 from fortress.system import command_audit, run_command
+from fortress.updates import UpdatePolicy, UpdateRefused, pull_update
 from fortress.routing import (
     build_nginx_proxy_config,
     ensure_nginx_site,
@@ -229,6 +230,7 @@ HOST_PORT = int(os.environ.get("FORTRESS_HOST_PORT", "8443"))
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 RESTART_SCRIPT_PATH = os.path.join(BASE_DIR, "restart.sh")
 UPDATE_RELOAD_LOG_PATH = os.environ.get("FORTRESS_UPDATE_RELOAD_LOG", os.path.join(BASE_DIR, ".update-reload.log"))
+UPDATE_POLICY = UpdatePolicy.from_env()
 BACKUP_DIR = "/var/lib/fortress/backups"
 RESTORE_MAX_BYTES = max(0, int(os.environ.get("FORTRESS_RESTORE_MAX_BYTES", "0") or "0"))
 NGINX_CONFIG_DIR = "/etc/nginx/sites-available"
@@ -892,7 +894,7 @@ def _run_system_update_reload(payload: SystemUpdateReloadRequest, background_tas
 
     try:
         before_commit = _git_head_commit(repo_path)
-        pull_result = _run_local_checked(["git", "pull", "--ff-only"], cwd=repo_path)
+        pull_result = pull_update(repo_path, UPDATE_POLICY)
         after_commit = _git_head_commit(repo_path)
         updated = before_commit != after_commit
 
@@ -946,10 +948,12 @@ def _run_system_update_reload(payload: SystemUpdateReloadRequest, background_tas
         "before_commit": before_commit,
         "after_commit": after_commit,
         "git": {
-            "command": ["git", "pull", "--ff-only"],
-            "stdout": (pull_result.stdout or "").strip(),
-            "stderr": (pull_result.stderr or "").strip(),
+            "command": ["git", "fetch"] if UPDATE_POLICY.enforced else ["git", "pull", "--ff-only"],
+            "stdout": pull_result["stdout"],
+            "stderr": pull_result["stderr"],
         },
+        "policy": pull_result["policy"],
+        "verified": pull_result["verified"],
         "migrations": migrations_result,
         "reload": reload_result,
         "stash": stash_result,
@@ -2164,6 +2168,13 @@ def system_update_reload(
     authorize("system_update_reload", "migration_admin", x_api_key, x_user_token)
     try:
         response = _run_system_update_reload(payload, background_tasks)
+    except UpdateRefused as exc:
+        audit_api(
+            "system_update_reload",
+            details={"error": str(exc), "policy": UPDATE_POLICY.describe(), "restart_mode": payload.restart_mode},
+            status="error",
+        )
+        raise HTTPException(status_code=409, detail=f"Update refused: {exc}") from None
     except HTTPException as exc:
         audit_api(
             "system_update_reload",
@@ -2197,6 +2208,8 @@ def system_update_reload(
             "auto_stash": bool(payload.auto_stash),
             "stash_used": bool(response.get("stash", {}).get("used")),
             "stash_restore_conflict": bool(response.get("stash", {}).get("restore_conflict")),
+            "policy": UPDATE_POLICY.describe(),
+            "verified": response.get("verified"),
         },
     )
     return response
