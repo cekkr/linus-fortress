@@ -8,6 +8,7 @@ usage() {
 Usage: bash scripts/host-recovery.sh backup [additional absolute paths ...]
        bash scripts/host-recovery.sh snapshots
        bash scripts/host-recovery.sh verify
+       bash scripts/host-recovery.sh retain DURATION [--apply]
        bash scripts/host-recovery.sh restore SNAPSHOT_ID TRUSTED_STAGING_PARENT
        bash scripts/host-recovery.sh restore-ssh SNAPSHOT_ID LOCAL_STAGING_PARENT SSH_HOST REMOTE_STAGING_PARENT
        bash scripts/host-recovery.sh stage-ssh LOCAL_DIRECTORY SSH_HOST REMOTE_STAGING_PARENT
@@ -118,6 +119,19 @@ case "${action}" in
     [[ "$#" == 0 ]] || usage
     trap record_result EXIT
     restic check --read-data
+    ;;
+  retain)
+    # Run from an operator machine. The Fortress host should not hold credentials that can delete snapshots.
+    [[ "$#" == 1 || ( "$#" == 2 && "$2" == --apply ) ]] || usage
+    [[ "$1" =~ ^([0-9]+[ymdh])+$ && "$1" =~ [1-9] ]] || usage
+    trap record_result EXIT
+    # A compromised host could add snapshots that push good ones out of count-based policies.
+    if [[ "${2:-}" == --apply ]]; then
+      restic forget --tag "${tag}" --keep-within "$1" --prune
+    else
+      restic forget --tag "${tag}" --keep-within "$1" --dry-run
+      printf 'Dry run. Review the list, then add --apply to delete the other snapshots.\n'
+    fi
     ;;
   restore)
     [[ "$#" == 2 ]] || usage

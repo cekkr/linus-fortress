@@ -2203,7 +2203,8 @@ function buildAppHomeModel(node) {
     const host = snapshot && snapshot.host ? snapshot.host : {};
     const alerts = snapshot && snapshot.alerts ? snapshot.alerts : {};
     const hostAlerts = (Array.isArray(alerts.host) ? alerts.host.length : 0)
-      + Number(snapshot?.scheduled_tls_renewal?.status === "error");
+      + Number(snapshot?.scheduled_tls_renewal?.status === "error")
+      + Number(hostBackupNeedsAttention(snapshot?.scheduled_host_backup));
     const containerAlerts = alerts.containers && typeof alerts.containers === "object" ? alerts.containers : {};
     const containerAnomalies = snapshot?.anomalies?.containers || {};
     const containerAlertCount = Object.values(containerAlerts).reduce(
@@ -2558,6 +2559,7 @@ function renderAppHome(node) {
       ${model.notice ? `<div class="event-item${model.notice.error ? " error" : ""}" role="${model.notice.error ? "alert" : "status"}" ${isBackupNode(node) ? "data-backup-notice" : ""}>${escapeHtml(model.notice.message)}</div>` : ""}
       ${node?.id === "routing" ? renderScheduledRoutingRefresh() : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledTlsRenewal(state.monitoring?.scheduled_tls_renewal) : ""}
+      ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledHostBackup(state.monitoring?.scheduled_host_backup) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderMonitoringSignals(state.monitoring) : ""}
       ${node?.id === "settings" ? renderUpgradeHistory() : ""}
       ${node?.id === "settings" ? renderImagePresetSettings() : ""}
@@ -3722,6 +3724,48 @@ function renderPackagesPreview(node) {
   `;
 }
 
+function hostBackupNeedsAttention(run) {
+  return Boolean(run) && (run.status === "error" || run.overdue === true);
+}
+
+function renderScheduledHostBackup(run, announce = true) {
+  // Hosts that never set up scheduled backups and have no age limit see nothing.
+  if (!run || (!run.overdue && ["never_run", "unavailable"].includes(run.status))) return "";
+  const reasons = {
+    incomplete: "Some files could not be read",
+    repository_missing: "Repository not found",
+    repository_locked: "Repository is locked",
+    wrong_password: "Repository password rejected",
+    not_started: "Backup could not start",
+  };
+  const attention = hostBackupNeedsAttention(run);
+  const messages = {
+    success: "Latest backup succeeded",
+    error: "Latest backup failed",
+    never_run: "No backups recorded",
+    unavailable: "Audit register unavailable",
+  };
+  const failedCopy = Array.isArray(run.failed_steps) && run.failed_steps.includes("register_copy");
+  const details = [
+    run.overdue ? `No successful backup within ${run.max_age_hours} hours` : "",
+    run.status === "error" ? reasons[run.reason] || "" : "",
+    failedCopy ? "Audit register was not copied" : "",
+  ].filter(Boolean);
+  return `
+    <section class="event-item scheduled-host-backup${attention ? " error" : ""}" aria-label="Host backup" ${attention && announce ? 'role="alert"' : ""}>
+      <strong>Host backup</strong>
+      <div class="card-meta">
+        <span class="pill ${attention ? "danger" : "running"}">${escapeHtml(messages[run.status] || "Unknown status")}</span>
+        ${run.timestamp ? `<time datetime="${escapeHtml(run.timestamp)}">${escapeHtml(run.timestamp)}</time>` : ""}
+      </div>
+      ${details.length ? `<div>${escapeHtml(details.join(" · "))}</div>` : ""}
+      ${attention && run.last_success_at ? `<div class="muted">Last success ${escapeHtml(run.last_success_at)}</div>` : ""}
+      ${run.snapshot_id ? `<div class="muted">Snapshot ${escapeHtml(run.snapshot_id)}</div>` : ""}
+      ${run.run_id ? `<div class="muted">Run ID ${escapeHtml(run.run_id)}</div>` : ""}
+    </section>
+  `;
+}
+
 function renderScheduledTlsRenewal(run, announce = true) {
   if (!run) return "";
   const messages = {
@@ -3800,7 +3844,8 @@ function renderMonitoringPreview(node) {
   }
   const host = snapshot.host || {};
   const alerts = snapshot.alerts || {};
-  const hostAlerts = (alerts.host || []).length + Number(snapshot.scheduled_tls_renewal?.status === "error");
+  const hostAlerts = (alerts.host || []).length + Number(snapshot.scheduled_tls_renewal?.status === "error")
+    + Number(hostBackupNeedsAttention(snapshot.scheduled_host_backup));
   const containerAlerts = alerts.containers || {};
   const chartBar = (value, label, max = 100) => {
     const width = Math.max(0, Math.min(100, Math.round((Number(value) || 0) / max * 100)));
@@ -3830,6 +3875,7 @@ function renderMonitoringPreview(node) {
       <span class="pill">${Object.keys(containerAlerts).length} container alerts tracked</span>
     </div>
     ${renderScheduledTlsRenewal(snapshot.scheduled_tls_renewal, false)}
+    ${renderScheduledHostBackup(snapshot.scheduled_host_backup, false)}
     ${chartBar(host.cpu_percent, "CPU")}
     ${chartBar(host.memory_percent, "RAM")}
     ${chartBar(host.disk_percent, "Disk")}

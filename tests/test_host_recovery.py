@@ -51,6 +51,20 @@ class HostRecoveryTests(unittest.TestCase):
         self.assertEqual(args[-1], "/srv/shared files")
         self.assertIn("exit_code=3", (self.root / "journal").read_text())
 
+    def test_retention_is_age_based_and_previews_by_default(self):
+        for arguments in ([], ["0d"], ["30"], ["30d; id"], ["30d", "--force"], ["30d", "--apply", "extra"]):
+            self.assertEqual(self.invoke("retain", *arguments).returncode, 2, arguments)
+        self.assertFalse((self.root / "args").exists())
+
+        preview = self.invoke("retain", "1y6m")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("Dry run", preview.stdout)
+        base = ["forget", "--tag", "fortress-host-v1", "--keep-within", "1y6m"]
+        self.assertEqual(self.recorded_args(), [*base, "--dry-run"])
+        self.assertEqual(self.invoke("retain", "1y6m", "--apply").returncode, 0)
+        self.assertEqual(self.recorded_args(), [*base, "--prune"])
+        self.assertIn("action=retain exit_code=0", (self.root / "journal").read_text())
+
     def test_restore_requires_explicit_snapshot_and_stages_with_verification(self):
         invalid = self.invoke("restore", "latest", str(self.root))
         self.assertEqual(invalid.returncode, 2)

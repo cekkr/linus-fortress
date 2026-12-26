@@ -141,6 +141,25 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
             self.assertNotIn("scheduled_tls_renewal", client.get(url, headers={"X-User-Token": "scoped-view"}).json())
             self.assertEqual(client.get(url, headers={"X-User-Token": "no-view"}).status_code, 403)
 
+    def test_host_backup_report_is_host_only_and_turns_overdue(self) -> None:
+        from fastapi.testclient import TestClient
+
+        self._write_users({
+            "host-view": {"username": "operator", "permissions": ["read_status"], "allowed_containers": []},
+            "scoped-view": {"username": "viewer", "permissions": ["read_status"], "allowed_containers": ["alpha"]},
+        })
+        url = "/monitoring/resources"
+        with TestClient(self.module.app) as client, \
+                mock.patch.object(self.module, "gather_resource_snapshot", return_value={}), \
+                mock.patch.object(self.module, "record_resource_snapshot", side_effect=lambda snapshot, *a, **k: snapshot.copy()):
+            def report():
+                return client.get(url, headers={"X-User-Token": "host-view"}).json()["scheduled_host_backup"]
+
+            self.assertEqual((report()["status"], report()["overdue"]), ("never_run", False))
+            with mock.patch.object(self.module, "HOST_BACKUP_MAX_AGE_HOURS", 26):
+                self.assertEqual((report()["status"], report()["overdue"]), ("never_run", True))
+            self.assertNotIn("scheduled_host_backup", client.get(url, headers={"X-User-Token": "scoped-view"}).json())
+
     def test_monitoring_scope_filters_current_history_and_signals(self) -> None:
         from fastapi.testclient import TestClient
 

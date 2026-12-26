@@ -333,6 +333,7 @@ All endpoints require either `X-API-Key` or `X-User-Token`. Typed tokens (`api-k
 - With `FORTRESS_ALERT_WEBHOOK_SECRET` set, `X-Fortress-Signature` is `sha256=` followed by the HMAC-SHA256 of `X-Fortress-Timestamp`, a period, and the raw body. Receivers should compare it in constant time, reject old timestamps, and ignore a repeated `X-Fortress-Delivery`.
 - The endpoint must use HTTPS, or HTTP on `127.0.0.1` or `[::1]`. Fortress sends after the recipe request finishes, tries up to three times for connection errors, `429`, and `5xx`, and does not follow redirects. Restarting the API drops a delivery in progress. Look up `alert_webhook` in the audit register by the recipe request ID to see the outcome. The register omits the URL and secret.
 - With unrestricted container scope, `scheduled_tls_renewal` reports the latest completed Fortress timer run. Its status is `never_run`, `unavailable`, `success`, or `error`. Recorded results include `timestamp`, `run_id`, and `failed_steps`. Lizard UI Monitoring flags a failed run until the next successful run. See [Scheduled TLS renewal](#scheduled-tls-renewal).
+- `scheduled_host_backup` has the same access rule and reports `status`, `last_success_at`, `overdue`, and `max_age_hours`. Recorded runs add `timestamp`, `run_id`, `failed_steps`, and when known `reason` and `snapshot_id`. See [Scheduled host backup](#scheduled-host-backup).
 
 #### `POST /routing/add` (permission `manage_routing`, container scoped)
 Body:
@@ -1327,6 +1328,41 @@ Run recovery commands from a trusted operator shell. Install [restic](https://re
 4. Rebuild the host from trusted OS and Fortress versions, then review the recovered state before installing it. Preserve ownership and permissions, restore SELinux labels where applicable, and check nginx and firewall configuration before enabling services. After a compromise, use a known-good snapshot and rotate restored credentials and signing keys before reopening network access. Keep old backup passwords in offline custody for historical archives.
 5. Restore LXD profiles, networks, storage pools and volumes before importing instances. Verify encrypted exports locally with `fortress-cli backup verify`. Import a test copy into isolated networking, check application data and health, then restore production routing. VM disks require their matching hypervisor configuration and an isolated boot test. Keep OS images or other bare-metal recovery media separately.
 
+#### Scheduled host backup
+
+Opt-in systemd units run `host-recovery.sh backup` every day and record the outcome in the audit register. Use a root-owned installation. Give the host a repository credential that can add snapshots but cannot delete them, for example a [rest-server](https://github.com/restic/rest-server/) running in append-only mode. Initialize the repository from the operator computer first.
+
+Create `/etc/fortress/recovery.env` as root with mode `0600`. The backup service reads it and the API does not:
+
+```ini
+RESTIC_REPOSITORY=rest:https://backup.example.com/fortress/
+RESTIC_PASSWORD_FILE=/etc/fortress/restic-password
+FORTRESS_HOST_BACKUP_PATHS=/srv/lxd-exports:/srv/other-state
+```
+
+`FORTRESS_HOST_BACKUP_PATHS` is optional and takes absolute paths separated by colons. If your installation lives outside `/opt/linus-fortress`, adjust `WorkingDirectory` and `ExecStart` in the service. Then install and test the units:
+
+```bash
+sudo install -m 0644 scripts/systemd/fortress-host-backup.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start fortress-host-backup.service
+sudo journalctl -u fortress-host-backup.service
+sudo systemctl enable --now fortress-host-backup.timer
+```
+
+- The API keeps running during a scheduled backup. The job first writes a consistent copy of the audit register to `/var/lib/fortress/host-backup/command_log.db`. Use that copy when you restore, because the live database file in the same snapshot may have been captured during a write.
+- The job does not export LXD instances or stop virtual machines and databases. Schedule those exports separately and include their directory. Do not rely on the disk image of a virtual machine that was running during the backup.
+- Set `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS` in the API environment (for example `26`) to raise an alert in Monitoring when the last successful backup is older than that. The API measures the age, so a disabled timer also triggers it. The default `0` turns the age check off. A failed run is flagged in either case.
+- If the API uses a custom `FORTRESS_COMMAND_LOG_DB`, set the same value in the service's `[Service]` drop-in.
+
+Expire old snapshots from the operator computer, with a credential that is allowed to delete:
+
+```bash
+bash scripts/host-recovery.sh retain 90d
+```
+
+This lists what would be removed. Check the snapshots and look for unexpected or future timestamps, then repeat the command with `--apply`. The duration counts back from the newest snapshot of each host and path set, so old snapshots stay when backups stop. Fortress offers only this age-based policy because a compromised host could add snapshots that push good ones out of a policy based on counts.
+
 Collect persistent OS, SSH, application and LXD logs from the host and guests and forward them to a separately administered collector for incident investigation. The Fortress register covers work through the control plane. OS login activity, processes started independently inside guests and commands typed into interactive terminals need their own telemetry.
 
 #### Client-side recovery over SSH
@@ -1380,6 +1416,7 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 - `FORTRESS_ROUTING_REFRESH_NETWORKS` configures the opt-in routing refresh service with a comma-separated list of eligible LXD CIDRs. Set it in the service drop-in.
 - `FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK` enables recipe health alerts in Monitoring. Set a positive run count such as `3`, or use the default `0` to disable them.
 - `FORTRESS_ALERT_WEBHOOK_URL` and `FORTRESS_ALERT_WEBHOOK_SECRET` configure [signed delivery](#get-monitoringresources-permission-read_status) of those alerts.
+- `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS` raises a Monitoring alert when the last successful [scheduled host backup](#scheduled-host-backup) is older than this many hours. The default `0` disables the check.
 - `FORTRESS_UPDATE_BRANCH` and `FORTRESS_UPDATE_SIGNERS_FILE` set the [update policy](#post-systemupdate-reload-permission-migration_admin) for update-reload and `restart.sh`.
 - `FORTRESS_RESTORE_MAX_BYTES` checks `POST /restore` uploads in bytes (default `0` = unlimited). V2 decryption reads bounded chunks while legacy Fernet decryption reads the whole archive into memory.
 - `FORTRESS_VM_ROOT` (default `/var/lib/fortress/vms`) is the directory that must contain every VM `vm_dir`/`disk_path`; it is read per request.

@@ -1,11 +1,17 @@
 import json
 import os
+import re
 import sqlite3
 import threading
 import logging
 from contextlib import closing
 from pathlib import Path
 from typing import Optional, Dict, Any, List
+
+
+HOST_BACKUP_REASONS = (
+    "incomplete", "repository_missing", "repository_locked", "wrong_password", "not_started", "failed",
+)
 
 
 class CommandLogger:
@@ -73,6 +79,12 @@ class CommandLogger:
                     """
                     CREATE INDEX IF NOT EXISTS command_log_routing_refresh ON command_log (id DESC)
                     WHERE category = 'internal' AND action = 'routing_refresh_scheduled'
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS command_log_host_backup ON command_log (id DESC)
+                    WHERE category = 'internal' AND action = 'host_backup_scheduled'
                     """
                 )
         except (OSError, sqlite3.Error) as exc:
@@ -144,6 +156,50 @@ class CommandLogger:
                 if isinstance(steps, list) and step in steps
             ],
         }
+
+    def scheduled_host_backup(self, max_age_hours: float = 0) -> Dict[str, Any]:
+        """Report the latest scheduled host backup and whether the last good one is too old.
+
+        The age is measured here so that a disabled timer or a dead job still becomes overdue.
+        """
+        query = """
+            SELECT strftime('%Y-%m-%dT%H:%M:%SZ', timestamp), status, details, request_id,
+                   strftime('%s', 'now') - strftime('%s', timestamp)
+            FROM command_log
+            WHERE category = 'internal' AND action = 'host_backup_scheduled' {}
+            ORDER BY id DESC LIMIT 1
+        """
+        try:
+            uri = Path(self.db_path).absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                latest = conn.execute(query.format("")).fetchone()
+                good = conn.execute(query.format("AND status = 'success'")).fetchone()
+        except sqlite3.Error as exc:
+            logging.error("Unable to read scheduled host backups: %s", exc)
+            return {"status": "unavailable", "overdue": max_age_hours > 0, "max_age_hours": max_age_hours}
+        report: Dict[str, Any] = {
+            "status": latest[1] if latest else "never_run",
+            "last_success_at": good[0] if good else None,
+            "overdue": max_age_hours > 0 and (good is None or good[4] > max_age_hours * 3600),
+            "max_age_hours": max_age_hours,
+        }
+        if latest:
+            try:
+                metadata = json.loads(latest[2] or "{}")
+            except ValueError:
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            steps = metadata.get("failed_steps")
+            report.update(
+                timestamp=latest[0], run_id=latest[3],
+                failed_steps=[step for step in ("register_copy", "restic") if isinstance(steps, list) and step in steps],
+            )
+            if metadata.get("reason") in HOST_BACKUP_REASONS:
+                report["reason"] = metadata["reason"]
+            if re.fullmatch(r"[0-9a-f]{8,64}", str(metadata.get("snapshot_id"))):
+                report["snapshot_id"] = metadata["snapshot_id"]
+        return report
 
     def scheduled_routing_refresh(self) -> Dict[str, Any]:
         """Project only the aggregate outcome of the latest periodic routing check."""

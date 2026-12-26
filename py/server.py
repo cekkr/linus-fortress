@@ -259,6 +259,7 @@ FIREWALL_DDOS_POLICY_PATH = os.path.join(FIREWALL_STATE_DIR, "ddos_policy.json")
 POPULAR_IMAGES_DB = "/var/lib/fortress/container_images.json"
 RECIPE_HEALTH_HISTORY_MAX = max(1, int(os.environ.get("FORTRESS_RECIPE_HEALTH_HISTORY_MAX", "500")))
 RECIPE_HEALTH_ALERT_FAILURE_STREAK = max(0, int(os.environ.get("FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK", "0") or "0"))
+HOST_BACKUP_MAX_AGE_HOURS = max(0, int(os.environ.get("FORTRESS_HOST_BACKUP_MAX_AGE_HOURS", "0") or "0"))
 RECIPE_BUNDLE_SIGNING_KEY = os.environ.get("FORTRESS_RECIPE_BUNDLE_SIGNING_KEY")
 RECIPE_BUNDLE_SIGNING_KEYS = _parse_signing_key_list(os.environ.get("FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS"))
 
@@ -1103,6 +1104,7 @@ def monitoring_resources(
         snapshot = scope_resource_snapshot(snapshot, set(allowed))
     else:
         snapshot["scheduled_tls_renewal"] = command_logger.scheduled_tls_renewal()
+        snapshot["scheduled_host_backup"] = command_logger.scheduled_host_backup(HOST_BACKUP_MAX_AGE_HOURS)
     permissions = auth_context["permissions"]
     if RECIPE_HEALTH_ALERT_FAILURE_STREAK and ("recipes_apply" in permissions or "*" in permissions):
         snapshot["recipe_health_alerts"] = recipe_health_failure_alerts(

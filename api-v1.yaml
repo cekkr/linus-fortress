@@ -3618,6 +3618,40 @@ components:
               items:
                 type: string
                 enum: [certbot, nginx_config, nginx_reload]
+        scheduled_host_backup:
+          type: object
+          required: [status, overdue, max_age_hours]
+          description: Latest scheduled host backup. Present only for credentials with unrestricted container scope.
+          properties:
+            status:
+              type: string
+              enum: [never_run, unavailable, success, error]
+            overdue:
+              type: boolean
+              description: True when an age limit is set and no backup succeeded within it.
+            max_age_hours:
+              type: integer
+              description: Value of FORTRESS_HOST_BACKUP_MAX_AGE_HOURS. Zero disables the age check.
+            last_success_at:
+              type: string
+              format: date-time
+              nullable: true
+            timestamp:
+              type: string
+              format: date-time
+            run_id:
+              type: string
+              description: Correlation ID in the systemd journal and SQLite register.
+            failed_steps:
+              type: array
+              items:
+                type: string
+                enum: [register_copy, restic]
+            reason:
+              type: string
+              enum: [incomplete, repository_missing, repository_locked, wrong_password, not_started, failed]
+            snapshot_id:
+              type: string
         recipe_health_alerts:
           type: array
           description: Active failure streaks among retained health-check runs for in-scope containers.

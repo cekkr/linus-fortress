@@ -1,0 +1,20 @@
+[Unit]
+Description=Back up Fortress host state to the off-host restic repository
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/linus-fortress/py
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=RESTIC_CACHE_DIR=/var/cache/fortress-restic
+EnvironmentFile=/etc/fortress/recovery.env
+ExecStart=/opt/linus-fortress/.venv/bin/python -m fortress.backup_schedule
+CacheDirectory=fortress-restic
+CacheDirectoryMode=0700
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+PrivateTmp=true
+UMask=0077

@@ -671,13 +671,31 @@ test("visual regression for all top-level app homes and per-item actions", async
         status: "success", timestamp: "2026-02-10T12:00:00Z",
         run_id: "scheduled-run-2", failed_steps: [],
       };
+      const backup = '#app-grid [aria-label="Host backup"]';
+      assert.equal(await page.$(backup), null);
+      monitoringState.scheduled_host_backup = {
+        status: "error", overdue: true, max_age_hours: 26, failed_steps: ["restic"], reason: "repository_locked",
+        timestamp: "2026-02-10T03:00:00Z", last_success_at: "2026-02-08T03:00:00Z", run_id: runId,
+      };
       await page.locator(refresh).click();
       await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes("Latest run succeeded"), {}, report);
       assert.equal(await page.$(`${report}[role="alert"]`), null);
+      const overdue = await page.$eval(`${backup}[role="alert"]`, (el) => el.textContent);
+      assert.match(overdue, /Latest backup failed[\s\S]*No successful backup within 26 hours · Repository is locked/);
+      assert.match(overdue, /Last success 2026-02-08T03:00:00Z/);
+      assert.ok(await page.$eval(backup, (el) => el.scrollWidth <= el.clientWidth + 1), "Backup report fits at phone width");
+      monitoringState.scheduled_host_backup = {
+        status: "success", overdue: false, max_age_hours: 26, failed_steps: [], snapshot_id: "4f3c2b1a",
+        timestamp: "2026-02-10T13:00:00Z", last_success_at: "2026-02-10T13:00:00Z", run_id: runId,
+      };
+      await page.locator(refresh).click();
+      await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes("Snapshot 4f3c2b1a"), {}, backup);
+      assert.equal(await page.$(`${backup}[role="alert"]`), null);
       await page.locator("#logout").click();
       await page.waitForFunction(() => document.querySelector("#logout")?.hidden);
       assert.equal(await page.$('[aria-label="Alerts and anomalies"]'), null);
       assert.equal(await page.$(report), null);
+      assert.equal(await page.$(backup), null);
     });
   } finally {
     if (browser) {
