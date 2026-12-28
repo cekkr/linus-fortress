@@ -512,8 +512,9 @@ If file replacement, a post-deploy command, database import, or a requested rest
 
 #### `PUT /sites/{site_id}` / `DELETE /sites/{site_id}` (permission `sites_manage`)
 - Updates or removes a website definition.
-- Setting `name` renames the site. Its `id` and existing backups move to the new name, and later requests use the new name in the path. Backup IDs keep the old name as a prefix. If the update fails, the backups return to the old name. Send the same rename again if the API was killed during one.
-- For a site renamed by a version that left its backups behind, rename it back to the old name and then to the new one. Check first that no other site used the old name.
+- Setting `name` renames the site. Its `id`, existing backups, and PHP settings files in the container move to the new name, and later requests use the new name in the path. Backup IDs keep the old name as a prefix. If the update fails, the backups and settings files are restored. Send the same rename again if the API was killed during one.
+- Renaming a site with recorded PHP settings returns `409` if its PHP directory cannot be found, for example because the container is stopped.
+- For a site renamed by a version that left its backups or PHP settings files behind, rename it back to the old name and then to the new one. Check first that no other site used the old name.
 - Updating `runtime.php_ini_overrides` rewrites the site ini override file and restarts PHP-FPM.
 - Updating `runtime.fpm_pool` applies validated pool tuning (`pm`, `pm.max_children`, spare server controls, timeout directives, extra overrides) and restarts PHP-FPM.
 

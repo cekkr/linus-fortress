@@ -945,6 +945,8 @@ paths:
       description: >-
         A replacement document root must be an absolute directory below / without a final symlink.
         A new name also becomes the site ID, and existing backups move to it with their backup IDs unchanged.
+        PHP settings files in the container are renamed too. Returns 409 if the site has PHP settings and
+        its PHP directory cannot be found.
       parameters:
         - in: path
           name: site_id

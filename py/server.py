@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Literal, Union, Any, Tuple
+from typing import Optional, List, Dict, Literal, Set, Union, Any, Tuple
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Query, Response, UploadFile
@@ -3879,6 +3879,14 @@ def _resolve_php_ini_dir(container_name: str, php_version: Optional[str]) -> Opt
             return path
     return None
 
+def _php_ini_file_name(site_id: str) -> str:
+    return f"99-fortress-{site_id}.ini"
+
+
+def _php_fpm_pool_file_name(site_id: str) -> str:
+    return f"zz-fortress-{site_id}.conf"
+
+
 def _apply_php_ini_overrides(container_name: str, site_id: str, runtime: Dict[str, Any]) -> Dict[str, Any]:
     overrides = runtime.get("php_ini_overrides") or {}
     if overrides is None:
@@ -3891,7 +3899,7 @@ def _apply_php_ini_overrides(container_name: str, site_id: str, runtime: Dict[st
         if overrides:
             raise HTTPException(status_code=400, detail="Unable to locate PHP ini directory inside container")
         return {"path": None, "applied": False, "removed": False}
-    ini_path = os.path.join(ini_dir, f"99-fortress-{site_id}.ini")
+    ini_path = os.path.join(ini_dir, _php_ini_file_name(site_id))
     if not overrides:
         exec_in_container(container_name, ["sh", "-c", f"rm -f {shlex.quote(ini_path)}"])
         return {"path": ini_path, "applied": False, "removed": True}
@@ -4028,7 +4036,7 @@ def _apply_php_fpm_pool_tuning(container_name: str, site_id: str, runtime: Dict[
             raise HTTPException(status_code=400, detail="Unable to locate PHP-FPM pool directory inside container")
         return {"path": None, "pool": pool_name, "applied": False, "removed": False}
 
-    pool_path = os.path.join(pool_dir, f"zz-fortress-{site_id}.conf")
+    pool_path = os.path.join(pool_dir, _php_fpm_pool_file_name(site_id))
     if not directives:
         exec_in_container(container_name, ["sh", "-c", f"rm -f {shlex.quote(pool_path)}"])
         return {"path": pool_path, "pool": pool_name, "applied": False, "removed": True}
@@ -4056,6 +4064,91 @@ def _apply_php_fpm_pool_tuning(container_name: str, site_id: str, runtime: Dict[
         "removed": False,
         "directives": sorted(directives.keys()),
     }
+
+# Every step before the copy is an atomic rename, so the originals are always complete.
+# PHP does not load the saved names because of their suffix. A saved original without
+# an old file belongs to a rename that was cut short.
+_MOVE_SITE_PHP_FILE = r"""
+old=$1 new=$2 saved=$3 replaced=$4
+[ ! -e "$new" ] || mv -f -- "$new" "$replaced"
+[ ! -e "$old" ] || mv -f -- "$old" "$saved"
+if [ -e "$saved" ]; then
+    cp -p -- "$saved" "$new"
+    echo moved
+elif [ -e "$replaced" ]; then
+    cp -p -- "$replaced" "$new"
+fi
+"""
+_RESTORE_SITE_PHP_FILE = r"""
+old=$1 new=$2 saved=$3 replaced=$4 finished=$5
+if [ -e "$replaced" ]; then
+    mv -f -- "$replaced" "$new"
+elif [ -e "$saved" ] || [ "$finished" = yes ]; then
+    rm -f -- "$new"
+fi
+[ ! -e "$saved" ] || mv -f -- "$saved" "$old"
+"""
+
+
+@contextmanager
+def _renamed_site_php_file(container_name: str, site_id: str, old_path: str, new_path: str):
+    """Move one PHP settings file, and put back both original files if the site update fails."""
+    paths = [
+        old_path, new_path,
+        f"{old_path}.to-{os.path.basename(new_path)}.saved", f"{new_path}.from-{os.path.basename(old_path)}.saved",
+    ]
+    finished = "no"
+    try:
+        moved = exec_in_container(container_name, ["sh", "-ec", _MOVE_SITE_PHP_FILE, "fortress-site-rename", *paths])
+        finished = "yes"
+        yield moved == "moved"
+    except BaseException:
+        try:
+            exec_in_container(
+                container_name, ["sh", "-ec", _RESTORE_SITE_PHP_FILE, "fortress-site-rename", *paths, finished],
+            )
+        except (HTTPException, OSError):
+            audit_internal(
+                "site_php_file_restore_failed", target=site_id,
+                details={"path": old_path, "saved_path": paths[2]}, status="error",
+            )
+        raise
+    try:
+        exec_in_container(container_name, ["rm", "-f", "--", *paths[2:]])
+    except (HTTPException, OSError):
+        logging.warning("Could not remove saved PHP settings files in container %s", container_name)
+
+
+def _site_php_files_to_rename(
+    container_name: str, site_id: str, new_id: str, previous: Dict[str, Any], current: Dict[str, Any], changed: Set[str],
+) -> List[Tuple[str, str]]:
+    """Files the site has now, and files this update is about to write under the new name."""
+    pool = previous.get("fpm_pool")
+    kinds = (
+        ("php_ini_overrides", previous.get("php_ini_overrides"), _resolve_php_ini_dir, _php_ini_file_name),
+        ("fpm_pool", pool and _normalize_fpm_pool_tuning(pool)["directives"], _resolve_php_fpm_pool_dir, _php_fpm_pool_file_name),
+    )
+    files: List[Tuple[str, str]] = []
+    for key, recorded, resolve_dir, file_name in kinds:
+        directories: List[str] = []
+        if recorded or key in changed:
+            directory = resolve_dir(container_name, previous.get("php_version"))
+            if directory:
+                directories.append(directory)
+            elif recorded:
+                raise HTTPException(
+                    409, "Could not find the site's PHP settings directory. Start the container, or clear the PHP settings before renaming",
+                )
+        if key in changed and current.get("php_version") != previous.get("php_version"):
+            directory = resolve_dir(container_name, current.get("php_version"))
+            if directory and directory not in directories:
+                directories.append(directory)
+        files.extend(
+            (os.path.join(directory, file_name(site_id)), os.path.join(directory, file_name(new_id)))
+            for directory in directories
+        )
+    return files
+
 
 def _read_nginx_config(domain: str) -> Optional[str]:
     config_path = os.path.join(NGINX_CONFIG_DIR, domain)
@@ -4549,6 +4642,7 @@ def update_site(site_id: str, payload: SiteUpdateRequest, x_api_key: Optional[st
     auth_context = authorize("sites_update", "sites_manage", x_api_key, x_user_token)
     with _site_mutation("sites_update", auth_context, site_id, write_store=True, new_id=payload.name) as (sites, record), ExitStack() as undo:
         previous_domain = record.get("primary_domain")
+        previous_runtime = record.get("runtime") or {}
         record = update_site_record(site_id, payload, sites)
         changes_routing = bool(payload.primary_domain or payload.domains or payload.routing or payload.tls)
         if changes_routing and _uses_dns_challenge(record.get("tls") or {}):
@@ -4562,6 +4656,23 @@ def update_site(site_id: str, payload: SiteUpdateRequest, x_api_key: Optional[st
             audit_details.update(renamed_from=site_id, backups_moved=moved)
         runtime_changes: Dict[str, Any] = {}
         restart_targets: set[str] = set()
+        if record["name"] != site_id:
+            container_name = record["container_name"]
+
+            @undo.push
+            def restart_with_restored_settings(exc_type, *_):
+                # Runs after the files are back. PHP-FPM may have loaded the new settings.
+                if exc_type and restart_targets:
+                    _restart_site_services(container_name, previous_runtime, sorted(restart_targets))
+
+            php_files = _site_php_files_to_rename(
+                container_name, site_id, record["name"], previous_runtime, record.get("runtime") or {},
+                set(payload.runtime.dict(exclude_unset=True)) if payload.runtime else set(),
+            )
+            audit_details["php_files_moved"] = [
+                new_path for old_path, new_path in php_files
+                if undo.enter_context(_renamed_site_php_file(container_name, site_id, old_path, new_path))
+            ]
         if payload.docroot is not None:
             record["docroot"] = _validate_site_docroot(record["docroot"])
             runtime = record.get("runtime") or {}

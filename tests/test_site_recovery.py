@@ -398,6 +398,141 @@ class SiteRecoveryTests(unittest.TestCase):
         self.assert_status(409, self.rename)
         self.assertEqual(self.backup_owners(), {"one": "app"})
 
+    def php_site(self, **runtime):
+        """Record PHP settings for the site and write its files the way an update does."""
+        self.php = self.root / "php files"
+        for version in ("8.2", "8.3"):
+            (self.php / version / "ini").mkdir(parents=True)
+            (self.php / version / "pool").mkdir()
+        for name, kind in (("_resolve_php_ini_dir", "ini"), ("_resolve_php_fpm_pool_dir", "pool")):
+            patch = mock.patch.object(
+                self.server, name, side_effect=lambda container, version, kind=kind: str(self.php / (version or "8.2") / kind),
+            )
+            patch.start()
+            self.addCleanup(patch.stop)
+        runtime = runtime or {"php_ini_overrides": {"memory_limit": "256M"}, "fpm_pool": {"name": "www", "max_children": 9}}
+        runtime = {"php_version": "8.2", **runtime}
+        sites = json.loads(Path(self.server.SITES_DB).read_text())
+        sites["app"]["runtime"] = runtime
+        Path(self.server.SITES_DB).write_text(json.dumps(sites))
+        if runtime.get("php_ini_overrides"):
+            self.server._apply_php_ini_overrides("alpha", "app", runtime)
+        if runtime.get("fpm_pool"):
+            self.server._apply_php_fpm_pool_tuning("alpha", "app", runtime)
+        self.exec_mock.reset_mock()
+
+    def php_files(self):
+        return {str(file.relative_to(self.php)): file.read_text() for file in self.php.rglob("*") if file.is_file()}
+
+    def test_rename_moves_php_settings_files(self):
+        self.php_site()
+        ini = self.php / "8.2/ini/99-fortress-app.ini"
+        ini.chmod(0o640)
+        before = self.php_files()
+        self.assertEqual(len(before), 2)
+        self.rename()
+        self.assertEqual(self.php_files(), {
+            "8.2/ini/99-fortress-blog.ini": before["8.2/ini/99-fortress-app.ini"],
+            "8.2/pool/zz-fortress-blog.conf": before["8.2/pool/zz-fortress-app.conf"],
+        })
+        self.assertEqual((self.php / "8.2/ini/99-fortress-blog.ini").stat().st_mode & 0o777, 0o640)
+        with sqlite3.connect(self.server.COMMAND_LOG_DB) as db:
+            details = json.loads(db.execute(
+                "SELECT details FROM command_log WHERE action = 'sites_update' AND target = 'blog' AND status = 'success'",
+            ).fetchone()[0])
+        self.assertEqual(len(details["php_files_moved"]), 2)
+
+    def test_rename_without_php_settings_runs_no_guest_commands(self):
+        self.rename()
+        self.exec_mock.assert_not_called()
+
+    def test_rename_with_new_php_settings_leaves_one_file(self):
+        self.php_site()
+        self.rename(runtime={"php_ini_overrides": {"memory_limit": "512M"}, "fpm_pool": None})
+        files = self.php_files()
+        self.assertEqual(list(files), ["8.2/ini/99-fortress-blog.ini"])
+        self.assertIn("memory_limit = 512M", files["8.2/ini/99-fortress-blog.ini"])
+
+    def test_failed_rename_restores_php_settings_files(self):
+        self.php_site()
+        # Left by a deleted site that once had the new name.
+        (self.php / "8.2/ini/99-fortress-blog.ini").write_text("leftover")
+        before, store = self.php_files(), Path(self.server.SITES_DB).read_text()
+        new_settings = {"runtime": {"php_version": "8.3", "php_ini_overrides": {"memory_limit": "1M"}, "fpm_pool": {"max_children": 1}}}
+
+        def fail_pool_move(container, command, **kwargs):
+            if command[2:3] == [self.server._MOVE_SITE_PHP_FILE] and command[4].endswith(".conf"):
+                raise HTTPException(500, "guest failed")
+            return self.exec_container(container, command, **kwargs)
+
+        def lose_pool_reply(container, command, **kwargs):
+            result = self.exec_container(container, command, **kwargs)
+            if command[2:3] == [self.server._MOVE_SITE_PHP_FILE] and command[4].endswith(".conf"):
+                raise HTTPException(500, "connection lost")
+            return result
+
+        for step, changes, target, effect in (
+            ("second move", {}, "exec_in_container", fail_pool_move),
+            ("lost reply", {}, "exec_in_container", lose_pool_reply),
+            ("site store", {}, "save_sites", OSError("disk full")),
+            ("site store after new settings", new_settings, "save_sites", OSError("disk full")),
+        ):
+            with self.subTest(step=step), mock.patch.object(self.server, target, side_effect=effect) as failed:
+                with self.assertRaises((HTTPException, OSError)):
+                    self.rename(**changes)
+                failed.assert_called()
+            self.assertEqual(self.php_files(), before)
+            self.assertEqual(Path(self.server.SITES_DB).read_text(), store)
+
+    def test_failed_rename_restarts_php_with_the_restored_settings(self):
+        self.php_site()
+        before, seen = self.php_files(), []
+        with mock.patch.object(self.server, "save_sites", side_effect=OSError("disk full")), mock.patch.object(
+            self.server, "_restart_site_services", side_effect=lambda *args: seen.append(self.php_files()) or {},
+        ), self.assertRaises(OSError):
+            self.rename(runtime={"php_ini_overrides": {"memory_limit": "1M"}})
+        self.assertEqual(len(seen), 2)
+        self.assertIn("8.2/ini/99-fortress-blog.ini", seen[0])
+        self.assertEqual(seen[1], before)
+
+    def test_failed_rename_removes_settings_it_added(self):
+        self.php_site(php_ini_overrides={})
+        with mock.patch.object(self.server, "save_sites", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.rename(runtime={"php_ini_overrides": {"memory_limit": "1M"}})
+        self.assertEqual(self.php_files(), {})
+
+    def test_repeated_rename_finishes_an_interrupted_php_file_move(self):
+        self.php_site()
+        before = self.php_files()
+        ini = self.php / "8.2/ini"
+        # Killed before the copy to the new name finished.
+        (ini / "99-fortress-app.ini").rename(ini / "99-fortress-app.ini.to-99-fortress-blog.ini.saved")
+        (ini / "99-fortress-blog.ini").write_text("partial")
+        self.rename()
+        self.assertEqual(self.php_files(), {
+            "8.2/ini/99-fortress-blog.ini": before["8.2/ini/99-fortress-app.ini"],
+            "8.2/pool/zz-fortress-blog.conf": before["8.2/pool/zz-fortress-app.conf"],
+        })
+
+    def test_renaming_back_and_forth_collects_files_left_by_older_versions(self):
+        self.php_site()
+        before = self.php_files()
+        sites = json.loads(Path(self.server.SITES_DB).read_text())
+        Path(self.server.SITES_DB).write_text(json.dumps({"blog": {**sites["app"], "name": "blog", "id": "app"}}))
+        user = {"x_api_key": None, "x_user_token": "scoped"}
+        self.server.update_site("blog", self.server.SiteUpdateRequest(name="app"), **user)
+        self.assertEqual(self.php_files(), before)
+        self.rename()
+        self.assertEqual(sorted(self.php_files()), ["8.2/ini/99-fortress-blog.ini", "8.2/pool/zz-fortress-blog.conf"])
+
+    def test_rename_stops_when_the_php_directory_is_unavailable(self):
+        self.php_site()
+        self.write_backup_owner("one", site_id="app", container_name="alpha")
+        before = self.php_files()
+        with mock.patch.object(self.server, "_resolve_php_ini_dir", return_value=None):
+            self.assert_status(409, self.rename)
+        self.assertEqual((self.php_files(), self.backup_owners()), (before, {"one": "app"}))
+
     def test_plan_rejects_an_empty_backup_without_guest_commands(self):
         payload = self.database_backup()
         archive = Path(self.server.SITE_BACKUP_DIR) / f"{payload.backup_id}.tar.gz"
