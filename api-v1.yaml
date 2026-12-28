@@ -942,7 +942,9 @@ paths:
     put:
       summary: Update a website
       tags: [Sites]
-      description: A replacement document root must be an absolute directory below / without a final symlink.
+      description: >-
+        A replacement document root must be an absolute directory below / without a final symlink.
+        A new name also becomes the site ID, and existing backups move to it with their backup IDs unchanged.
       parameters:
         - in: path
           name: site_id

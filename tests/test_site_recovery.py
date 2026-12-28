@@ -97,6 +97,12 @@ class SiteRecoveryTests(unittest.TestCase):
             shutil.copyfile(command[-2], target)
         return ""
 
+    def transfer(self, command, input_text=None):
+        if command[:3] == ["lxc", "file", "pull"]:
+            shutil.copyfile(self.guest_path(command[3][len("alpha"):]), command[4])
+            return ""
+        return self.push(command, input_text)
+
     def deploy(self, token="scoped", **changes):
         payload = {"source_type": "archive", "source": "https://example.test/archive", "restart_services": False}
         payload.update(changes)
@@ -289,6 +295,108 @@ class SiteRecoveryTests(unittest.TestCase):
         self.exec_mock.assert_not_called()
         self.push_mock.assert_not_called()
         self.assert_previous_release()
+
+    def rename(self, name="blog", **changes):
+        return self.server.update_site(
+            "app", self.server.SiteUpdateRequest(name=name, **changes), x_api_key=None, x_user_token="scoped",
+        )
+
+    def backup_owners(self):
+        return {
+            file.stem: json.loads(file.read_text())["site_id"]
+            for file in Path(self.server.SITE_BACKUP_DIR).glob("[!.]*.json")
+        }
+
+    def write_backup_owner(self, backup_id, **meta):
+        (Path(self.server.SITE_BACKUP_DIR) / f"{backup_id}.json").write_text(json.dumps({"backup_id": backup_id, **meta}))
+
+    def test_rename_carries_the_id_and_backups_to_a_working_rollback(self):
+        user = {"x_api_key": None, "x_user_token": "scoped"}
+        with mock.patch.object(self.server, "run_command", side_effect=self.transfer):
+            backup_id = self.server.backup_site("app", self.server.SiteBackupRequest(include_database=False), **user)["backup_id"]
+        self.write_backup_owner("other-site", site_id="other", container_name="alpha")
+        self.write_backup_owner("other-container", site_id="app", container_name="beta")
+        self.write_backup_owner("legacy", site_id="app")
+        meta_path = Path(self.server.SITE_BACKUP_DIR) / f"{backup_id}.json"
+        before = json.loads(meta_path.read_text())
+
+        site = self.rename()["site"]
+        self.assertEqual((site["id"], site["name"]), ("blog", "blog"))
+        self.assertEqual(list(json.loads(Path(self.server.SITES_DB).read_text())), ["blog"])
+        self.assertEqual(self.backup_owners(), {
+            backup_id: "blog", "legacy": "blog", "other-site": "other", "other-container": "app",
+        })
+        self.assertEqual(json.loads(meta_path.read_text()), {**before, "site_id": "blog"})
+        self.assertEqual(meta_path.stat().st_mode & 0o777, 0o600)
+        with sqlite3.connect(self.server.COMMAND_LOG_DB) as db:
+            details = json.loads(db.execute(
+                "SELECT details FROM command_log WHERE action = 'sites_update' AND target = 'blog' AND status = 'success'",
+            ).fetchone()[0])
+        self.assertEqual((details["renamed_from"], details["backups_moved"]), ("app", 2))
+
+        with mock.patch.object(self.server, "authorize", return_value={"allowed_containers": ["alpha"]}):
+            listed = self.server.list_site_backups("blog", **user)["backups"]
+        self.assertCountEqual([item["backup_id"] for item in listed], [backup_id, "legacy"])
+        (self.docroot / "index.html").write_text("later release")
+        plan = self.server.plan_site_rollback("blog", backup_id, False, **user)
+        self.server.rollback_site("blog", self.server.SiteRollbackRequest(
+            backup_id=backup_id, plan_revision=plan["revision"], restart_services=False,
+        ), **user)
+        self.assert_previous_release()
+
+        # A new site that takes the old name starts without the renamed site's backups.
+        sites = json.loads(Path(self.server.SITES_DB).read_text())
+        sites["app"] = {**sites["blog"], "id": "app", "name": "app"}
+        Path(self.server.SITES_DB).write_text(json.dumps(sites))
+        self.assert_status(404, self.server.plan_site_rollback, "app", backup_id, False, **user)
+
+    def test_rename_keeps_a_database_backup_usable(self):
+        payload = self.database_backup()
+        self.rename()
+        plan = self.server.plan_site_rollback(
+            "blog", payload.backup_id, False, x_api_key=None, x_user_token="scoped",
+        )
+        self.assertTrue(plan["includes_database"])
+
+    def test_failed_rename_returns_backups_to_the_old_name(self):
+        for name in ("one", "two"):
+            self.write_backup_owner(name, site_id="app", container_name="alpha")
+        save_json, store = self.server.save_json, Path(self.server.SITES_DB).read_text()
+
+        def fail_second(path, payload, **kwargs):
+            if path.endswith("two.json") and payload["site_id"] == "blog":
+                raise OSError("disk full")
+            return save_json(path, payload, **kwargs)
+
+        failures = {
+            "metadata write": mock.patch.object(self.server, "save_json", side_effect=fail_second),
+            "routing": mock.patch.object(self.server, "_apply_site_routing", side_effect=HTTPException(500, "nginx failed")),
+            "site store": mock.patch.object(self.server, "save_sites", side_effect=OSError("disk full")),
+        }
+        for step, failure in failures.items():
+            changes = {"primary_domain": "blog.example.test"} if step == "routing" else {}
+            with self.subTest(step=step), failure as failed:
+                with self.assertRaises((HTTPException, OSError)):
+                    self.rename(**changes)
+                failed.assert_called()
+            self.assertEqual(self.backup_owners(), {"one": "app", "two": "app"})
+            self.assertEqual(Path(self.server.SITES_DB).read_text(), store)
+        self.assert_audit("sites_update", "error")
+
+    def test_repeated_rename_finishes_after_an_interruption(self):
+        # A killed worker can leave some metadata moved while the site keeps its old name.
+        self.write_backup_owner("moved", site_id="blog", container_name="alpha")
+        self.write_backup_owner("remaining", site_id="app", container_name="alpha")
+        self.rename()
+        self.assertEqual(self.backup_owners(), {"moved": "blog", "remaining": "blog"})
+
+    def test_rename_to_an_existing_site_leaves_backups_alone(self):
+        sites = json.loads(Path(self.server.SITES_DB).read_text())
+        sites["blog"] = {"name": "blog", "container_name": "alpha", "docroot": "/srv/blog"}
+        Path(self.server.SITES_DB).write_text(json.dumps(sites))
+        self.write_backup_owner("one", site_id="app", container_name="alpha")
+        self.assert_status(409, self.rename)
+        self.assertEqual(self.backup_owners(), {"one": "app"})
 
     def test_plan_rejects_an_empty_backup_without_guest_commands(self):
         payload = self.database_backup()

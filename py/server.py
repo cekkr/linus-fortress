@@ -3673,6 +3673,39 @@ def _site_backup_paths(backup_id: str) -> Tuple[str, str]:
     )
 
 
+@contextmanager
+def _renamed_site_backups(site_id: str, new_id: str, container_name: str):
+    """Give a site's backups to its new name, and return them if the rename fails.
+
+    Backup IDs keep the old name because archives and their database dumps are named after them.
+    Hold both site locks. Repeating a rename that was cut short picks up the remaining backups.
+    """
+    backups: Dict[str, Dict[str, Any]] = {}
+    for entry in sorted(os.listdir(SITE_BACKUP_DIR)) if os.path.isdir(SITE_BACKUP_DIR) else []:
+        if not entry.endswith(".json"):
+            continue
+        path = os.path.join(SITE_BACKUP_DIR, entry)
+        meta = load_json_dict(path, label="Site backup metadata")
+        if meta.get("site_id") == site_id and meta.get("container_name", container_name) == container_name:
+            backups[path] = meta
+    started: List[str] = []
+    try:
+        for path, meta in backups.items():
+            started.append(path)
+            save_json(path, {**meta, "site_id": new_id})
+        yield len(backups)
+    except BaseException:
+        for path in started:
+            try:
+                save_json(path, backups[path])
+            except OSError:
+                audit_internal(
+                    "site_backup_owner_restore_failed", target=site_id,
+                    details={"metadata": os.path.basename(path), "site_id": new_id}, status="error",
+                )
+        raise
+
+
 def _parse_certificate_expiry(raw_value: str) -> Optional[datetime]:
     text = str(raw_value or "").strip()
     if text.startswith("notAfter="):
@@ -4514,7 +4547,7 @@ def list_site_backups(site_id: str, x_api_key: Optional[str] = Header(default=No
 @app.put("/sites/{site_id}")
 def update_site(site_id: str, payload: SiteUpdateRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
     auth_context = authorize("sites_update", "sites_manage", x_api_key, x_user_token)
-    with _site_mutation("sites_update", auth_context, site_id, write_store=True, new_id=payload.name) as (sites, record):
+    with _site_mutation("sites_update", auth_context, site_id, write_store=True, new_id=payload.name) as (sites, record), ExitStack() as undo:
         previous_domain = record.get("primary_domain")
         record = update_site_record(site_id, payload, sites)
         changes_routing = bool(payload.primary_domain or payload.domains or payload.routing or payload.tls)
@@ -4523,6 +4556,10 @@ def update_site(site_id: str, payload: SiteUpdateRequest, x_api_key: Optional[st
             require_permission(auth_context["permissions"], "tls_dns_issue")
         if payload.database is not None:
             _require_site_database_available(record["container_name"], record.get("database"), site_id)
+        audit_details: Dict[str, Any] = {"fields": sorted(payload.dict(exclude_unset=True).keys())}
+        if record["name"] != site_id:
+            moved = undo.enter_context(_renamed_site_backups(site_id, record["name"], record["container_name"]))
+            audit_details.update(renamed_from=site_id, backups_moved=moved)
         runtime_changes: Dict[str, Any] = {}
         restart_targets: set[str] = set()
         if payload.docroot is not None:
@@ -4548,7 +4585,7 @@ def update_site(site_id: str, payload: SiteUpdateRequest, x_api_key: Optional[st
         if changes_routing:
             _apply_site_routing(record, previous_domain=previous_domain)
         save_sites(SITES_DB, sites)
-        audit_api("sites_update", target=record["name"], details={"fields": sorted(payload.dict(exclude_unset=True).keys())})
+        audit_api("sites_update", target=record["name"], details=audit_details)
         response = {"message": "Site updated", "site": sanitize_site_record(record)}
         if runtime_changes:
             response["runtime"] = runtime_changes

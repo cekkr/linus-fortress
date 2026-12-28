@@ -92,6 +92,16 @@ class SiteRecordTests(unittest.TestCase):
         with self.assertRaises(Exception):
             update_site_record("app", update_payload, sites)
 
+    def test_rename_carries_the_id_and_updates_repair_a_stale_one(self) -> None:
+        sites = {}
+        create_site_record(SiteCreateRequest(
+            name="app", primary_domain="app.example.com", container_name="web01", docroot="/var/www/app",
+        ), sites)
+        record = update_site_record("app", SiteUpdateRequest(name="blog"), sites)
+        self.assertEqual((list(sites), record["id"], record["name"]), (["blog"], "blog", "blog"))
+        record["id"] = "app"
+        self.assertEqual(update_site_record("blog", SiteUpdateRequest(status="active"), sites)["id"], "blog")
+
     def test_sanitize_masks_passwords(self) -> None:
         sites = {}
         payload = SiteCreateRequest(

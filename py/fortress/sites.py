@@ -307,7 +307,9 @@ def update_site_record(site_id: str, payload: SiteUpdateRequest, sites: Dict[str
         merged_tls.update(tls_updates)
         record["tls"] = merged_tls
     record["updated_at"] = utc_now()
-    if site_id != record.get("name"):
+    # The ID is the store key. Records renamed by older versions may hold a stale one.
+    record["id"] = record["name"] = record.get("name") or site_id
+    if site_id != record["name"]:
         sites.pop(site_id, None)
         sites[record["name"]] = record
     return record

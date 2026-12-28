@@ -212,6 +212,7 @@ Acceptance criteria:
 Done:
 - Add Let's Encrypt automation to site TLS workflows.
 - Support php.ini override injection during site updates.
+- Carry the site ID and existing backups over when a site is renamed, and return the backups to the old name if the update fails.
 - Show failed service restarts in the Lizard UI wizard and preserve structured site operation error messages from Fortress.
 - Show per-certificate TLS renewal history in Lizard UI. Record successful and failed named Certbot attempts in the audit register with request IDs and dry-run flags. Enforce container scope when renewing by domain.
 - Validate TLS history on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing. Check a current certificate and a failed dry run with real Certbot, then match the audit request IDs to the Sites preview in desktop and phone Chromium.
