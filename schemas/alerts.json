@@ -1,0 +1,16 @@
+{
+  "store": "alerts",
+  "schema_version": "1",
+  "record_type": "object",
+  "fields": [
+    "active",
+    "pending",
+    "last_check"
+  ],
+  "defaults": {
+    "active": {},
+    "pending": []
+  },
+  "aliases": {},
+  "prune_unknown": false
+}

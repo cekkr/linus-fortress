@@ -173,8 +173,8 @@ Done:
 - Surface recipe health history trend cards in Lizard UI (run totals, pass rate, failure trend sparkline, recent runs).
 - Add opt-in recipe health failure streak alerts in Monitoring. Apply recipe permissions and container scope, and show failures per recipe and container. Verify scoped alert display in Chromium against the AlmaLinux QEMU API.
 - Send optional signed webhooks when a recipe health failure streak starts and when it clears, with bounded retries and audited outcomes.
-Next:
-- Send resource alerts, anomalies, and overdue host backups to the webhook. Keep undelivered alerts across API restarts.
+- Send resource alerts, anomalies, and overdue host backups to the webhook from an opt-in systemd timer with operator-set thresholds. Keep undelivered alerts in a migration-managed queue with stable delivery IDs across API restarts, and show the queue in Monitoring.
+- Validate the alert timer on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing. Queue alerts while the receiver is down and send them after an API restart, keep container alerts open while LXD is unreadable, and match signatures, delivery IDs, and audit request IDs. Use an LXD inventory fixture.
 
 ### Path 10.3: WebUI admin authentication hardening
 Milestones:

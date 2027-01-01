@@ -2560,6 +2560,7 @@ function renderAppHome(node) {
       ${node?.id === "routing" ? renderScheduledRoutingRefresh() : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledTlsRenewal(state.monitoring?.scheduled_tls_renewal) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledHostBackup(state.monitoring?.scheduled_host_backup) : ""}
+      ${node?.id === "monitoring" && !state.monitoringRequest ? renderAlertDelivery(state.monitoring?.alert_webhook) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderMonitoringSignals(state.monitoring) : ""}
       ${node?.id === "settings" ? renderUpgradeHistory() : ""}
       ${node?.id === "settings" ? renderImagePresetSettings() : ""}
@@ -3728,6 +3729,26 @@ function hostBackupNeedsAttention(run) {
   return Boolean(run) && (run.status === "error" || run.overdue === true);
 }
 
+function renderAlertDelivery(report, announce = true) {
+  // Nothing to report until an operator configures the webhook.
+  if (!report?.configured) return "";
+  const check = report.last_check;
+  const steps = { containers: "Container metrics unavailable", audit_register: "Audit register unavailable" };
+  const attention = report.retrying > 0;
+  const details = [
+    report.pending ? `${report.pending} waiting, oldest from ${report.oldest_pending_at}` : "",
+    ...(check?.failed_steps || []).map((step) => steps[step] || ""),
+  ].filter(Boolean);
+  return `
+    <section class="event-item alert-delivery${attention ? " error" : ""}" aria-label="Alert delivery" ${attention && announce ? 'role="alert"' : ""}>
+      <strong>Alert delivery</strong>
+      <div>${attention ? "Webhook is not accepting alerts" : report.pending ? "Sending alerts" : "No alerts waiting"}</div>
+      ${details.length ? `<div class="card-meta">${escapeHtml(details.join(" · "))}</div>` : ""}
+      ${check ? `<div class="card-meta">Resources checked ${escapeHtml(check.at)}</div>` : ""}
+    </section>
+  `;
+}
+
 function renderScheduledHostBackup(run, announce = true) {
   // Hosts that never set up scheduled backups and have no age limit see nothing.
   if (!run || (!run.overdue && ["never_run", "unavailable"].includes(run.status))) return "";
@@ -3876,6 +3897,7 @@ function renderMonitoringPreview(node) {
     </div>
     ${renderScheduledTlsRenewal(snapshot.scheduled_tls_renewal, false)}
     ${renderScheduledHostBackup(snapshot.scheduled_host_backup, false)}
+    ${renderAlertDelivery(snapshot.alert_webhook, false)}
     ${chartBar(host.cpu_percent, "CPU")}
     ${chartBar(host.memory_percent, "RAM")}
     ${chartBar(host.disk_percent, "Disk")}

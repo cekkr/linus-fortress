@@ -1,0 +1,16 @@
+[Unit]
+Description=Check host and container resources and send Fortress alerts
+Wants=network-online.target
+After=network-online.target snap.lxd.daemon.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/linus-fortress/py
+EnvironmentFile=/etc/fortress/fortress.env
+# The check talks to LXD and the webhook only. Keep the API's credentials out of it.
+UnsetEnvironment=FORTRESS_API_KEY API_SECRET_KEY FORTRESS_BACKUP_PASSWORD FORTRESS_UI_API_KEY FORTRESS_UI_USER_TOKEN FORTRESS_RECIPE_BUNDLE_SIGNING_KEY FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStart=/opt/linus-fortress/.venv/bin/python -m fortress.alert_schedule
+TimeoutStartSec=5min
+PrivateTmp=true
+UMask=0077

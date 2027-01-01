@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -127,6 +128,7 @@ class RecipeWebhookRouteTests(unittest.TestCase):
         self.server.API_USERS_DB = str(root / "api_users.json")
         self.server.RECIPES_DB = str(root / "recipes.json")
         self.server.RECIPE_HEALTH_HISTORY_DB = str(root / "history.json")
+        self.server.alert_store.path = str(root / "alerts.json")
         Path(self.server.API_USERS_DB).write_text(json.dumps({
             "operator": {"username": "operator", "permissions": ["recipes_apply"], "allowed_containers": ["alpha"]},
         }))
@@ -176,6 +178,32 @@ class RecipeWebhookRouteTests(unittest.TestCase):
         self.assertEqual([row[2] for row in self.audits()], ["error"])
         self.assertIn('410', self.audits()[0][4])
         self.assertNotIn("url-credential", "\n".join(logs.output))
+
+    def test_an_alert_left_by_an_outage_is_sent_after_the_api_restarts(self):
+        from fastapi.testclient import TestClient
+
+        self.receiver.statuses = [503] * 3
+        with mock.patch("fortress.webhooks.RETRY_DELAYS", (0, 0)), mock.patch("fortress.alerts.RETRY_POLL_SECONDS", 3600):
+            with TestClient(self.server.app) as client, self.assertLogs(level="ERROR"):
+                request_id = [self.apply(client, 1), self.apply(client, 1)][-1]
+            queue = Path(self.server.alert_store.path)
+            self.assertEqual(queue.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("url-credential", queue.read_text())
+            self.assertNotIn("fixture-secret", queue.read_text())
+
+            # A new process starts with the same file and without the old retry thread.
+            restarted = self.server.AlertStore(str(queue), clock=lambda: time.time() + 61)
+            with mock.patch.object(self.server, "alert_store", restarted), TestClient(self.server.app):
+                deadline = time.monotonic() + 10
+                while restarted.summary()["pending"] and time.monotonic() < deadline:
+                    time.sleep(0.02)
+        self.assertEqual(restarted.summary()["pending"], 0)
+        deliveries = [json.loads(body) for _, _, body in self.receiver.requests]
+        self.assertEqual(len(deliveries), 4)
+        self.assertEqual(len({delivery["delivery_id"] for delivery in deliveries}), 1)
+        rows = self.audits()
+        self.assertEqual([row[1:4] for row in rows], [("alpha", "error", request_id), ("alpha", "success", request_id)])
+        self.assertTrue(json.loads(rows[0][4])["queued"])
 
 
 if __name__ == "__main__":

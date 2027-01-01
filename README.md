@@ -329,11 +329,10 @@ All endpoints require either `X-API-Key` or `X-User-Token`. Typed tokens (`api-k
 - Designed for automation: anomalous usage (memory/disk saturation, runaway processes, high host load) surfaces in `alerts`, while rate spikes (CPU/network deltas) appear in `anomalies` for downstream tooling.
 - `include_history=true` returns up to `history_samples` recent samples (default `12`). Consecutive usable samples provide host `cpu.used_percent` and container `cpu.usage_cores`. Lizard UI shows these rates alongside memory, disk usage, and alert details. Scoped tokens see current and historical metrics and signals only for their allowed containers.
 - Set `FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK` to the number of consecutive failed recipe health-check runs that triggers an alert. The default `0` disables alerts. Fortress evaluates each recipe and container independently using retained history. An all-skipped run leaves the streak as it was, and a passing run clears it. The response includes `recipe_health_alerts` for in-scope containers when the token also has `recipes_apply`. Monitoring displays active streaks.
-- To send these alerts to another system, also set `FORTRESS_ALERT_WEBHOOK_URL` on the API host. Fortress posts JSON when a streak reaches the threshold (`recipe_health.failing`) and when a passing run clears it (`recipe_health.recovered`). Later failures in the same streak are not sent again. The body has `delivery_id`, `event`, `container_name`, `recipe_name`, `failed_runs`, `threshold`, `occurred_at`, `run_id`, and `request_id`. It leaves out health-check output.
-- With `FORTRESS_ALERT_WEBHOOK_SECRET` set, `X-Fortress-Signature` is `sha256=` followed by the HMAC-SHA256 of `X-Fortress-Timestamp`, a period, and the raw body. Receivers should compare it in constant time, reject old timestamps, and ignore a repeated `X-Fortress-Delivery`.
-- The endpoint must use HTTPS, or HTTP on `127.0.0.1` or `[::1]`. Fortress sends after the recipe request finishes, tries up to three times for connection errors, `429`, and `5xx`, and does not follow redirects. Restarting the API drops a delivery in progress. Look up `alert_webhook` in the audit register by the recipe request ID to see the outcome. The register omits the URL and secret.
+- To send these alerts to another system, also set `FORTRESS_ALERT_WEBHOOK_URL` on the API host. See [Alert webhook](#alert-webhook).
 - With unrestricted container scope, `scheduled_tls_renewal` reports the latest completed Fortress timer run. Its status is `never_run`, `unavailable`, `success`, or `error`. Recorded results include `timestamp`, `run_id`, and `failed_steps`. Lizard UI Monitoring flags a failed run until the next successful run. See [Scheduled TLS renewal](#scheduled-tls-renewal).
 - `scheduled_host_backup` has the same access rule and reports `status`, `last_success_at`, `overdue`, and `max_age_hours`. Recorded runs add `timestamp`, `run_id`, `failed_steps`, and when known `reason` and `snapshot_id`. See [Scheduled host backup](#scheduled-host-backup).
+- `alert_webhook` has the same access rule and reports `configured`, `pending`, `retrying`, `oldest_pending_at`, and `last_check`. `retrying` counts queued alerts that the endpoint has already failed to accept. `last_check` is the latest run of the alert timer.
 
 #### `POST /routing/add` (permission `manage_routing`, container scoped)
 Body:
@@ -1347,6 +1346,38 @@ Run recovery commands from a trusted operator shell. Install [restic](https://re
 4. Rebuild the host from trusted OS and Fortress versions, then review the recovered state before installing it. Preserve ownership and permissions, restore SELinux labels where applicable, and check nginx and firewall configuration before enabling services. After a compromise, use a known-good snapshot and rotate restored credentials and signing keys before reopening network access. Keep old backup passwords in offline custody for historical archives.
 5. Restore LXD profiles, networks, storage pools and volumes before importing instances. Verify encrypted exports locally with `fortress-cli backup verify`. Import a test copy into isolated networking, check application data and health, then restore production routing. VM disks require their matching hypervisor configuration and an isolated boot test. Keep OS images or other bare-metal recovery media separately.
 
+#### Alert webhook
+
+Set `FORTRESS_ALERT_WEBHOOK_URL`, and preferably `FORTRESS_ALERT_WEBHOOK_SECRET`, in `/etc/fortress/fortress.env` and restart the API. Fortress then posts these events as JSON:
+
+| Event | Sent when |
+| --- | --- |
+| `recipe_health.failing`, `recipe_health.recovered` | A recipe reaches the failure streak set by `FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK`, or a passing run clears it |
+| `resource_alert.firing`, `resource_alert.recovered` | A host or container threshold is exceeded in three consecutive checks, or stays clear for three |
+| `resource_anomaly.detected` | A CPU or network rate spikes above its baseline. The same spike is not reported again until 15 checks pass without it |
+| `host_backup.overdue`, `host_backup.recovered` | The last good host backup is older than `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS`, or a new one succeeds |
+
+Recipe events are sent by the API. The others need the alert timer, which checks the host every minute. Install it after you set the webhook URL:
+
+```bash
+sudo install -m 0644 scripts/systemd/fortress-alert-check.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start fortress-alert-check.service
+sudo journalctl -u fortress-alert-check.service
+sudo systemctl enable --now fortress-alert-check.timer
+```
+
+- If your installation lives outside `/opt/linus-fortress`, adjust `WorkingDirectory` and `ExecStart` in the service.
+- The timer uses the default Monitoring thresholds. Override them in `/etc/fortress/fortress.env` with `FORTRESS_ALERT_HOST_MEMORY_PERCENT`, `FORTRESS_ALERT_HOST_DISK_PERCENT`, `FORTRESS_ALERT_HOST_LOAD_PER_CPU`, `FORTRESS_ALERT_CONTAINER_MEMORY_PERCENT`, `FORTRESS_ALERT_CONTAINER_DISK_PERCENT`, and `FORTRESS_ALERT_CONTAINER_PROCESSES`. Thresholds in a `GET /monitoring/resources` query change only that response and never send an alert.
+- Each check adds a sample to the monitoring history, so the default 120 samples cover two hours.
+- If LXD cannot be read, the check still covers the host, leaves container alerts as they were, and ends with the unit in the failed state. A container that was stopped or deleted counts as recovered.
+- Every event has `delivery_id`, `event`, `occurred_at`, and `request_id`. Timer events use the run ID from the systemd journal as `request_id`. Recipe events add `container_name`, `recipe_name`, `failed_runs`, `threshold`, and `run_id`. Resource events add `scope`, `container_name` for containers, `type`, and `since`. Unless they report a recovery, they also carry `message` and the measured values. Health-check output is left out.
+- With a secret set, `X-Fortress-Signature` is `sha256=` followed by the HMAC-SHA256 of `X-Fortress-Timestamp`, a period, and the raw body. Receivers should compare it in constant time and reject old timestamps.
+- The endpoint must use HTTPS, or HTTP on `127.0.0.1` or `[::1]`. Redirects are not followed.
+- Alerts wait in `/var/lib/fortress/alerts.json` until they are delivered, so they survive an API restart. Connection errors, `429`, and `5xx` are tried three times, then again after one minute and at growing intervals up to an hour. Other responses are final. Alerts are dropped after three days, or when more than 500 are waiting.
+- A delivery can arrive twice if Fortress stops before it saves the result. Receivers should ignore a repeated `X-Fortress-Delivery`.
+- Look up `alert_webhook` in the audit register by the request ID to see each outcome. The register and the queue omit the URL and secret.
+
 #### Scheduled host backup
 
 Opt-in systemd units run `host-recovery.sh backup` every day and record the outcome in the audit register. Use a root-owned installation. Give the host a repository credential that can add snapshots but cannot delete them, for example a [rest-server](https://github.com/restic/rest-server/) running in append-only mode. Initialize the repository from the operator computer first.
@@ -1434,7 +1465,7 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 - `FORTRESS_PUBLIC_IMAGE_INDEX_CACHE_SECONDS` defaults to 300 (range 30–86400). `FORTRESS_PUBLIC_IMAGE_INDEX_TIMEOUT_SECONDS` defaults to 4 (range 1–30). Values outside these ranges are clamped. Restart the API after changing these settings.
 - `FORTRESS_ROUTING_REFRESH_NETWORKS` configures the opt-in routing refresh service with a comma-separated list of eligible LXD CIDRs. Set it in the service drop-in.
 - `FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK` enables recipe health alerts in Monitoring. Set a positive run count such as `3`, or use the default `0` to disable them.
-- `FORTRESS_ALERT_WEBHOOK_URL` and `FORTRESS_ALERT_WEBHOOK_SECRET` configure [signed delivery](#get-monitoringresources-permission-read_status) of those alerts.
+- `FORTRESS_ALERT_WEBHOOK_URL` and `FORTRESS_ALERT_WEBHOOK_SECRET` configure [signed delivery](#alert-webhook) of recipe health, resource, and host backup alerts. `FORTRESS_ALERT_HOST_*` and `FORTRESS_ALERT_CONTAINER_*` set the thresholds of the alert timer.
 - `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS` raises a Monitoring alert when the last successful [scheduled host backup](#scheduled-host-backup) is older than this many hours. The default `0` disables the check.
 - `FORTRESS_UPDATE_BRANCH` and `FORTRESS_UPDATE_SIGNERS_FILE` set the [update policy](#post-systemupdate-reload-permission-migration_admin) for update-reload and `restart.sh`.
 - `FORTRESS_RESTORE_MAX_BYTES` checks `POST /restore` uploads in bytes (default `0` = unlimited). V2 decryption reads bounded chunks while legacy Fernet decryption reads the whole archive into memory.

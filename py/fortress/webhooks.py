@@ -58,11 +58,16 @@ class AlertWebhook:
         finally:
             connection.close()
 
-    def deliver(self, event: Dict[str, Any], *, sleep: Callable[[float], None] = time.sleep) -> Dict[str, Any]:
-        """Send ``event`` and return an outcome that is safe to audit. Never raises for delivery problems."""
-        delivery_id = uuid.uuid4().hex
+    def deliver(
+        self, event: Dict[str, Any], delivery_id: Optional[str] = None, *, sleep: Callable[[float], None] = time.sleep,
+    ) -> Dict[str, Any]:
+        """Send ``event`` and return an outcome that is safe to audit. Never raises for delivery problems.
+
+        ``retryable`` tells the caller that the same event may succeed later.
+        """
+        delivery_id = delivery_id or uuid.uuid4().hex
         body = json.dumps({"delivery_id": delivery_id, **event}, separators=(",", ":")).encode()
-        outcome: Dict[str, Any] = {"delivery_id": delivery_id, "delivered": False, "attempts": 0}
+        outcome: Dict[str, Any] = {"delivery_id": delivery_id, "delivered": False, "retryable": False, "attempts": 0}
         for delay in (0, *RETRY_DELAYS):
             if delay:
                 sleep(delay)
@@ -73,12 +78,15 @@ class AlertWebhook:
                 status = self._post(delivery_id, body)
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 outcome["error_type"] = type(exc).__name__
+                # Certificate errors are both OSError and ValueError. A bad URL is only the latter.
+                outcome["retryable"] = not isinstance(exc, ValueError) or isinstance(exc, OSError)
                 # A bad URL or certificate will not fix itself between attempts.
                 if isinstance(exc, ValueError):
                     break
                 continue
             outcome["status_code"] = status
             outcome["delivered"] = 200 <= status < 300
-            if outcome["delivered"] or not (status == 429 or status >= 500):
+            outcome["retryable"] = status == 429 or status >= 500
+            if not outcome["retryable"]:
                 break
         return outcome

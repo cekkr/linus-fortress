@@ -3656,6 +3656,38 @@ components:
               enum: [incomplete, repository_missing, repository_locked, wrong_password, not_started, failed]
             snapshot_id:
               type: string
+        alert_webhook:
+          type: object
+          required: [configured, pending, retrying, oldest_pending_at, last_check]
+          description: State of the alert webhook queue. Present only for credentials with unrestricted container scope.
+          properties:
+            configured:
+              type: boolean
+            pending:
+              type: integer
+              description: Alerts that have not been delivered yet.
+            retrying:
+              type: integer
+              description: Pending alerts that the endpoint has already failed to accept.
+            oldest_pending_at:
+              type: string
+              format: date-time
+              nullable: true
+            last_check:
+              type: object
+              nullable: true
+              description: Latest run of the alert timer.
+              properties:
+                at:
+                  type: string
+                  format: date-time
+                run_id:
+                  type: string
+                failed_steps:
+                  type: array
+                  items:
+                    type: string
+                    enum: [containers, audit_register]
         recipe_health_alerts:
           type: array
           description: Active failure streaks among retained health-check runs for in-scope containers.

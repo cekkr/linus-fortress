@@ -691,8 +691,24 @@ test("visual regression for all top-level app homes and per-item actions", async
       await page.locator(refresh).click();
       await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes("Snapshot 4f3c2b1a"), {}, backup);
       assert.equal(await page.$(`${backup}[role="alert"]`), null);
+      const delivery = '#app-grid [aria-label="Alert delivery"]';
+      assert.equal(await page.$(delivery), null);
+      monitoringState.alert_webhook = {
+        configured: true, pending: 2, retrying: 1, oldest_pending_at: "2026-02-10T12:58:00Z",
+        last_check: { at: "2026-02-10T13:01:30Z", run_id: runId, failed_steps: ["containers"] },
+      };
+      await page.locator(refresh).click();
+      const stuck = await (await page.waitForSelector(`${delivery}[role="alert"]`)).evaluate((el) => el.textContent);
+      assert.match(stuck, /Webhook is not accepting alerts[\s\S]*2 waiting, oldest from 2026-02-10T12:58:00Z · Container metrics unavailable/);
+      assert.match(stuck, /Resources checked 2026-02-10T13:01:30Z/);
+      assert.ok(await page.$eval(delivery, (el) => el.scrollWidth <= el.clientWidth + 1), "Alert delivery fits at phone width");
+      monitoringState.alert_webhook = { configured: true, pending: 0, retrying: 0, oldest_pending_at: null, last_check: null };
+      await page.locator(refresh).click();
+      await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes("No alerts waiting"), {}, delivery);
+      assert.equal(await page.$(`${delivery}[role="alert"]`), null);
       await page.locator("#logout").click();
       await page.waitForFunction(() => document.querySelector("#logout")?.hidden);
+      assert.equal(await page.$(delivery), null);
       assert.equal(await page.$('[aria-label="Alerts and anomalies"]'), null);
       assert.equal(await page.$(report), null);
       assert.equal(await page.$(backup), null);

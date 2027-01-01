@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import errno
 import os
 import posixpath
@@ -134,6 +135,7 @@ from fortress.site_operations import (
 )
 from fortress.system import command_audit, run_command
 from fortress.updates import UpdatePolicy, UpdateRefused, pull_update
+from fortress.alerts import ALERTS_DB, AlertStore, audit_delivery
 from fortress.webhooks import AlertWebhook
 from fortress.routing import (
     build_nginx_proxy_config,
@@ -290,9 +292,18 @@ RECIPE_BUNDLE_SIGNING_KEY_IDS = parse_recipe_key_ids(
     os.environ.get("FORTRESS_RECIPE_BUNDLE_SIGNING_KEY_IDS"), RECIPE_BUNDLE_SIGNING_KEYS,
 )
 
-app = FastAPI(title="VPS Fortress Manager")
+@contextlib.asynccontextmanager
+async def _lifespan(_: FastAPI):
+    # Alerts that were waiting when the API stopped are still in the queue.
+    if ALERT_WEBHOOK:
+        alert_store.retry_in_background(ALERT_WEBHOOK, audit_delivery(command_logger, "alert_webhook_task"))
+    yield
+
+
+app = FastAPI(title="VPS Fortress Manager", lifespan=_lifespan)
 REQUEST_CONTEXT = ContextVar("REQUEST_CONTEXT", default=None)
 command_logger = CommandLogger(COMMAND_LOG_DB)
+alert_store = AlertStore(ALERTS_DB)
 terminal_manager = TerminalSessionManager()
 MIGRATION_ENGINE = MigrationEngine(
     SCHEMA_DIR,
@@ -308,6 +319,7 @@ MIGRATION_ENGINE = MigrationEngine(
         "container_images": POPULAR_IMAGES_DB,
         "recipe_health_history": RECIPE_HEALTH_HISTORY_DB,
         "firewall_ddos_policy": FIREWALL_DDOS_POLICY_PATH,
+        "alerts": ALERTS_DB,
     },
 )
 
@@ -1109,6 +1121,7 @@ def monitoring_resources(
     else:
         snapshot["scheduled_tls_renewal"] = command_logger.scheduled_tls_renewal()
         snapshot["scheduled_host_backup"] = command_logger.scheduled_host_backup(HOST_BACKUP_MAX_AGE_HOURS)
+        snapshot["alert_webhook"] = {"configured": ALERT_WEBHOOK is not None, **alert_store.summary()}
     permissions = auth_context["permissions"]
     if RECIPE_HEALTH_ALERT_FAILURE_STREAK and ("recipes_apply" in permissions or "*" in permissions):
         snapshot["recipe_health_alerts"] = recipe_health_failure_alerts(
@@ -2869,20 +2882,10 @@ def _append_recipe_health_history_entry(
     return entry, transition
 
 
-def _deliver_recipe_health_alert(event: Dict[str, Any], actor: str, request_id: Optional[str]) -> None:
-    context_token = REQUEST_CONTEXT.set({"actor": actor, "endpoint": "alert_webhook_task", "request_id": request_id})
-    try:
-        outcome = ALERT_WEBHOOK.deliver({**event, "request_id": request_id})
-        delivered = outcome.pop("delivered")
-        audit_internal(
-            "alert_webhook", target=event["container_name"],
-            details={"event": event["event"], "recipe": event["recipe_name"], **outcome},
-            status="success" if delivered else "error",
-        )
-        if not delivered:
-            logging.error("Alert webhook delivery %s failed", outcome["delivery_id"])
-    finally:
-        REQUEST_CONTEXT.reset(context_token)
+def _deliver_alerts() -> None:
+    record = audit_delivery(command_logger, "alert_webhook_task")
+    alert_store.deliver_pending(ALERT_WEBHOOK, record)
+    alert_store.retry_in_background(ALERT_WEBHOOK, record)
 
 
 def _build_recipe_health_trend(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -3351,9 +3354,14 @@ def apply_recipe(
             )
             if alert_event and ALERT_WEBHOOK and background_tasks is not None:
                 ctx = get_request_context()
-                background_tasks.add_task(
-                    _deliver_recipe_health_alert, alert_event, ctx.get("actor", "system"), ctx.get("request_id"),
-                )
+                subject = f"recipe_health:{alert_event['container_name']}:{alert_event['recipe_name']}"
+                try:
+                    alert_store.enqueue(alert_event, subject, ctx.get("actor", "system"), ctx.get("request_id"))
+                except OSError as exc:
+                    # The recipe has already been applied. Do not report it as failed.
+                    logging.error("Could not queue a recipe health alert: %s", exc)
+                else:
+                    background_tasks.add_task(_deliver_alerts)
     audit_api(
         "recipes_apply_complete",
         target=payload.container_name or "host",
