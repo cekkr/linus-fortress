@@ -1,0 +1,23 @@
+{
+  "store": "audit_export",
+  "schema_version": "1",
+  "record_type": "object",
+  "fields": [
+    "register",
+    "exported_id",
+    "exported_digest",
+    "exported_cursor",
+    "exported_at",
+    "confirmed_id",
+    "confirmed_digest",
+    "checkpoint",
+    "delivered_through",
+    "register_changed_at",
+    "checked_at",
+    "run_id",
+    "failed_steps"
+  ],
+  "defaults": {},
+  "aliases": {},
+  "prune_unknown": false
+}

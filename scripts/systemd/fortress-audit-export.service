@@ -1,0 +1,19 @@
+[Unit]
+Description=Copy the Fortress audit register to the journal and check its delivery
+After=systemd-journald.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/linus-fortress/py
+EnvironmentFile=/etc/fortress/fortress.env
+# The export uses only local sockets and files. Keep the API's credentials out of it.
+UnsetEnvironment=FORTRESS_API_KEY API_SECRET_KEY FORTRESS_BACKUP_PASSWORD FORTRESS_UI_API_KEY FORTRESS_UI_USER_TOKEN FORTRESS_RECIPE_BUNDLE_SIGNING_KEY FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS FORTRESS_ALERT_WEBHOOK_URL FORTRESS_ALERT_WEBHOOK_SECRET
+ExecStart=/opt/linus-fortress/.venv/bin/python -m fortress.audit_export
+TimeoutStartSec=10min
+# A first export can be large, and journald must not drop any of it.
+LogRateLimitIntervalSec=0
+NoNewPrivileges=true
+PrivateNetwork=true
+PrivateTmp=true
+ProtectSystem=full
+UMask=0077

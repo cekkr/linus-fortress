@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from fortress.alerts import ALERTS_DB, AlertStore, audit_delivery, resource_signals
 from fortress.audit import CommandLogger
+from fortress.audit_export import AUDIT_EXPORT_DB, audit_export_report
 from fortress.monitoring import (
     DEFAULT_HOST_THRESHOLDS, collect_host_metrics, evaluate_host_alerts, gather_resource_snapshot,
     merge_thresholds, record_resource_snapshot,
@@ -61,7 +62,7 @@ def _collect(host: Dict[str, float], containers: Dict[str, float], history_path:
 
 def run_alert_check(
     store: AlertStore, webhook: AlertWebhook, logger: CommandLogger, *,
-    history_path: str = HISTORY_DB, environ: Mapping[str, str] = os.environ,
+    history_path: str = HISTORY_DB, export_path: str = AUDIT_EXPORT_DB, environ: Mapping[str, str] = os.environ,
 ) -> int:
     run_id = uuid4().hex
     failed: List[str] = []
@@ -82,6 +83,18 @@ def run_alert_check(
     elif backup["overdue"]:
         signals["host_backup:host"] = {
             "scope": "host", "max_age_hours": max_age, "last_success_at": backup["last_success_at"],
+        }
+
+    max_minutes = max(0, int(environ.get("FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES", "0") or "0"))
+    export = audit_export_report(export_path, max_minutes)
+    if export["overdue"]:
+        signals["audit_export:host"] = {
+            "scope": "host", "max_age_minutes": max_minutes, "delivered_through": export["delivered_through"],
+        }
+    if export["register_changed_at"]:
+        # Each change has its own key, so a second one is reported too.
+        signals[f"audit_register:host:{export['register_changed_at']}"] = {
+            "scope": "host", "changed_at": export["register_changed_at"],
         }
 
     queued = store.observe(signals, actor="systemd", run_id=run_id, unknown=unknown, failed_steps=failed)

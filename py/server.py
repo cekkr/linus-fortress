@@ -44,6 +44,7 @@ from fortress.auth import (
     verify_token,
 )
 from fortress.audit import CommandLogger
+from fortress.audit_export import AUDIT_EXPORT_DB, audit_export_report
 from fortress.backups import (
     DEFAULT_BACKUP_PASSWORD,
     InvalidBackup,
@@ -265,6 +266,7 @@ POPULAR_IMAGES_DB = "/var/lib/fortress/container_images.json"
 RECIPE_HEALTH_HISTORY_MAX = max(1, int(os.environ.get("FORTRESS_RECIPE_HEALTH_HISTORY_MAX", "500")))
 RECIPE_HEALTH_ALERT_FAILURE_STREAK = max(0, int(os.environ.get("FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK", "0") or "0"))
 HOST_BACKUP_MAX_AGE_HOURS = max(0, int(os.environ.get("FORTRESS_HOST_BACKUP_MAX_AGE_HOURS", "0") or "0"))
+AUDIT_EXPORT_MAX_AGE_MINUTES = max(0, int(os.environ.get("FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES", "0") or "0"))
 RECIPE_BUNDLE_SIGNING_KEY = os.environ.get("FORTRESS_RECIPE_BUNDLE_SIGNING_KEY")
 RECIPE_BUNDLE_SIGNING_KEYS = _parse_signing_key_list(os.environ.get("FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS"))
 
@@ -320,6 +322,7 @@ MIGRATION_ENGINE = MigrationEngine(
         "recipe_health_history": RECIPE_HEALTH_HISTORY_DB,
         "firewall_ddos_policy": FIREWALL_DDOS_POLICY_PATH,
         "alerts": ALERTS_DB,
+        "audit_export": AUDIT_EXPORT_DB,
     },
 )
 
@@ -1121,6 +1124,7 @@ def monitoring_resources(
     else:
         snapshot["scheduled_tls_renewal"] = command_logger.scheduled_tls_renewal()
         snapshot["scheduled_host_backup"] = command_logger.scheduled_host_backup(HOST_BACKUP_MAX_AGE_HOURS)
+        snapshot["audit_export"] = audit_export_report(AUDIT_EXPORT_DB, AUDIT_EXPORT_MAX_AGE_MINUTES)
         snapshot["alert_webhook"] = {"configured": ALERT_WEBHOOK is not None, **alert_store.summary()}
     permissions = auth_context["permissions"]
     if RECIPE_HEALTH_ALERT_FAILURE_STREAK and ("recipes_apply" in permissions or "*" in permissions):

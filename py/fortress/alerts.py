@@ -35,10 +35,12 @@ RULES = {
     "resource_alert": Rule("resource_alert.firing", "resource_alert.recovered", 3, 3),
     "resource_anomaly": Rule("resource_anomaly.detected", None, 1, 15),
     "host_backup": Rule("host_backup.overdue", "host_backup.recovered", 1, 1),
+    "audit_export": Rule("audit_export.overdue", "audit_export.recovered", 1, 1),
+    "audit_register": Rule("audit_register.changed", None, 1, 1),
 }
 
 # A recovery names the alert it clears. The last bad reading and its message no longer apply.
-RECOVERY_FIELDS = ("scope", "container_name", "type", "threshold", "max_age_hours")
+RECOVERY_FIELDS = ("scope", "container_name", "type", "threshold", "max_age_hours", "max_age_minutes")
 
 Record = Callable[[Dict[str, Any], Dict[str, Any], str], None]
 

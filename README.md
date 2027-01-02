@@ -332,6 +332,7 @@ All endpoints require either `X-API-Key` or `X-User-Token`. Typed tokens (`api-k
 - To send these alerts to another system, also set `FORTRESS_ALERT_WEBHOOK_URL` on the API host. See [Alert webhook](#alert-webhook).
 - With unrestricted container scope, `scheduled_tls_renewal` reports the latest completed Fortress timer run. Its status is `never_run`, `unavailable`, `success`, or `error`. Recorded results include `timestamp`, `run_id`, and `failed_steps`. Lizard UI Monitoring flags a failed run until the next successful run. See [Scheduled TLS renewal](#scheduled-tls-renewal).
 - `scheduled_host_backup` has the same access rule and reports `status`, `last_success_at`, `overdue`, and `max_age_hours`. Recorded runs add `timestamp`, `run_id`, `failed_steps`, and when known `reason` and `snapshot_id`. See [Scheduled host backup](#scheduled-host-backup).
+- `audit_export` has the same access rule and reports `status`, `checked_at`, `delivered_through`, `unconfirmed`, `overdue`, `max_age_minutes`, `register_changed_at`, `failed_steps`, and `run_id`. The collector has every event recorded before `delivered_through`. See [Audit log delivery](#audit-log-delivery).
 - `alert_webhook` has the same access rule and reports `configured`, `pending`, `retrying`, `oldest_pending_at`, and `last_check`. `retrying` counts queued alerts that the endpoint has already failed to accept. `last_check` is the latest run of the alert timer.
 
 #### `POST /routing/add` (permission `manage_routing`, container scoped)
@@ -1337,6 +1338,111 @@ sqlite3 -header -column /var/lib/fortress/command_log.db \
   "SELECT timestamp,category,action,target,status,details FROM command_log WHERE request_id = 'PASTE_REQUEST_ID' ORDER BY id;"
 ```
 
+### Audit log delivery
+
+Anyone who gains root on the Fortress host can edit the audit register. To keep a copy they cannot change, send it to a separate collector with its own administrators and its own retention.
+
+An opt-in timer copies new register events to the systemd journal every minute. `systemd-journal-upload` then sends the whole journal, which also holds the operating system's own audit, `sudo` and SSH events, to the collector over mutual TLS. Guests can send their journals the same way. Fortress compares the position the collector accepted with its last exported event, so it knows what has really left the host. Events from the last minute or two may not have left yet.
+
+The journal can contain sensitive output from any service on the host. Give the collector at least the same protection as the host.
+
+**Certificates.** Use a private CA that exists only for log delivery, and keep its key off both machines. Issue one server certificate for the collector and one client certificate per source. The client's subject must be exactly `CN=<source>`, with lowercase letters, digits and hyphens. The source name selects the directory the collector writes to, so a source cannot write under another name.
+
+**1. Collector** (a separate machine, with nginx and the `systemd-journal-remote` package). Place `server.crt`, `server.key` and `ca.crt` in `/etc/fortress/collector`, owned by root with mode `0600`. Set `server_name` in the nginx file, and on Debian or Ubuntu change `SocketUser` to `www-data`:
+
+```bash
+sudo install -m 0644 scripts/collector/fortress-collector@.{socket,service} /etc/systemd/system/
+```
+
+```bash
+sudo install -m 0644 scripts/collector/nginx-fortress-collector.conf /etc/nginx/conf.d/fortress-collector.conf
+```
+
+With SELinux, let nginx use the port that the sources are allowed to connect to:
+
+```bash
+sudo semanage port -m -t http_port_t -p tcp 19532
+```
+
+Set the retention in `/etc/systemd/journal-remote.conf.d/fortress.conf`. It is a size per source, and the oldest files are deleted first. Without it, systemd keeps at most 4 GB or 10% of the disk. Size it for the period you must keep, and back up `/var/log/journal/remote` if you need longer:
+
+```ini
+[Remote]
+MaxUse=20G
+```
+
+Enable one socket per source, reload nginx, and open TCP port 19532 to the sources only. To revoke a source, run `systemctl disable --now` on its socket and stop its service:
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now fortress-collector@fortress-host.socket && sudo nginx -t && sudo systemctl reload nginx
+```
+
+Check that the collector refuses a client without a certificate. This must print `400`:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' --cacert ca.crt -X POST https://collector.example.com:19532/upload
+```
+
+Do not expose `systemd-journal-remote` directly. Without GnuTLS, as on AlmaLinux 10, it accepts any client even when a CA is configured.
+
+**2. Fortress host, and each guest that should send its journal.** Install the `systemd-journal-remote` package. Create a group that may read the client key, and place `client.crt`, `client.key` and `ca.crt` in the new directory with mode `0640` and that group:
+
+```bash
+sudo groupadd -rf fortress-journal && sudo install -d -m 0750 -g fortress-journal /etc/fortress/journal-upload
+```
+
+```bash
+sudo install -D -m 0644 scripts/systemd/journald-fortress.conf /etc/systemd/journald.conf.d/fortress.conf
+```
+
+```bash
+sudo install -D -m 0644 scripts/systemd/journal-upload-fortress.conf /etc/systemd/system/systemd-journal-upload.service.d/fortress.conf
+```
+
+Write `/etc/systemd/journal-upload.conf.d/fortress.conf`:
+
+```ini
+[Upload]
+URL=https://collector.example.com:19532
+ServerKeyFile=/etc/fortress/journal-upload/client.key
+ServerCertificateFile=/etc/fortress/journal-upload/client.crt
+TrustedCertificateFile=/etc/fortress/journal-upload/ca.crt
+```
+
+AlmaLinux keeps the journal in memory by default, and the uploader cannot read a journal directory with the wrong permissions. Create it first, then restart journald. On the host, also send kernel audit events to the journal. Containers have no kernel audit of their own, so skip the audit socket there:
+
+```bash
+sudo mkdir -p /var/log/journal && sudo systemd-tmpfiles --create --prefix /var/log/journal && sudo systemctl restart systemd-journald && sudo journalctl --flush
+```
+
+```bash
+sudo systemctl enable systemd-journald-audit.socket && sudo systemctl stop systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service; sudo systemctl start systemd-journald-audit.socket systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now systemd-journal-upload.service
+```
+
+**3. Fortress host only.** Set `FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES=15` in `/etc/fortress/fortress.env`, restart the API, and enable the export:
+
+```bash
+sudo install -m 0644 scripts/systemd/fortress-audit-export.{service,timer} /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now fortress-audit-export.timer
+```
+
+Read the events on the collector. `--all` keeps long fields:
+
+```bash
+sudo journalctl -D /var/log/journal/remote/fortress-host -t fortress-audit --all -o json --output-fields=FORTRESS_EVENT
+```
+
+- Each entry has the full register row in `FORTRESS_EVENT`, and `FORTRESS_ACTION`, `FORTRESS_STATUS`, `FORTRESS_ACTOR`, `FORTRESS_REQUEST_ID` and `FORTRESS_EVENT_ID` for filtering. The first run exports the whole existing register.
+- After a failure an event can arrive twice. `FORTRESS_REGISTER` and `FORTRESS_EVENT_ID` together identify it. A gap in the IDs of one register means events were deleted before they were exported.
+- While the collector is unreachable, events wait in the journal and the register. If journald removes them first, Fortress exports them again. Other journal entries have no second copy, so size `SystemMaxUse` for the longest outage you want to cover.
+- Monitoring shows the delivery state and raises an alert when the collector has not confirmed events within the limit. The [alert webhook](#alert-webhook) sends `audit_export.overdue` and `audit_export.recovered`.
+- If the last exported event is gone or different on the next run, or events are missing before export, Fortress reports `register_changed_at`, sends `audit_register.changed`, and exports the register again under a new register ID. Changes to older events are not noticed on the host. Compare with the collector's copy.
+- Details of events over 1 MiB are replaced by their length and SHA-256 hash.
+- These steps were tested on AlmaLinux 10.2. Debian and Ubuntu provide the same packages but were not tested.
+
 ### Host recovery
 
 Run recovery commands from a trusted operator shell. Install [restic](https://restic.readthedocs.io/en/stable/) and initialize a dedicated off-host repository. Configure `RESTIC_REPOSITORY` and a protected password source such as `RESTIC_PASSWORD_FILE`. Keep recovery credentials outside the Fortress host. Use server-side retention or append-only backup credentials so a compromised host account cannot delete the recovery history.
@@ -1357,6 +1463,8 @@ Set `FORTRESS_ALERT_WEBHOOK_URL`, and preferably `FORTRESS_ALERT_WEBHOOK_SECRET`
 | `resource_alert.firing`, `resource_alert.recovered` | A host or container threshold is exceeded in three consecutive checks, or stays clear for three |
 | `resource_anomaly.detected` | A CPU or network rate spikes above its baseline. The same spike is not reported again until 15 checks pass without it |
 | `host_backup.overdue`, `host_backup.recovered` | The last good host backup is older than `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS`, or a new one succeeds |
+| `audit_export.overdue`, `audit_export.recovered` | The collector has not confirmed audit events within `FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES`, or it has caught up. See [Audit log delivery](#audit-log-delivery) |
+| `audit_register.changed` | Exported audit events were changed or removed on the host |
 
 Recipe events are sent by the API. The others need the alert timer, which checks the host every minute. Install it after you set the webhook URL:
 
@@ -1468,6 +1576,7 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 - `FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK` enables recipe health alerts in Monitoring. Set a positive run count such as `3`, or use the default `0` to disable them.
 - `FORTRESS_ALERT_WEBHOOK_URL` and `FORTRESS_ALERT_WEBHOOK_SECRET` configure [signed delivery](#alert-webhook) of recipe health, resource, and host backup alerts. `FORTRESS_ALERT_HOST_*` and `FORTRESS_ALERT_CONTAINER_*` set the thresholds of the alert timer.
 - `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS` raises a Monitoring alert when the last successful [scheduled host backup](#scheduled-host-backup) is older than this many hours. The default `0` disables the check.
+- `FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES` raises a Monitoring alert when the log collector has not confirmed [audit events](#audit-log-delivery) within this many minutes. The default `0` disables the check.
 - `FORTRESS_UPDATE_BRANCH` and `FORTRESS_UPDATE_SIGNERS_FILE` set the [update policy](#post-systemupdate-reload-permission-migration_admin) for update-reload and `restart.sh`.
 - `FORTRESS_RESTORE_MAX_BYTES` checks `POST /restore` uploads in bytes (default `0` = unlimited). V2 decryption reads bounded chunks while legacy Fernet decryption reads the whole archive into memory.
 - `FORTRESS_VM_ROOT` (default `/var/lib/fortress/vms`) is the directory that must contain every VM `vm_dir`/`disk_path`; it is read per request.

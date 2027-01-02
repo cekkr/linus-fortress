@@ -3663,6 +3663,45 @@ components:
               enum: [incomplete, repository_missing, repository_locked, wrong_password, not_started, failed]
             snapshot_id:
               type: string
+        audit_export:
+          type: object
+          required: [status, checked_at, delivered_through, unconfirmed, overdue, max_age_minutes, register_changed_at, failed_steps, run_id]
+          description: Delivery of the audit register to an off-host collector. Present only for credentials with unrestricted container scope.
+          properties:
+            status:
+              type: string
+              enum: [never_run, success, error]
+            checked_at:
+              type: string
+              format: date-time
+              nullable: true
+            delivered_through:
+              type: string
+              format: date-time
+              nullable: true
+              description: The collector has confirmed every event recorded before this time.
+            unconfirmed:
+              type: integer
+              description: Exported events that the collector has not confirmed.
+            overdue:
+              type: boolean
+              description: True when an age limit is set and delivered_through is older than it.
+            max_age_minutes:
+              type: integer
+              description: Value of FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES. Zero disables the age check.
+            register_changed_at:
+              type: string
+              format: date-time
+              nullable: true
+              description: When the export last noticed that events were changed or removed on the host.
+            failed_steps:
+              type: array
+              items:
+                type: string
+                enum: [audit_register, journal, journal_storage]
+            run_id:
+              type: string
+              nullable: true
         alert_webhook:
           type: object
           required: [configured, pending, retrying, oldest_pending_at, last_check]

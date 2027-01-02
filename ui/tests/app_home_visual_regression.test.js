@@ -691,6 +691,25 @@ test("visual regression for all top-level app homes and per-item actions", async
       await page.locator(refresh).click();
       await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes("Snapshot 4f3c2b1a"), {}, backup);
       assert.equal(await page.$(`${backup}[role="alert"]`), null);
+      const auditLog = '#app-grid [aria-label="Audit log delivery"]';
+      assert.equal(await page.$(auditLog), null);
+      monitoringState.audit_export = {
+        status: "error", overdue: true, max_age_minutes: 15, unconfirmed: 42, failed_steps: ["journal_storage"],
+        checked_at: "2026-02-10T13:01:10Z", delivered_through: "2026-02-10T12:30:10Z",
+        register_changed_at: "2026-02-10T12:31:10Z", run_id: runId,
+      };
+      await page.locator(refresh).click();
+      const late = await (await page.waitForSelector(`${auditLog}[role="alert"]`)).evaluate((el) => el.textContent);
+      assert.match(late, /not confirmed events for over 15 minutes[\s\S]*The journal is not stored on disk · 42 events not confirmed yet/);
+      assert.match(late, /Delivered through 2026-02-10T12:30:10Z[\s\S]*changed or removed on this host, noticed 2026-02-10T12:31:10Z/);
+      assert.ok(await page.$eval(auditLog, (el) => el.scrollWidth <= el.clientWidth + 1), "Audit delivery fits at phone width");
+      monitoringState.audit_export = {
+        status: "success", overdue: false, max_age_minutes: 15, unconfirmed: 0, failed_steps: [],
+        checked_at: "2026-02-10T13:02:10Z", delivered_through: "2026-02-10T13:02:10Z", register_changed_at: null, run_id: runId,
+      };
+      await page.locator(refresh).click();
+      await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes("Collector is up to date"), {}, auditLog);
+      assert.equal(await page.$(`${auditLog}[role="alert"]`), null);
       const delivery = '#app-grid [aria-label="Alert delivery"]';
       assert.equal(await page.$(delivery), null);
       monitoringState.alert_webhook = {
@@ -712,6 +731,7 @@ test("visual regression for all top-level app homes and per-item actions", async
       assert.equal(await page.$('[aria-label="Alerts and anomalies"]'), null);
       assert.equal(await page.$(report), null);
       assert.equal(await page.$(backup), null);
+      assert.equal(await page.$(auditLog), null);
     });
   } finally {
     if (browser) {

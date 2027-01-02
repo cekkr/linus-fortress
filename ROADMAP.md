@@ -27,7 +27,9 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Add unit tests for container scope enforcement rules.
 - Done: Add unit tests for audit logging behavior (mock LXC subprocess calls).
 - Done: Record request outcomes including authorization failures, with request IDs linking route activity, shared subprocess outcomes and background container backups. Upgrade the existing SQLite register in place.
-- Next: Add off-host audit delivery with independent retention, and collect persistent OS and guest audit events alongside Fortress events.
+- Done: Copy the audit register to the systemd journal from an opt-in timer, send it with the operating system's audit events to a separate collector over mutual TLS, and report what the collector confirmed in Monitoring and through the alert webhook. Notice a truncated or changed register and export it again under a new ID.
+- Done: Validate delivery on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing, including a collector outage, a wiped register, clients without a valid certificate, a booted container with its own certificate, and a flooded source that leaves another source's history intact.
+- Next: Test the collector and uploader setup on Debian and Ubuntu, and with a real LXD guest.
 
 ## Path 4: Integration tests and permission matrix (mid term)
 - Done: Add route-level integration tests for recipes/system-upgrade flows with delegated-token permission matrix coverage.

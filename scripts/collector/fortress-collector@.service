@@ -1,0 +1,32 @@
+[Unit]
+Description=Fortress log collector for %i
+Requires=fortress-collector@%i.socket
+
+[Service]
+# Each source has its own directory, so the limits in journal-remote.conf apply to each source separately.
+ExecStart=/usr/lib/systemd/systemd-journal-remote --listen-http=-3 --split-mode=none --output=/var/log/journal/remote/%i/remote.journal
+User=systemd-journal-remote
+LogsDirectory=journal/remote/%i
+LogsDirectoryMode=0750
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+WatchdogSec=3min
+LimitNOFILE=524288

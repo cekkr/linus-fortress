@@ -2204,7 +2204,8 @@ function buildAppHomeModel(node) {
     const alerts = snapshot && snapshot.alerts ? snapshot.alerts : {};
     const hostAlerts = (Array.isArray(alerts.host) ? alerts.host.length : 0)
       + Number(snapshot?.scheduled_tls_renewal?.status === "error")
-      + Number(hostBackupNeedsAttention(snapshot?.scheduled_host_backup));
+      + Number(hostBackupNeedsAttention(snapshot?.scheduled_host_backup))
+      + Number(auditExportNeedsAttention(snapshot?.audit_export));
     const containerAlerts = alerts.containers && typeof alerts.containers === "object" ? alerts.containers : {};
     const containerAnomalies = snapshot?.anomalies?.containers || {};
     const containerAlertCount = Object.values(containerAlerts).reduce(
@@ -2560,6 +2561,7 @@ function renderAppHome(node) {
       ${node?.id === "routing" ? renderScheduledRoutingRefresh() : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledTlsRenewal(state.monitoring?.scheduled_tls_renewal) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderScheduledHostBackup(state.monitoring?.scheduled_host_backup) : ""}
+      ${node?.id === "monitoring" && !state.monitoringRequest ? renderAuditExport(state.monitoring?.audit_export) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderAlertDelivery(state.monitoring?.alert_webhook) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderMonitoringSignals(state.monitoring) : ""}
       ${node?.id === "settings" ? renderUpgradeHistory() : ""}
@@ -3729,6 +3731,38 @@ function hostBackupNeedsAttention(run) {
   return Boolean(run) && (run.status === "error" || run.overdue === true);
 }
 
+function auditExportNeedsAttention(report) {
+  return Boolean(report) && (report.status === "error" || report.overdue === true);
+}
+
+function renderAuditExport(report, announce = true) {
+  // Hosts that never set up the export and have no age limit see nothing.
+  if (!report || (!report.overdue && report.status === "never_run")) return "";
+  const steps = {
+    audit_register: "Audit register unavailable",
+    journal: "The journal did not accept the events",
+    journal_storage: "The journal is not stored on disk",
+  };
+  const attention = auditExportNeedsAttention(report);
+  const message = report.overdue
+    ? `Collector has not confirmed events for over ${report.max_age_minutes} minutes`
+    : report.status === "error" ? "Export failed"
+      : report.delivered_through ? "Collector is up to date" : "Waiting for the collector";
+  const details = [
+    ...(report.failed_steps || []).map((step) => steps[step] || ""),
+    report.unconfirmed ? `${report.unconfirmed} events not confirmed yet` : "",
+  ].filter(Boolean);
+  return `
+    <section class="event-item audit-export${attention ? " error" : ""}" aria-label="Audit log delivery" ${attention && announce ? 'role="alert"' : ""}>
+      <strong>Audit log delivery</strong>
+      <div>${escapeHtml(message)}</div>
+      ${details.length ? `<div class="card-meta">${escapeHtml(details.join(" · "))}</div>` : ""}
+      ${report.delivered_through ? `<div class="card-meta">Delivered through ${escapeHtml(report.delivered_through)}</div>` : ""}
+      ${report.register_changed_at ? `<div class="card-meta">Events were changed or removed on this host, noticed ${escapeHtml(report.register_changed_at)}</div>` : ""}
+    </section>
+  `;
+}
+
 function renderAlertDelivery(report, announce = true) {
   // Nothing to report until an operator configures the webhook.
   if (!report?.configured) return "";
@@ -3866,7 +3900,8 @@ function renderMonitoringPreview(node) {
   const host = snapshot.host || {};
   const alerts = snapshot.alerts || {};
   const hostAlerts = (alerts.host || []).length + Number(snapshot.scheduled_tls_renewal?.status === "error")
-    + Number(hostBackupNeedsAttention(snapshot.scheduled_host_backup));
+    + Number(hostBackupNeedsAttention(snapshot.scheduled_host_backup))
+    + Number(auditExportNeedsAttention(snapshot.audit_export));
   const containerAlerts = alerts.containers || {};
   const chartBar = (value, label, max = 100) => {
     const width = Math.max(0, Math.min(100, Math.round((Number(value) || 0) / max * 100)));
@@ -3897,6 +3932,7 @@ function renderMonitoringPreview(node) {
     </div>
     ${renderScheduledTlsRenewal(snapshot.scheduled_tls_renewal, false)}
     ${renderScheduledHostBackup(snapshot.scheduled_host_backup, false)}
+    ${renderAuditExport(snapshot.audit_export, false)}
     ${renderAlertDelivery(snapshot.alert_webhook, false)}
     ${chartBar(host.cpu_percent, "CPU")}
     ${chartBar(host.memory_percent, "RAM")}

@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -197,7 +198,9 @@ class AlertCheckTests(AlertCase):
                 "memory": {"used_percent": 10}, "disk": {"used_percent": 95}, "cpu": {},
             }),
         ):
-            self.assertEqual(alert_schedule.run_alert_check(self.store, self.webhook, self.logger, environ=environ), expected)
+            self.assertEqual(alert_schedule.run_alert_check(
+                self.store, self.webhook, self.logger, export_path=str(self.root / "audit_export.json"), environ=environ,
+            ), expected)
         return collected
 
     def test_alerts_are_sent_and_audited_under_the_run_that_raised_them(self):
@@ -210,6 +213,20 @@ class AlertCheckTests(AlertCase):
         self.assertEqual(rows[0][:4], ("systemd", alert_schedule.UNIT, "alpha", "success"))
         self.assertEqual(rows[0][4], self.store.summary()["last_check"]["run_id"])
         self.assertEqual(json.loads(rows[0][5])["type"], "container_memory_high")
+
+    def test_late_audit_delivery_and_register_changes_are_reported(self):
+        limit = {"FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES": "15"}
+        export = self.root / "audit_export.json"
+        self.run_check(snapshot(), **limit)
+        export.write_text(json.dumps({"delivered_through": time.time(), "register_changed_at": 1_800_000_000}))
+        self.run_check(snapshot(), **limit)
+        self.run_check(snapshot(), **limit)
+        export.write_text(json.dumps({"delivered_through": time.time(), "register_changed_at": 1_800_000_100}))
+        self.run_check(snapshot(), **limit)
+        self.assertEqual(
+            sorted(name for name, _ in self.webhook.sent),
+            ["audit_export.overdue", "audit_export.recovered", "audit_register.changed", "audit_register.changed"],
+        )
 
     def test_the_host_is_still_checked_while_lxd_is_down(self):
         with self.assertLogs(level="ERROR") as logs:

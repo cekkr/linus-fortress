@@ -251,7 +251,13 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
             self.assertEqual((report()["status"], report()["overdue"]), ("never_run", False))
             with mock.patch.object(self.module, "HOST_BACKUP_MAX_AGE_HOURS", 26):
                 self.assertEqual((report()["status"], report()["overdue"]), ("never_run", True))
-            self.assertNotIn("scheduled_host_backup", client.get(url, headers={"X-User-Token": "scoped-view"}).json())
+            with mock.patch.object(self.module, "AUDIT_EXPORT_DB", os.path.join(self.tmpdir.name, "audit_export.json")), \
+                    mock.patch.object(self.module, "AUDIT_EXPORT_MAX_AGE_MINUTES", 15):
+                export = client.get(url, headers={"X-User-Token": "host-view"}).json()["audit_export"]
+                self.assertEqual((export["status"], export["overdue"]), ("never_run", True))
+            scoped = client.get(url, headers={"X-User-Token": "scoped-view"}).json()
+            self.assertNotIn("scheduled_host_backup", scoped)
+            self.assertNotIn("audit_export", scoped)
 
     def test_monitoring_scope_filters_current_history_and_signals(self) -> None:
         from fastapi.testclient import TestClient
