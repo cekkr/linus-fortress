@@ -1142,8 +1142,20 @@ def add_domain_routing(route: DomainRoute, x_api_key: Optional[str] = Header(def
         authorize("routing_add", "tls_dns_issue", x_api_key, x_user_token, containers=route.container_name)
         if route.tls.mode != "letsencrypt":
             raise HTTPException(status_code=400, detail="challenge applies only to tls.mode=letsencrypt")
-    with json_store_lock(ROUTING_DB):
-        return _add_domain_routing(route, auth_context)
+    try:
+        with json_store_lock(ROUTING_DB):
+            return _add_domain_routing(route, auth_context)
+    except Exception as exc:
+        # The command events under the same request ID show which program failed.
+        audit_api("routing_add", target=route.domain, details={
+            "container": route.container_name,
+            "listen": f"{route.listen_address}:{route.listen_port}",
+            "tls": bool(route.tls),
+            "tls_mode": route.tls.mode if route.tls else None,
+            "challenge": route.tls.challenge if route.tls and route.tls.mode == "letsencrypt" else None,
+            "status_code": exc.status_code if isinstance(exc, HTTPException) else 500,
+        }, status="error")
+        raise
 
 
 def _add_domain_routing(route: DomainRoute, auth_context: Dict[str, Any]):
@@ -1232,22 +1244,7 @@ def _add_domain_routing(route: DomainRoute, auth_context: Dict[str, Any]):
         tls=tls_payload,
         acme_challenge_dir=ACME_CHALLENGE_DIR,
     )
-    try:
-        _apply_nginx_config(route.domain, config_content, previous_config)
-    except Exception as exc:
-        audit_api(
-            "routing_add",
-            target=route.domain,
-            details={
-                "container": route.container_name,
-                "listen": f"{route.listen_address}:{route.listen_port}",
-                "tls": bool(route.tls),
-                "tls_mode": tls_mode,
-                "error": str(exc),
-            },
-            status="error",
-        )
-        raise
+    _apply_nginx_config(route.domain, config_content, previous_config)
 
     route_payload = route.dict()
     route_payload["domains"] = domain_aliases or None
@@ -1451,6 +1448,19 @@ def _resolve_renewal_certificate(domain: str, auth_context: Dict[str, Any]) -> s
     raise HTTPException(status_code=404, detail="Domain not found for TLS renewal")
 
 
+def _reload_renewed_certificates(details: Dict[str, Any]) -> bool:
+    """nginx keeps the certificates it read at startup until it reloads."""
+    try:
+        test_nginx_config()
+        reload_nginx()
+    except (HTTPException, OSError) as exc:
+        logging.error("Could not reload nginx after a TLS renewal: %s", getattr(exc, "detail", exc))
+        details["nginx_reloaded"] = False
+        return False
+    details["nginx_reloaded"] = True
+    return True
+
+
 @app.post("/tls/renew")
 def renew_tls(payload: TLSRenewRequest, x_api_key: Optional[str] = Header(default=None), x_user_token: Optional[str] = Header(default=None)):
     auth_context = authorize("tls_renew", "manage_routing", x_api_key, x_user_token)
@@ -1466,7 +1476,18 @@ def renew_tls(payload: TLSRenewRequest, x_api_key: Optional[str] = Header(defaul
             cert_name = payload.cert_name or None
         if cert_name:
             details["cert_name"] = cert_name
-        output = renew_letsencrypt(cert_name, dry_run=payload.dry_run)
+        try:
+            output = renew_letsencrypt(cert_name, dry_run=payload.dry_run)
+        except HTTPException:
+            # Certbot can renew some certificates before it fails on another one.
+            if not payload.dry_run:
+                _reload_renewed_certificates(details)
+            raise
+        if not payload.dry_run and not _reload_renewed_certificates(details):
+            raise HTTPException(
+                status_code=500,
+                detail="Certbot finished, but nginx could not be reloaded and may still serve the previous certificate",
+            )
     except Exception as exc:
         details["status_code"] = exc.status_code if isinstance(exc, HTTPException) else 500
         audit_api("tls_renew", target=cert_name, details=details, status="error")
@@ -4231,11 +4252,11 @@ def _remove_nginx_route(domain: str) -> None:
             ensure_nginx_site(domain, config_path, NGINX_ENABLED_DIR)
         raise HTTPException(status_code=500, detail=str(exc))
 
-@_holds_store_lock(lambda: ROUTING_DB)
 def _uses_dns_challenge(tls: Dict[str, Any]) -> bool:
     return tls.get("mode") == "letsencrypt" and tls.get("challenge") == "dns-01"
 
 
+@_holds_store_lock(lambda: ROUTING_DB)
 def _apply_site_routing(site: Dict[str, Any], previous_domain: Optional[str] = None) -> None:
     tls_config = site.get("tls") or {}
     tls_payload = None

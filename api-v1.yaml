@@ -859,6 +859,7 @@ paths:
         matching entry and any other managed entries using its certificate. Renewal
         by explicit certificate name or for all certificates requires unrestricted
         container scope. Named Certbot attempts are recorded in certificate history.
+        After a renewal Fortress checks and reloads nginx. Dry runs do not reload it.
       requestBody:
         required: true
         content:
@@ -874,6 +875,12 @@ paths:
                 type: object
         "403":
           description: Permission or container scope denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Certbot failed, or nginx could not be reloaded after the renewal
           content:
             application/json:
               schema:

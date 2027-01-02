@@ -169,7 +169,9 @@ def issue_letsencrypt_certificate(
 
 def renew_letsencrypt(cert_name: Optional[str] = None, dry_run: bool = False) -> str:
     ensure_certbot_available()
-    cmd = ["certbot", "renew", "--non-interactive"]
+    # Without a terminal Certbot first sleeps for up to eight minutes. API callers are waiting for the answer, and
+    # the systemd timer already spreads its runs.
+    cmd = ["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew"]
     if cert_name:
         cmd.extend(["--cert-name", cert_name])
     if dry_run:

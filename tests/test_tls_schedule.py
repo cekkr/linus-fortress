@@ -38,7 +38,7 @@ class ScheduledRenewalTests(unittest.TestCase):
         self.assertNotIn("sensitive stderr", "\n".join(journal.output))
         self.assertEqual(
             [call.args[0] for call in run.call_args_list],
-            [["certbot", "renew", "--non-interactive"], ["nginx", "-t"], ["systemctl", "reload", "nginx"]],
+            [["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew"], ["nginx", "-t"], ["systemctl", "reload", "nginx"]],
         )
         with closing(sqlite3.connect(self.path)) as conn:
             events = conn.execute(

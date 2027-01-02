@@ -10,7 +10,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - [x] System upgrade endpoint (package updates + migrations) with dry-run planning.
 - [x] Scheduled TLS renewals via an opt-in systemd timer, with failure alerts in Lizard UI Monitoring and systemd.
 - [x] DNS-01 wildcard support for Let's Encrypt on routes and sites, with operator-selected Certbot plugins and a separate permission.
-- [ ] Issue and renew a DNS-01 certificate against an ACME test server.
+- [x] Issue and renew a DNS-01 certificate against an ACME test server.
 - [x] WebUI surfaces site TLS certificate status and recent named renewal outcomes.
 
 ## Path 1: Core auth and storage modularization (short term)
@@ -57,6 +57,8 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Add automatic TLS issuance/renewal (Let's Encrypt) for routing entries.
 - Done: Add an opt-in persistent systemd timer for Certbot renewal, validate and reload nginx after each run, and report the latest outcome in Lizard UI Monitoring with its audit run ID.
 - Done: Install AlmaLinux 10.2 x86_64 from the minimal ISO in QEMU and boot with SELinux enforcing. Verify the systemd timer, nginx configuration rejection, Certbot lock contention, and matching audit run IDs through desktop and phone Chromium. The browser lab uses an empty LXD inventory fixture.
+- Done: Issue and renew wildcard DNS-01 certificates for a route and a site on AlmaLinux 10.2 x86_64 under QEMU with SELinux enforcing. Use Certbot 4.2 with the rfc2136 plugin, BIND with TSIG updates, and the Pebble ACME test server, and compare the certificate nginx serves with the one on disk.
+- Done: Reload nginx after `POST /tls/renew`, skip Certbot's random delay of up to eight minutes, audit every failed `POST /routing/add`, and hold the routes lock again while a site changes its nginx configuration.
 - Done: Refresh enabled generated nginx upstreams with an opt-in systemd timer. Require explicitly approved LXD networks, keep working addresses and custom configurations, and restore previous configs on nginx failure.
 - Done: Require scope for both targets when replacing a domain. Serialize routing writes and preserve untouched entries when a manual refresh fails partway through.
 - Done: Validate the timer with real nginx on AlmaLinux 10.2 x86_64 under QEMU and SELinux enforcing. Use an LXD inventory fixture to test a live address change, an out-of-network address, nginx rejection and recovery, and unchanged custom and disabled files.

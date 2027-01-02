@@ -421,7 +421,8 @@ Body:
   "dry_run": false
 }
 ```
-- Renews Let's Encrypt certificates via certbot.
+- Renews Let's Encrypt certificates via certbot, then checks and reloads nginx so it serves the new files. A dry run does not reload nginx. Certbot's random startup delay is turned off, so the call returns as soon as the renewal is done.
+- If the certificate was renewed but nginx could not be reloaded, the call returns `500` and the audit entry has `nginx_reloaded: false`. Fix the nginx configuration, then reload it or call the endpoint again.
 - Provide `domain` to target a managed route or site. The token must cover the matching container and any other managed containers using the same certificate.
 - With unrestricted container scope, provide `cert_name` without a domain to target a Certbot certificate, or omit both to renew all certificates.
 - Fortress audits completed and failed calls. Calls that reach the named-certificate renewal step contribute to that certificate's history, including dry runs.
@@ -439,7 +440,7 @@ The host operator chooses the DNS provider. API callers cannot select a plugin o
 python fortress-cli.py call POST /routing/add --json '{"domain": "*.example.com", "domains": ["example.com"], "container_name": "web01", "container_port": 80, "tls": {"mode": "letsencrypt", "email": "ops@example.com", "challenge": "dns-01"}}'
 ```
 
-The certificate name defaults to the domain without `*.`. Fortress writes the nginx configuration after the certificate exists, so a failed validation leaves routing as it was. Other routing changes wait while validation runs. Certbot saves the plugin settings with the certificate, so `/tls/renew` and the scheduled renewal keep working. Websites accept the same `tls.challenge` setting. With `dns-01`, changes to a site's domains, routing, or TLS also require `tls_dns_issue`.
+The certificate name defaults to the domain without `*.`. Fortress writes the nginx configuration after the certificate exists, so a failed validation leaves routing as it was. Other routing changes wait while validation runs. Certbot saves the plugin settings with the certificate, so `/tls/renew` and the scheduled renewal keep working. To use another ACME server, for example a private or test CA, set `server = https://acme.example.com/directory` in Certbot's own `/etc/letsencrypt/cli.ini` and leave `tls.staging` off. Websites accept the same `tls.challenge` setting. With `dns-01`, changes to a site's domains, routing, or TLS also require `tls_dns_issue`.
 
 #### Scheduled TLS renewal
 

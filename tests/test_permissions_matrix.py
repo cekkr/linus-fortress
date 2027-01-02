@@ -171,8 +171,17 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
             issue.assert_not_called()
 
             issue.side_effect = self.module.HTTPException(500, "certbot failed")
-            self.assertEqual(client.post("/routing/add", headers={"X-User-Token": "dns"}, json=body()).status_code, 500)
+            failed = client.post("/routing/add", headers={"X-User-Token": "dns"}, json=body())
+            self.assertEqual(failed.status_code, 500)
             nginx.assert_not_called()
+            with sqlite3.connect(self.module.command_logger.db_path) as db:
+                rows = db.execute(
+                    "SELECT target, status, details FROM command_log WHERE request_id = ? AND action = 'routing_add'",
+                    (failed.headers["X-Fortress-Request-ID"],),
+                ).fetchall()
+            self.assertEqual([row[:2] for row in rows], [("*.example.com", "error")])
+            self.assertEqual(json.loads(rows[0][2])["challenge"], "dns-01")
+            self.assertNotIn("certbot failed", rows[0][2])
             issue.side_effect = None
 
             response = client.post("/routing/add", headers={"X-User-Token": "dns"}, json=body())
@@ -343,7 +352,11 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
         viewer = {"X-User-Token": "view"}
         master = {"X-API-Key": "integration-master-key"}
         failure = HTTPException(500, detail="certbot stderr with private placeholder")
-        with TestClient(self.module.app) as client, mock.patch.object(self.module, "renew_letsencrypt") as renew:
+        with (
+            TestClient(self.module.app) as client, mock.patch.object(self.module, "renew_letsencrypt") as renew,
+            mock.patch.object(self.module, "test_nginx_config") as nginx_test,
+            mock.patch.object(self.module, "reload_nginx") as reload,
+        ):
             url = "/sites/app/tls/status"
             self.assertEqual(client.get(url, headers=viewer).json()["tls_status"]["renewal_history"], [])
             self.assertEqual(client.get(url, headers={"X-User-Token": "other"}).status_code, 403)
@@ -359,11 +372,13 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
             success = client.post("/tls/renew", headers=renewer, json={"domain": "www.app.example.com"})
             self.assertEqual(success.status_code, 200)
             renew.assert_called_once_with("app-production", dry_run=False)
+            self.assertEqual((nginx_test.call_count, reload.call_count), (1, 1))
             self.assertEqual(client.post("/tls/renew", headers=master, json={}).status_code, 200)
             self.assertEqual(client.post("/tls/renew", headers=master, json={"cert_name": "other.example.com"}).status_code, 200)
             renew.side_effect = failure
             error = client.post("/tls/renew", headers=master, json={"cert_name": "app-production", "dry_run": True})
             self.assertEqual(error.status_code, 500)
+            self.assertEqual(reload.call_count, 3, "a dry run must not reload nginx")
 
             state = client.get(url, headers=viewer)
             self.assertEqual(state.status_code, 200)
@@ -379,6 +394,20 @@ class PermissionMatrixIntegrationTests(unittest.TestCase):
                 self.assertRegex(entry["timestamp"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
             site = client.get("/sites/app", headers=viewer).json()["site"]
             self.assertEqual(site["tls_status"]["renewal_history"], history)
+
+            # Certbot can renew some certificates and still fail, so nginx reloads in that case too.
+            self.assertEqual(client.post("/tls/renew", headers=master, json={}).status_code, 500)
+            self.assertEqual(reload.call_count, 4)
+            renew.side_effect = None
+            nginx_test.side_effect = HTTPException(500, detail="nginx: private path")
+            with self.assertLogs(level="ERROR"):
+                stale = client.post("/tls/renew", headers=renewer, json={"domain": "www.app.example.com"})
+            self.assertEqual(stale.status_code, 500)
+            self.assertIn("may still serve the previous certificate", stale.json()["detail"])
+            self.assertNotIn("private path", stale.text)
+            self.assertEqual(reload.call_count, 4)
+            latest = client.get(url, headers=viewer).json()["tls_status"]["renewal_history"][0]
+            self.assertEqual((latest["status"], latest["request_id"]), ("error", stale.headers["X-Fortress-Request-ID"]))
 
     def test_permission_matrix_recipes_endpoints(self) -> None:
         self._write_users(

@@ -14,6 +14,8 @@ from fastapi import HTTPException
 
 from test_permissions_matrix import load_server_module
 
+from fortress.storage import json_store_lock_held
+
 
 class SiteRecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -202,13 +204,19 @@ class SiteRecoveryTests(unittest.TestCase):
             name="app", container_name="alpha", docroot=str(self.docroot), primary_domain="app.example.test",
             routing={"container_port": 8080}, tls={"cert_path": "/cert.pem", "key_path": "/key.pem"},
         ), {})
+        locked = []
         with (
             mock.patch.object(self.server, "load_routes", return_value={}),
             mock.patch.object(self.server, "_read_nginx_config", return_value=None),
             mock.patch.object(self.server, "_apply_nginx_route") as route,
             mock.patch.object(self.server, "update_routes"),
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(self.server, "ROUTING_DB", os.path.join(directory, "routes.json")),
         ):
+            # Route changes and the scheduled refresh must wait while a site rewrites its nginx configuration.
+            route.side_effect = lambda *args, **kwargs: locked.append(json_store_lock_held(self.server.ROUTING_DB))
             self.server._apply_site_routing(site)
+        self.assertEqual(locked, [True])
         self.assertEqual(route.call_args.args[2], {
             "container_name": "alpha", "container_port": 8080, "container_interface": "eth0",
             "listen_address": "0.0.0.0", "listen_port": 80,
