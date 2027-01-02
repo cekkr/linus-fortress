@@ -330,6 +330,8 @@ let layoutGuardResizeObserver = null;
 let layoutGuardMutationObserver = null;
 const TERMINAL_POLL_INTERVAL_MS = 120;
 const TERMINAL_INPUT_FLUSH_MS = 20;
+const TERMINAL_STREAM_TIMEOUT_MS = 5000;
+const TERMINAL_STREAM_CHUNK_BYTES = 16 * 1024;
 const TERMINAL_RESIZE_DEBOUNCE_MS = 140;
 let terminalPollTimer = null;
 let terminalPollInFlight = false;
@@ -340,6 +342,7 @@ let terminalResizeTimer = null;
 let terminalResizeObserver = null;
 const terminalRuntime = {
   term: null,
+  stream: null,
   replay: null,
 };
 const REPLAY_MAX_PAUSE_MS = 1000;
@@ -6728,17 +6731,8 @@ function utf8ToBase64(text) {
   return base64FromBytes(encoder.encode(text));
 }
 
-function base64ToUtf8(value) {
-  if (!value) {
-    return "";
-  }
-  try {
-    const binary = atob(value);
-    const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
-    return new TextDecoder().decode(bytes);
-  } catch (err) {
-    return "";
-  }
+function base64ToBytes(value) {
+  return Uint8Array.from(atob(value), (ch) => ch.charCodeAt(0));
 }
 
 function estimateTerminalSize(mount) {
@@ -6892,11 +6886,15 @@ async function terminalResizeSession() {
   if (state.terminal.lastCols === size.cols && state.terminal.lastRows === size.rows) {
     return;
   }
-  await apiRequest(`/api/terminal/sessions/${encodeURIComponent(state.terminal.sessionId)}/resize`, {
-    method: "POST",
-    body: JSON.stringify({ cols: size.cols, rows: size.rows }),
-    suppressAuthOverlay: true,
-  });
+  if (terminalRuntime.stream?.readyState === WebSocket.OPEN) {
+    terminalRuntime.stream.send(JSON.stringify({ type: "resize", cols: size.cols, rows: size.rows }));
+  } else {
+    await apiRequest(`/api/terminal/sessions/${encodeURIComponent(state.terminal.sessionId)}/resize`, {
+      method: "POST",
+      body: JSON.stringify({ cols: size.cols, rows: size.rows }),
+      suppressAuthOverlay: true,
+    });
+  }
   state.terminal.lastCols = size.cols;
   state.terminal.lastRows = size.rows;
 }
@@ -6930,8 +6928,19 @@ async function flushTerminalInput() {
   if (!sessionId || !state.terminal.connected || !state.terminal.running || !terminalInputBuffer.length) {
     return;
   }
+  const stream = terminalRuntime.stream;
+  if (stream?.readyState === WebSocket.CONNECTING) {
+    return; // Sent when the stream opens, or by polling if it does not.
+  }
   const chunk = terminalInputBuffer;
   terminalInputBuffer = "";
+  if (stream?.readyState === WebSocket.OPEN) {
+    const bytes = new TextEncoder().encode(chunk);
+    for (let index = 0; index < bytes.length; index += TERMINAL_STREAM_CHUNK_BYTES) {
+      stream.send(bytes.subarray(index, index + TERMINAL_STREAM_CHUNK_BYTES));
+    }
+    return;
+  }
   terminalInputInFlight = true;
   try {
     await apiRequest(`/api/terminal/sessions/${encodeURIComponent(sessionId)}/input`, {
@@ -7090,6 +7099,7 @@ async function replayTerminalRecording(node, recordingId) {
 }
 
 function stopTerminalRuntime(options = {}) {
+  stopTerminalStream();
   terminalRuntime.replay = null;
   stopTerminalPolling();
   stopTerminalInputFlush();
@@ -7148,6 +7158,69 @@ async function disconnectTerminalSession(options = {}) {
   }
 }
 
+/** Show that the shell has exited or that the terminal was lost. */
+function endTerminalSession({ exitCode = null, error = null }) {
+  stopTerminalPolling();
+  stopTerminalStream();
+  state.terminal.connected = false;
+  state.terminal.running = false;
+  state.terminal.exitCode = exitCode;
+  if (error) {
+    state.terminal.error = error;
+    logEvent("error", error);
+  } else {
+    terminalRuntime.term?.write(`\r\n[session exited: ${exitCode ?? "unknown"}]\r\n`);
+  }
+  const selected = getNode(state.selectedId || state.rootId);
+  if (selected && isTerminalNode(selected)) {
+    updateTerminalPreviewStatus(selected);
+  }
+}
+
+function stopTerminalStream() {
+  const stream = terminalRuntime.stream;
+  terminalRuntime.stream = null;
+  stream?.close();
+}
+
+/** Prefer one WebSocket for the session. Poll if a proxy blocks it or the connection is lost. */
+function startTerminalStream(sessionId) {
+  stopTerminalStream();
+  const url = new URL(`/api/terminal/sessions/${encodeURIComponent(sessionId)}/stream`, window.location.href);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  const stream = new WebSocket(url);
+  stream.binaryType = "arraybuffer";
+  terminalRuntime.stream = stream;
+  const current = () => terminalRuntime.stream === stream;
+  const timer = window.setTimeout(() => {
+    if (stream.readyState === WebSocket.CONNECTING) stream.close();
+  }, TERMINAL_STREAM_TIMEOUT_MS);
+  stream.addEventListener("open", () => {
+    window.clearTimeout(timer);
+    if (current()) flushTerminalInput().catch(() => {});
+  });
+  stream.addEventListener("message", ({ data }) => {
+    if (!current()) return;
+    if (typeof data !== "string") {
+      terminalRuntime.term?.write(new Uint8Array(data));
+      return;
+    }
+    const message = JSON.parse(data);
+    if (message.type === "exit") endTerminalSession({ exitCode: message.exit_code });
+  });
+  stream.addEventListener("close", ({ code, reason }) => {
+    window.clearTimeout(timer);
+    if (!current()) return;
+    terminalRuntime.stream = null;
+    if (code >= 4400 && code < 4500) {
+      endTerminalSession({ error: reason || "Terminal access ended" });
+    } else {
+      startTerminalPolling();
+      scheduleTerminalInputFlush();
+    }
+  });
+}
+
 async function pollTerminalOutput() {
   if (terminalPollInFlight) {
     return;
@@ -7165,35 +7238,15 @@ async function pollTerminalOutput() {
     if (state.terminal.sessionId !== sessionId) {
       return;
     }
-    const output = base64ToUtf8(payload && payload.output_b64 ? payload.output_b64 : "");
-    if (output && terminalRuntime.term) {
-      terminalRuntime.term.write(output);
+    // Write bytes, because xterm keeps a character that is split between two reads.
+    if (payload?.output_b64 && terminalRuntime.term) {
+      terminalRuntime.term.write(base64ToBytes(payload.output_b64));
     }
-    state.terminal.running = Boolean(payload && payload.running);
-    state.terminal.exitCode = payload ? payload.exit_code : null;
-    if (!state.terminal.running) {
-      stopTerminalPolling();
-      state.terminal.connected = false;
-      if (terminalRuntime.term) {
-        const code =
-          state.terminal.exitCode === null || state.terminal.exitCode === undefined ? "unknown" : state.terminal.exitCode;
-        terminalRuntime.term.write(`\r\n[session exited: ${code}]\r\n`);
-      }
-    }
-    const selected = getNode(state.selectedId || state.rootId);
-    if (selected && isTerminalNode(selected)) {
-      updateTerminalPreviewStatus(selected);
+    if (!payload?.running) {
+      endTerminalSession({ exitCode: payload?.exit_code ?? null });
     }
   } catch (err) {
-    stopTerminalPolling();
-    state.terminal.connected = false;
-    state.terminal.running = false;
-    state.terminal.error = err.message || "Terminal stream failed";
-    const selected = getNode(state.selectedId || state.rootId);
-    if (selected && isTerminalNode(selected)) {
-      updateTerminalPreviewStatus(selected);
-    }
-    logEvent("error", state.terminal.error);
+    endTerminalSession({ error: err.message || "Terminal stream failed" });
   } finally {
     terminalPollInFlight = false;
   }
@@ -7270,7 +7323,7 @@ async function connectTerminalSession(node) {
       "success",
       `Terminal connected (${targetInfo.target}${targetInfo.containerName ? `:${targetInfo.containerName}` : ""})`
     );
-    startTerminalPolling();
+    startTerminalStream(session.session_id);
     if (terminalRuntime.term) {
       terminalRuntime.term.focus();
     }

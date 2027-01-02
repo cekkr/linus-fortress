@@ -126,8 +126,9 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Preview site rollback impact in the CLI and Lizard before replacing live files. Bind the reviewed target, archive revision and restart options to the restore; return to review if anything changed.
 - Done: Add xterm.js Terminal app (host + recursive container sub-app) backed by server-side `/terminal/sessions*` APIs with delegated-token scope checks and OS-user mapping policies.
 - Done: Record terminal sessions on request, per token or for the whole host. Recordings are redacted, limited in size and age, readable with `terminal_recording_read`, and their hashes are kept in the audit register. Replay them in the Terminal apps or the CLI. Suspicious commands raise audited alerts and webhook events. Checked on AlmaLinux 10.2 with SELinux enforcing.
-- Next: Test recording in a shell inside a real LXD container. The AlmaLinux check used a stand-in for `lxc`.
-- Next: Add optional WebSocket transport for terminal streams to reduce polling overhead on high-latency links.
+- Next: Test recording, streaming, and resizing in a shell inside a real LXD container. The AlmaLinux checks used a stand-in for `lxc`.
+- Done: Add a WebSocket transport for terminal streams, with polling as the fallback. Access is checked again while a stream is open, and recorded sessions stay fully recorded. The CLI can attach a terminal with `terminal attach`.
+- Done: Give terminal shells a controlling terminal, so Ctrl-C, job control, and resizes reach the running command on Linux.
 
 ## Path 9: Bootstrap and run tooling (short term)
 - Done: Document `run-server.sh` usage and supported distro assumptions (apt/dnf, LXD availability).

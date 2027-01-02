@@ -18,9 +18,14 @@ import fcntl
 import json
 import os
 import re
+import select
+import ssl
 import sys
 import tempfile
+import termios
 import textwrap
+import threading
+import tty
 from dataclasses import dataclass, field
 from getpass import getpass
 from pathlib import Path
@@ -1413,6 +1418,92 @@ def print_recording(cast: Path) -> None:
         print(f"{started:10.3f}  {render_line(line)}")
 
 
+DETACH_KEY = b"\x1d"  # Ctrl-]
+
+
+def attach_terminal(client: FortressClient, session_id: str, auth_override: Optional[str] = None) -> None:
+    """Connect this terminal to a session until the shell exits or the user detaches."""
+    try:
+        from websockets.exceptions import ConnectionClosed, InvalidStatus
+        from websockets.sync.client import connect
+    except ImportError as exc:
+        raise FortressCLIError("Attaching needs the websockets package. Install the packages in requirements.txt.") from exc
+    stdin, stdout = sys.stdin.fileno(), sys.stdout.fileno()
+    if not (os.isatty(stdin) and os.isatty(stdout)):
+        raise FortressCLIError("Attaching needs an interactive terminal. Use terminal read and write in scripts.")
+
+    url = f"{client.base_url.rstrip('/')}/terminal/sessions/{quote(session_id, safe='')}/stream"
+    options: Dict[str, Any] = {}
+    if url.startswith("https:"):
+        if client.verify_tls is False:
+            options["ssl"] = ssl._create_unverified_context()
+        else:
+            bundle = client.verify_tls if isinstance(client.verify_tls, str) else requests.certs.where()
+            options["ssl"] = ssl.create_default_context(cafile=bundle)
+    try:
+        socket = connect(
+            re.sub("^http", "ws", url), additional_headers=client._resolve_auth(auth_override),
+            open_timeout=client.timeout, max_size=None, compression=None, **options,
+        )
+    except InvalidStatus as exc:
+        try:
+            detail = json.loads(exc.response.body)["detail"]
+        except (TypeError, ValueError, KeyError):
+            detail = "the server refused the terminal stream"
+        raise FortressCLIError(f"HTTP {exc.response.status_code}: {detail}") from exc
+    except OSError as exc:
+        raise FortressCLIError(f"Could not connect: {exc}") from exc
+
+    detached, ended = threading.Event(), threading.Event()
+
+    def send_input() -> None:
+        size = None
+        with contextlib.suppress(ConnectionClosed, OSError):
+            while not ended.is_set():
+                window = os.get_terminal_size(stdout)
+                if size != window:
+                    size = window
+                    # Stay within the sizes that the API accepts.
+                    cols, rows = min(max(window.columns, 20), 400), min(max(window.lines, 5), 240)
+                    socket.send(json.dumps({"type": "resize", "cols": cols, "rows": rows}))
+                if not select.select([stdin], [], [], 0.25)[0]:
+                    continue
+                typed, separator, _ = os.read(stdin, 4096).partition(DETACH_KEY)
+                if typed:
+                    socket.send(typed)
+                if separator or not typed:
+                    detached.set()
+                    socket.close()
+                    return
+
+    saved, result, error = termios.tcgetattr(stdin), "Connection closed.", None
+    sender = threading.Thread(target=send_input, daemon=True)
+    try:
+        tty.setraw(stdin)
+        print(f"Attached to {session_id}. Press Ctrl-] to detach.", end="\r\n", flush=True)
+        sender.start()
+        for message in socket:
+            if isinstance(message, str):
+                result = f"The shell exited with code {json.loads(message).get('exit_code')}."
+                continue
+            while message:
+                message = message[os.write(stdout, message):]
+    except ConnectionClosed as exc:
+        error = exc.rcvd.reason if exc.rcvd and exc.rcvd.reason else "The connection was lost"
+    finally:
+        ended.set()
+        sender.join(2)
+        socket.close()
+        termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
+    print()
+    if detached.is_set():
+        print(f"Detached. The session stays open until it is idle for too long. Attach again with: terminal attach {session_id}")
+    elif error:
+        raise FortressCLIError(error)
+    else:
+        print(result)
+
+
 def terminal_command(args: argparse.Namespace) -> None:
     config = load_config()
     client = FortressClient(config, passphrase=args.passphrase)
@@ -1438,6 +1529,9 @@ def terminal_command(args: argparse.Namespace) -> None:
             if args.cwd:
                 payload["cwd"] = args.cwd
         result = client.request("POST", "/terminal/sessions", json_body=payload, auth_override=auth_override)
+        if args.attach:
+            attach_terminal(client, result["session"]["session_id"], auth_override)
+            return
         print(json.dumps(result, indent=2))
         return
     if args.subcommand == "read":
@@ -1501,6 +1595,9 @@ def terminal_command(args: argparse.Namespace) -> None:
     if args.subcommand == "close":
         result = client.request("DELETE", f"/terminal/sessions/{args.session_id}", auth_override=auth_override)
         print(json.dumps(result, indent=2))
+        return
+    if args.subcommand == "attach":
+        attach_terminal(client, args.session_id, auth_override)
         return
     if args.subcommand == "recordings":
         params = {"limit": args.limit, **({"container_name": args.container} if args.container else {})}
@@ -1941,6 +2038,10 @@ def build_parser() -> argparse.ArgumentParser:
     terminal_open.add_argument("--json", help="Inline JSON payload")
     terminal_open.add_argument("--json-file", help="Path to JSON file used as payload")
     terminal_open.set_defaults(func=terminal_command)
+    terminal_open.add_argument("--attach", action="store_true", help="Connect this terminal to the new session")
+    terminal_attach = terminal_sub.add_parser("attach", help="Connect this terminal to an open session (Ctrl-] detaches)")
+    terminal_attach.add_argument("session_id")
+    terminal_attach.set_defaults(func=terminal_command)
     terminal_read = terminal_sub.add_parser("read", help="Read incremental terminal output for a session")
     terminal_read.add_argument("session_id")
     terminal_read.add_argument(

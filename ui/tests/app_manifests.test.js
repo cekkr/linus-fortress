@@ -89,7 +89,7 @@ test("Sync Deck reloads edited manifests and renders manifest copy as literal te
   }
   t.after(() => browser.close());
   const { dir, apps, write } = await fixture(t);
-  for (const file of ["server.js", "app-manifests.js", "app-manifest.schema.json", "package.json"]) {
+  for (const file of ["server.js", "app-manifests.js", "terminal-stream.js", "app-manifest.schema.json", "package.json"]) {
     await fs.copyFile(path.join(uiDir, file), path.join(dir, file));
   }
   for (const folder of ["public", "node_modules"]) {

@@ -3,6 +3,7 @@ import fcntl
 import os
 import pty
 import pwd
+import signal
 import struct
 import subprocess
 import termios
@@ -10,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, FrozenSet, List, Optional, Set
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set
 
 from fastapi import HTTPException
 
@@ -101,6 +102,8 @@ class TerminalSession:
     output_bytes: int = 0
     recording: Optional[Recording] = None
     pending: bytearray = field(default_factory=bytearray)
+    # Wakes the WebSocket that carries this session. It also identifies that WebSocket.
+    stream: Optional[Callable[[], None]] = None
 
 
 class TerminalSessionManager:
@@ -168,6 +171,16 @@ class TerminalSessionManager:
         self._set_winsize(master_fd, cols, rows)
         flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
         fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+        def prepare_child() -> None:
+            # Without a controlling terminal, Ctrl-C, job control, and resize signals do not work on Linux.
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            # An API started with nohup or in the background ignores these, and the shell would inherit that.
+            for number in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+                signal.signal(number, signal.SIG_DFL)
+            if preexec_fn is not None:
+                preexec_fn()
+
         try:
             proc = subprocess.Popen(
                 command,
@@ -176,7 +189,7 @@ class TerminalSessionManager:
                 stderr=slave_fd,
                 env=env,
                 cwd=cwd,
-                preexec_fn=preexec_fn,
+                preexec_fn=prepare_child,
                 start_new_session=True,
                 text=False,
             )
@@ -216,6 +229,8 @@ class TerminalSessionManager:
             exit_code = session.process.poll()
         if session.recording:
             reason = self._finish_recording(session, reason or "closed")
+        if session.stream:
+            session.stream()
         try:
             os.close(session.master_fd)
         except OSError:
@@ -288,6 +303,8 @@ class TerminalSessionManager:
                 for session in sessions:
                     try:
                         self._drain_locked(session)
+                        if session.pending and session.stream:
+                            session.stream()
                     except RecordingStopped as stopped:
                         self._close_locked(session.session_id, reason=stopped.reason)
                     except OSError:
@@ -534,13 +551,43 @@ class TerminalSessionManager:
                 "recording_id": session.recording.details["id"] if session.recording else None,
             }
 
-    def read(self, session_id: str, owner_id: str, *, allow_any: bool = False) -> Dict[str, Any]:
+    def attach_stream(
+        self, session_id: str, owner_id: str, notify: Callable[[], None], *, allow_any: bool = False,
+    ) -> int:
+        """Let one WebSocket carry the session and return a descriptor that it can wait on and must close.
+
+        A newer WebSocket replaces an older one, which may belong to a connection that has silently died.
+        """
         with self._lock:
             self._sweep_locked()
             session = self._sessions.get(session_id)
             if session is None:
                 raise HTTPException(status_code=404, detail="Terminal session not found")
             self._assert_owner_locked(session, owner_id, allow_any)
+            # The session can be closed, and its descriptor reused, while the WebSocket is still waiting on it.
+            fd = os.dup(session.master_fd)
+            previous, session.stream = session.stream, notify
+            if previous:
+                previous()
+            return fd
+
+    def detach_stream(self, session_id: str, notify: Callable[[], None]) -> None:
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session and session.stream == notify:
+                session.stream = None
+
+    def read(
+        self, session_id: str, owner_id: str, *, allow_any: bool = False, stream: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            self._sweep_locked()
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise HTTPException(status_code=404, detail="Terminal session not found")
+            self._assert_owner_locked(session, owner_id, allow_any)
+            if stream and session.stream != stream:
+                raise HTTPException(status_code=409, detail="The terminal was opened in another connection")
 
             try:
                 self._drain_locked(session)
@@ -584,6 +631,8 @@ class TerminalSessionManager:
                     pass
             try:
                 written = os.write(session.master_fd, data)
+            except BlockingIOError:
+                raise HTTPException(status_code=503, detail="The terminal is not accepting more input yet")
             except OSError as exc:
                 raise HTTPException(status_code=500, detail=f"Terminal write failed: {exc}")
             session.input_bytes += written

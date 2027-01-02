@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
+from starlette.routing import WebSocketRoute
 
 sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "py")))
@@ -48,6 +49,8 @@ class ApiSpecSyncTests(unittest.TestCase):
             for method in item:
                 if method in HTTP_METHODS:
                     ops.add((method, path))
+        # OpenAPI has no WebSockets, so the contract describes their handshake as a GET.
+        ops.update(("get", route.path) for route in self.app.routes if isinstance(route, WebSocketRoute))
         self.assertGreater(len(ops), 50, "route discovery looks broken")
         return ops
 

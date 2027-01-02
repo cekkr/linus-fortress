@@ -146,7 +146,7 @@ Wizards support keyboard and touch navigation: ← / → (when focus is not in a
 Wizard progress is saved per browser tab for 12 hours in `sessionStorage` (`lizard.wizard-progress.v1`). After a refresh, choose **Resume** or **Discard** in the fast-actions bar. Passwords, secrets, tokens, environment fields, and recipe parameter blocks are excluded from saved progress. Resuming a System Upgrade that passed Scope automatically reruns the dry-run preflight. A saved Execute step resumes at Backups and requires fresh confirmation. If preflight fails, the wizard returns to Scope with the saved options available for retry.
 The Debug panel keeps the last 20 captured API errors and offers **Copy latest**, **Copy all**, **Export JSON** (`lizard-debug-<timestamp>.json`, format `lizard.debug-export.v1`), and **Clear**. Exports redact password/secret/token/API-key/cookie-like keys.
 In Settings, use **Save a copy** to create a named fast-action profile from the current selection and order. Switch profiles using **Active profile**. Selection changes, drag-and-drop, and the ↑ / ↓ buttons update the active profile. Profiles and the active selection are stored in this browser under `lizard.fast-action-profiles.v1`. Existing `lizard.fast-actions.v1` preferences become the **Default** profile.
-The UI now includes an xterm.js-powered **Terminal** app for host shells and a recursive per-container **Terminal** sub-app; both use server-managed terminal sessions (`/terminal/sessions*`) so delegated token scope and OS-user mapping are enforced server-side.
+The UI now includes an xterm.js-powered **Terminal** app for host shells and a recursive per-container **Terminal** sub-app; both use server-managed terminal sessions (`/terminal/sessions*`), over a WebSocket where possible and polling otherwise, so delegated token scope and OS-user mapping are enforced server-side.
 
 Open **Backups** from the control deck to find accessible archives, including archives for containers that have been deleted. A container’s **Backups** sub-app filters this list and can queue a new export. Refresh the list after the export completes. **Verify** checks integrity without importing, **Download** streams the encrypted archive, and **Restore** asks for an unused destination name and confirmation. The UI shows the Fortress request ID for queued exports and completed verification and restore operations. The same API permissions and scope checks apply through the UI.
 
@@ -1064,6 +1064,34 @@ Body:
 ```
 - Updates PTY geometry for responsive terminal rendering.
 
+#### `WEBSOCKET /terminal/sessions/{session_id}/stream`
+- Carries output, input, and resizes over one connection instead of polling. It needs the same headers, permissions, and session ownership as the routes above, and a refused handshake returns the same HTTP status and JSON body.
+- Binary messages are raw terminal bytes in both directions. The client can send `{"type": "resize", "cols": 140, "rows": 40}` as text. The server sends `{"type": "exit", "exit_code": 0}` when the shell ends.
+- Close code `1000` follows an exit. Errors use `4000` plus the HTTP status: `4401` or `4403` when the token expires or loses access, `4404` when the session is closed, and `4409` when a newer connection takes the session over.
+- Access is checked before each message from the client and every two seconds. Messages can be at most `FORTRESS_TERMINAL_WRITE_LIMIT_BYTES` (default `65536`) long.
+- Closing the connection leaves the session open. Connect again or use the other routes to continue. The audit register records each stream as `terminal_session_stream`.
+
+Lizard UI uses the stream through its own server, so the token stays there. It accepts only same-origin connections from a signed-in UI session, and closes them when that session ends. If the connection cannot be opened or is lost, the Terminal app returns to polling. A reverse proxy in front of Lizard UI must forward WebSocket upgrades to avoid polling. In nginx:
+
+```nginx
+# In the http block
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# In the server block
+location / {
+    proxy_pass http://127.0.0.1:8090;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+}
+```
+
+From a shell, `fortress-cli.py terminal open --attach` opens a session and connects your terminal to it. `terminal attach <session_id>` connects to one that is already open. Press Ctrl-] to detach.
+
 #### `DELETE /terminal/sessions/{session_id}`
 - Closes the terminal session and returns close metadata (`exit_code`, byte counters, reason).
 
@@ -1612,7 +1640,7 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 
 `fortress-cli.py` is a companion script that securely stores API credentials, automates the HTTPS calls to the server, and handles encrypted backup archives.
 
-Common helpers include `recipes *`, `sites *`, `migrations *`, `system upgrade`, `system update-reload`, `tls renew`, and `terminal open|read|write|resize|close|recordings|recording` for one-command maintenance flows.
+Common helpers include `recipes *`, `sites *`, `migrations *`, `system upgrade`, `system update-reload`, `tls renew`, and `terminal open|attach|read|write|resize|close|recordings|recording` for one-command maintenance flows.
 
 1. Run `python fortress-cli.py setup --server https://fortress.example.com:8443` to generate a 4096‑bit RSA keypair (protected by a passphrase) and enter the API master key, delegated user token, and/or backup password. Everything is saved under `~/.fortress-cli` (override via `FORTRESS_HOME`).
 2. Subsequent commands unlock the private key (either interactively or via `--passphrase`/`FORTRESS_PASSPHRASE`) and reuse the stored credentials:
@@ -1625,7 +1653,7 @@ Common helpers include `recipes *`, `sites *`, `migrations *`, `system upgrade`,
    - `python fortress-cli.py firewall status|rules|apply|rollback|ddos ...`
    - `python fortress-cli.py sites list|create|deploy|backup|rollback|logs|health|restart ...`
    - `python fortress-cli.py migrations status|plan|apply|rollback|ledger ...`
-   - `python fortress-cli.py terminal open|read|write|resize|close|recordings|recording ...`
+   - `python fortress-cli.py terminal open|attach|read|write|resize|close|recordings|recording ...`
    - `python fortress-cli.py system update-reload --mode auto` (add `--no-auto-stash` only when you want dirty-tree pulls to fail instead of stashing)
 3. Download an encrypted archive by its listed filename. Use `python fortress-cli.py backup verify ./foo.enc` to check integrity or `python fortress-cli.py backup decrypt ./foo.enc --output ./foo.tar.gz` to write a private decrypted archive. The verify and decrypt commands work offline with the backup password.
 

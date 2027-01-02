@@ -2030,6 +2030,29 @@ paths:
                   exit_code:
                     type: integer
                     nullable: true
+  /terminal/sessions/{session_id}/stream:
+    get:
+      summary: Carry a terminal session over a WebSocket
+      description: >-
+        WebSocket handshake. Binary messages are terminal bytes in both directions. The client can send
+        {"type": "resize", "cols": 140, "rows": 40} as text, and the server sends {"type": "exit", "exit_code": 0}
+        when the shell ends. Close code 1000 follows an exit. Errors use 4000 plus the HTTP status.
+      tags: [Terminal]
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "101":
+          description: The connection carries the terminal session
+        "401":
+          description: Missing, unknown, or expired credential
+        "403":
+          description: Missing permission or container scope
+        "404":
+          description: The session does not exist or belongs to another credential
   /terminal/sessions/{session_id}/input:
     post:
       summary: Send terminal input bytes

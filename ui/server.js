@@ -8,6 +8,7 @@ import fsPromises from "fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createAppRegistry } from "./app-manifests.js";
+import { acceptTerminalStream, routeUpgrades } from "./terminal-stream.js";
 
 let fetchFn;
 let dispatcher;
@@ -774,6 +775,15 @@ async function ensureAdminAuthorized(req, res) {
   }
   req.adminSession = session;
   return true;
+}
+
+/** Repeat the admin gate for a connection that outlives its request. */
+async function isAdminCurrent(req) {
+  const { users, _error: error } = await loadAdminStore();
+  if (error) return false;
+  return Object.keys(users).length === 0
+    ? !req.adminSession && Boolean(getSessionToken(req))
+    : Boolean(req.adminSession) && getAdminSession(req, users) === req.adminSession;
 }
 
 function resolveAuthMode(req) {
@@ -1904,6 +1914,20 @@ app.get(
   })
 );
 
+app.get(
+  "/api/terminal/sessions/:sessionId/stream",
+  asyncHandler(async (req, res) => {
+    const session = getSession(req);
+    const isCurrent = () => !req.adminSession?.revoked && getSession(req) === session;
+    const url = new URL(`/terminal/sessions/${encodeURIComponent(req.params.sessionId)}/stream`, API_URL);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    await acceptTerminalStream(req, res, {
+      url, headers: authHeaders(session?.token), insecureTls: INSECURE_TLS, isCurrent,
+      isAuthorized: async () => isCurrent() && (!ADMIN_ENABLED || await isAdminCurrent(req)),
+    });
+  })
+);
+
 app.post(
   "/api/terminal/sessions/:sessionId/input",
   asyncHandler(async (req, res) => {
@@ -2601,6 +2625,7 @@ async function start() {
   const listener = app.listen(PORT, HOST, () => {
     console.log(`Lizard UI listening on http://${HOST}:${listener.address().port}`);
   });
+  routeUpgrades(listener, app);
 }
 
 start().catch((err) => {

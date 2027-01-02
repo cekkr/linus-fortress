@@ -25,9 +25,9 @@ from pathlib import Path
 from typing import Optional, List, Dict, Literal, Set, Union, Any, Tuple
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Query, Response, UploadFile
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Query, Response, UploadFile, WebSocket
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from fortress import api_tokens
@@ -213,6 +213,7 @@ from fortress.hosts import (
 )
 from fortress.terminal import TerminalSessionManager, normalize_unix_username
 from fortress.terminal_recording import Recording, RecordingStore
+from fortress.terminal_stream import TerminalStream
 
 
 def _parse_signing_key_list(value: Optional[str]) -> List[str]:
@@ -359,7 +360,7 @@ class RequestAuditMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
 
@@ -374,15 +375,21 @@ class RequestAuditMiddleware:
             endpoint = getattr(scope.get("route"), "path", None) or "<unmatched>"
             await run_in_threadpool(
                 command_logger.log, context["actor"], endpoint, "request", "http_request",
-                None, {"method": scope["method"], "status_code": status_code},
+                None, {"method": scope.get("method", "WEBSOCKET"), "status_code": status_code},
                 "error" if status_code >= 400 else "success", request_id,
             )
 
         async def send_with_audit(message):
             nonlocal recorded
-            if message["type"] == "http.response.start":
-                await record(message["status"])
+            # A WebSocket is accepted, refused with an HTTP response, or closed before either, which sends a 403.
+            status_code = {
+                "http.response.start": message.get("status"), "websocket.http.response.start": message.get("status"),
+                "websocket.accept": 101, "websocket.close": 403,
+            }.get(message["type"])
+            if status_code and not recorded:
+                await record(status_code)
                 recorded = True
+            if status_code and message["type"] != "websocket.close":
                 message["headers"] = [
                     *message.get("headers", []), (b"x-fortress-request-id", request_id.encode("ascii")),
                 ]
@@ -1858,6 +1865,32 @@ def read_terminal_session_output(
         "running": bool(result.get("running")),
         "exit_code": result.get("exit_code"),
     }
+
+
+@app.websocket("/terminal/sessions/{session_id}/stream")
+async def stream_terminal_session(websocket: WebSocket, session_id: str):
+    """Carry output, input, and resizes over one connection. The HTTP routes keep working as the fallback."""
+    metadata: Dict[str, Any] = {}
+
+    def check() -> Tuple[str, bool]:
+        _, owner_id, allow_any, described = _authorize_terminal_session_access(
+            "terminal_session_stream", session_id,
+            websocket.headers.get("x-api-key"), websocket.headers.get("x-user-token"),
+        )
+        metadata.update(described)
+        return owner_id, allow_any
+
+    try:
+        access = await run_in_threadpool(check)
+    except HTTPException as exc:
+        await websocket.send_denial_response(JSONResponse({"detail": exc.detail}, exc.status_code, exc.headers))
+        return
+    await websocket.accept()
+    result = await TerminalStream(websocket, terminal_manager, session_id, check, access).run()
+    await run_in_threadpool(
+        audit_api, "terminal_session_stream", metadata.get("container_name") or "host",
+        {**result, "recording_id": metadata.get("recording_id")}, "error" if "status_code" in result else "success",
+    )
 
 
 @app.post("/terminal/sessions/{session_id}/input")
@@ -5500,4 +5533,8 @@ def restore_container(file: UploadFile, container_name: str, x_api_key: Optional
 
 if __name__ == "__main__":
     # In production, run behind a real webserver or use SSL context here
-    uvicorn.run(app, host=HOST_INTERFACE, port=HOST_PORT, access_log=False, ssl_keyfile="/etc/fortress/ssl/key.pem", ssl_certfile="/etc/fortress/ssl/cert.pem")
+    uvicorn.run(
+        app, host=HOST_INTERFACE, port=HOST_PORT, access_log=False,
+        ssl_keyfile="/etc/fortress/ssl/key.pem", ssl_certfile="/etc/fortress/ssl/cert.pem",
+        ws_max_size=terminal_manager.write_limit_bytes, ws_per_message_deflate=False,
+    )
