@@ -162,6 +162,7 @@ test("local UI + remote API config allows admin bootstrap and delegated session"
       can_manage_shared_mounts: false,
       can_read_container_accounts: false,
       can_manage_container_accounts: false,
+      can_read_terminal_recordings: false,
       package_inventory: "none",
     });
     const apps = await fetchJson(`${baseUrl}/api/apps`, { headers });

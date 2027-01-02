@@ -68,7 +68,7 @@ The system assumes capable adversaries and focuses on least privilege, scoped cr
 ## Authentication
 
 - `X-API-Key`: optional centralized master key with unrestricted access, best used only during bootstrap (set `FORTRESS_API_KEY` or `API_SECRET_KEY`). Disable it long-term to reduce blast radius.
-- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_inventory_read`, `user_management`, `connectivity_read`, `connectivity`, `shared_mount_read`, `shared_mount_host_path`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `tls_dns_issue`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`) and optional `allowed_containers` scope.
+- `X-User-Token`: delegated token created via `/api-users` endpoints. Each token carries its own permissions (`manage_containers`, `manage_routing`, `access_control`, `user_inventory_read`, `user_management`, `connectivity_read`, `connectivity`, `shared_mount_read`, `shared_mount_host_path`, `manage_backups`, `restore_container`, `restore_external_backup`, `api_user_admin`, `firewall_admin`, `package_read`, `package_manage`, `recipes_manage`, `recipes_catalog_read`, `recipes_apply`, `read_status`, `vm_read`, `vm_manage`, `vm_import`, `host_read`, `host_manage`, `sites_read`, `sites_manage`, `sites_deploy_local`, `tls_dns_issue`, `migration_admin`, `upgrade_history_read`, `terminal_host`, `terminal_container`, optional `terminal_root`, optional `terminal_impersonate`, `terminal_recording_read`) and optional `allowed_containers` scope.
 - Either header grants access; if both are provided the master key takes precedence. Tokens scoped to containers must match the container(s) referenced by the request payload.
 - Delegated tokens may carry an expiry (`expires_at`, set at creation with `ttl_seconds`/`expires_at` or later via `PUT /api-users/{token}`). Tokens without one never expire. An unparseable `expires_at` is treated as expired.
 - New delegated tokens are stored as SHA-256 verifiers. Save the bearer token when you create it. Use the public `token_id` from the creation or list response for later management. API user administration requires `api_user_admin` and unrestricted container scope.
@@ -797,6 +797,7 @@ Body:
   - `allow_user_override`: allow request-time `requested_os_user`.
   - `allowed_shells`: optional shell path allowlist (intersected with global `FORTRESS_TERMINAL_ALLOWED_SHELLS`).
   - `default_shell`: default shell when the client does not provide one.
+  - `record_sessions`: [record](#terminal-recordings) the sessions this token opens (default `false`).
 
 #### `GET /api-users` (permission `api_user_admin`)
 - Lists public `token_id`, `username`, `permissions`, scope, `created_at`, `expires_at`, and a computed `expired` flag. The response uses `Cache-Control: no-store`.
@@ -1065,6 +1066,26 @@ Body:
 
 #### `DELETE /terminal/sessions/{session_id}`
 - Closes the terminal session and returns close metadata (`exit_code`, byte counters, reason).
+
+#### Terminal recordings
+
+Recording is off by default. Turn it on for one token with `record_sessions` in its `terminal_host` or `terminal_container` policy, or for every session, including those opened with the master key, by setting `FORTRESS_TERMINAL_RECORDING=1`. A recorded session returns its `recording_id` when it opens, and Lizard UI shows **recorded** next to the connection status.
+
+- `GET /terminal/recordings` (permission `terminal_recording_read`) lists recordings, newest first. It accepts `container_name` and `limit` (1–500, default 50). `status` is `recording`, `complete`, or `interrupted` if the API died during the session.
+- `GET /terminal/recordings/{recording_id}/cast` (permission `terminal_recording_read`) returns the recording as an asciicast v2 file, which `asciinema play` can also show. Tokens limited to certain containers can read only recordings of those containers, and none of the host. Every read is audited.
+- In Lizard UI, open the host or container **Terminal** app and select **Load recordings**, then **Replay**. Pauses are shortened to one second. The CLI offers `terminal recordings [--container NAME]` and `terminal recording ID [--output FILE]`. Without `--output` it prints plain text, because the control codes in a recording could manipulate your own terminal.
+
+What a recording contains:
+
+- Only terminal output is saved. Commands appear because the shell echoes them. Passwords typed at a prompt that hides them do not appear.
+- Common forms of secrets are replaced with `[redacted]` before the line is written: `PASSWORD=` and similar assignments, `--token` options, authorization headers, database client passwords, passwords in URLs, password hashes, well-known token formats, and private key blocks. A redacted line loses its colors. Redaction cannot recognize every secret, so give `terminal_recording_read` only to people who may see what was on the screen.
+- Files are kept in `/var/lib/fortress/terminal-recordings`, which only the API's user can read. They are part of host backups. Recordings older than `FORTRESS_TERMINAL_RECORDING_RETENTION_DAYS` are deleted when a recorded session starts or the list is read.
+- When a session ends, the audit register stores the SHA-256 hash of its recording. With [audit log delivery](#audit-log-delivery) set up, you can compare a recording with the hash on the collector to detect later changes.
+- If a session must be recorded and cannot be, it does not start (`503`). It is closed if the recording reaches `FORTRESS_TERMINAL_RECORDING_MAX_BYTES` or the disk fills up. Recording does not start with less than 256 MB of free space.
+
+Commands entered in a recorded session are also compared with patterns for reverse shells, downloads piped into a shell, log tampering, disabled protections, account changes, and access to credentials. A match is audited as `terminal_alert` and sent to the [alert webhook](#alert-webhook) as `terminal.suspicious_command`. Each kind is reported once per session, without the command itself.
+
+Treat recordings and these alerts as a record of ordinary use. Someone who wants to avoid them can, for example by putting commands into a script, and a root shell on the host can delete recordings. Processes that outlive the shell are not recorded.
 
 ### Firewall Management (permission `firewall_admin`)
 
@@ -1465,8 +1486,9 @@ Set `FORTRESS_ALERT_WEBHOOK_URL`, and preferably `FORTRESS_ALERT_WEBHOOK_SECRET`
 | `host_backup.overdue`, `host_backup.recovered` | The last good host backup is older than `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS`, or a new one succeeds |
 | `audit_export.overdue`, `audit_export.recovered` | The collector has not confirmed audit events within `FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES`, or it has caught up. See [Audit log delivery](#audit-log-delivery) |
 | `audit_register.changed` | Exported audit events were changed or removed on the host |
+| `terminal.suspicious_command` | A command in a [recorded terminal session](#terminal-recordings) matches a suspicious pattern |
 
-Recipe events are sent by the API. The others need the alert timer, which checks the host every minute. Install it after you set the webhook URL:
+Recipe and terminal events are sent by the API. The others need the alert timer, which checks the host every minute. Install it after you set the webhook URL:
 
 ```bash
 sudo install -m 0644 scripts/systemd/fortress-alert-check.{service,timer} /etc/systemd/system/
@@ -1480,7 +1502,7 @@ sudo systemctl enable --now fortress-alert-check.timer
 - The timer uses the default Monitoring thresholds. Override them in `/etc/fortress/fortress.env` with `FORTRESS_ALERT_HOST_MEMORY_PERCENT`, `FORTRESS_ALERT_HOST_DISK_PERCENT`, `FORTRESS_ALERT_HOST_LOAD_PER_CPU`, `FORTRESS_ALERT_CONTAINER_MEMORY_PERCENT`, `FORTRESS_ALERT_CONTAINER_DISK_PERCENT`, and `FORTRESS_ALERT_CONTAINER_PROCESSES`. Thresholds in a `GET /monitoring/resources` query change only that response and never send an alert.
 - Each check adds a sample to the monitoring history, so the default 120 samples cover two hours.
 - If LXD cannot be read, the check still covers the host, leaves container alerts as they were, and ends with the unit in the failed state. A container that was stopped or deleted counts as recovered.
-- Every event has `delivery_id`, `event`, `occurred_at`, and `request_id`. Timer events use the run ID from the systemd journal as `request_id`. Recipe events add `container_name`, `recipe_name`, `failed_runs`, `threshold`, and `run_id`. Resource events add `scope`, `container_name` for containers, `type`, and `since`. Unless they report a recovery, they also carry `message` and the measured values. Health-check output is left out.
+- Every event has `delivery_id`, `event`, `occurred_at`, and `request_id`. Timer events use the run ID from the systemd journal as `request_id`. Recipe events add `container_name`, `recipe_name`, `failed_runs`, `threshold`, and `run_id`. Terminal events add `scope`, `container_name` for containers, `type`, `recording_id`, `actor`, and `os_user`. Resource events add `scope`, `container_name` for containers, `type`, and `since`. Unless they report a recovery, they also carry `message` and the measured values. Health-check output is left out.
 - With a secret set, `X-Fortress-Signature` is `sha256=` followed by the HMAC-SHA256 of `X-Fortress-Timestamp`, a period, and the raw body. Receivers should compare it in constant time and reject old timestamps.
 - The endpoint must use HTTPS, or HTTP on `127.0.0.1` or `[::1]`. Redirects are not followed.
 - Alerts wait in `/var/lib/fortress/alerts.json` until they are delivered, so they survive an API restart. Connection errors, `429`, and `5xx` are tried three times, then again after one minute and at growing intervals up to an hour. Other responses are final. Alerts are dropped after three days, or when more than 500 are waiting.
@@ -1577,6 +1599,8 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 - `FORTRESS_ALERT_WEBHOOK_URL` and `FORTRESS_ALERT_WEBHOOK_SECRET` configure [signed delivery](#alert-webhook) of recipe health, resource, and host backup alerts. `FORTRESS_ALERT_HOST_*` and `FORTRESS_ALERT_CONTAINER_*` set the thresholds of the alert timer.
 - `FORTRESS_HOST_BACKUP_MAX_AGE_HOURS` raises a Monitoring alert when the last successful [scheduled host backup](#scheduled-host-backup) is older than this many hours. The default `0` disables the check.
 - `FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES` raises a Monitoring alert when the log collector has not confirmed [audit events](#audit-log-delivery) within this many minutes. The default `0` disables the check.
+- `FORTRESS_TERMINAL_RECORDING=1` [records](#terminal-recordings) every terminal session. By default, only tokens with `record_sessions` are recorded.
+- `FORTRESS_TERMINAL_RECORDING_RETENTION_DAYS` (default `30`, `0` keeps recordings forever) and `FORTRESS_TERMINAL_RECORDING_MAX_BYTES` (default 64 MiB per session) limit the space that recordings use.
 - `FORTRESS_UPDATE_BRANCH` and `FORTRESS_UPDATE_SIGNERS_FILE` set the [update policy](#post-systemupdate-reload-permission-migration_admin) for update-reload and `restart.sh`.
 - `FORTRESS_RESTORE_MAX_BYTES` checks `POST /restore` uploads in bytes (default `0` = unlimited). V2 decryption reads bounded chunks while legacy Fernet decryption reads the whole archive into memory.
 - `FORTRESS_VM_ROOT` (default `/var/lib/fortress/vms`) is the directory that must contain every VM `vm_dir`/`disk_path`; it is read per request.
@@ -1588,7 +1612,7 @@ Register only a trusted standalone QCOW2 disk from a stopped VM. Flatten disk ch
 
 `fortress-cli.py` is a companion script that securely stores API credentials, automates the HTTPS calls to the server, and handles encrypted backup archives.
 
-Common helpers include `recipes *`, `sites *`, `migrations *`, `system upgrade`, `system update-reload`, `tls renew`, and `terminal open|read|write|resize|close` for one-command maintenance flows.
+Common helpers include `recipes *`, `sites *`, `migrations *`, `system upgrade`, `system update-reload`, `tls renew`, and `terminal open|read|write|resize|close|recordings|recording` for one-command maintenance flows.
 
 1. Run `python fortress-cli.py setup --server https://fortress.example.com:8443` to generate a 4096‑bit RSA keypair (protected by a passphrase) and enter the API master key, delegated user token, and/or backup password. Everything is saved under `~/.fortress-cli` (override via `FORTRESS_HOME`).
 2. Subsequent commands unlock the private key (either interactively or via `--passphrase`/`FORTRESS_PASSPHRASE`) and reuse the stored credentials:
@@ -1601,7 +1625,7 @@ Common helpers include `recipes *`, `sites *`, `migrations *`, `system upgrade`,
    - `python fortress-cli.py firewall status|rules|apply|rollback|ddos ...`
    - `python fortress-cli.py sites list|create|deploy|backup|rollback|logs|health|restart ...`
    - `python fortress-cli.py migrations status|plan|apply|rollback|ledger ...`
-   - `python fortress-cli.py terminal open|read|write|resize|close ...`
+   - `python fortress-cli.py terminal open|read|write|resize|close|recordings|recording ...`
    - `python fortress-cli.py system update-reload --mode auto` (add `--no-auto-stash` only when you want dirty-tree pulls to fail instead of stashing)
 3. Download an encrypted archive by its listed filename. Use `python fortress-cli.py backup verify ./foo.enc` to check integrity or `python fortress-cli.py backup decrypt ./foo.enc --output ./foo.tar.gz` to write a private decrypted archive. The verify and decrypt commands work offline with the backup password.
 

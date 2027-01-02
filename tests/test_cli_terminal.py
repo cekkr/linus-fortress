@@ -2,6 +2,7 @@ import base64
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -50,6 +51,36 @@ class CliTerminalTests(unittest.TestCase):
                 client.request.assert_called_once_with(*call, auth_override=None, **body)
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
             self.parser.parse_args(["sites", "recovery", "app", "--restore", "a", "--discard", "a"])
+
+    def test_recordings_are_listed_printed_without_control_codes_and_saved(self) -> None:
+        cast = '{"version": 2}\n[0.5, "o", "$ l\x1b]0;evil\\u0007s\\b\\u001b[Ks\\r\\n"]\n[0.9, "r", "90x30"]\n[1, "o", "end"]\n'
+        cast = cast.replace("\x1b", "\\u001b")
+        client = mock.Mock()
+        client.request.return_value = {"recordings": []}
+
+        def download(endpoint, destination, auth_override):
+            self.assertEqual(endpoint, "/terminal/recordings/a%2Fb/cast")
+            destination.write_text(cast)
+            return destination
+
+        client.stream_download.side_effect = download
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "saved.cast"
+            printed = []
+            for options in (["recordings", "--container", "alpha"], ["recording", "a/b"], ["recording", "a/b", "--output", str(saved)]):
+                args = self.parser.parse_args(["terminal", *options])
+                with (
+                    mock.patch.object(self.module, "load_config", return_value={}),
+                    mock.patch.object(self.module, "FortressClient", return_value=client),
+                    mock.patch("builtins.print", side_effect=lambda text: printed.append(text)),
+                ):
+                    args.func(args)
+            self.assertEqual(saved.read_text(), cast)
+            self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        client.request.assert_called_once_with(
+            "GET", "/terminal/recordings", params={"limit": 50, "container_name": "alpha"}, auth_override=None,
+        )
+        self.assertEqual(printed[1:3], ["     0.500  $ ls", "     1.000  end"])
 
     def test_terminal_open_builds_payload(self) -> None:
         args = self.parser.parse_args(

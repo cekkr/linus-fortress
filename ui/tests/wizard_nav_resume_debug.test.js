@@ -44,6 +44,7 @@ function startStubApi(port, options = {}) {
   const {
     tokenExpiry = false, imagePresets = false, catalogRemotes = ["ubuntu"], upgradeHistory = false, packageInventory = false,
     containerRecipes = false, containerNetwork = false, proxyInventory = false, containerAccounts = false, sharedMounts = false,
+    terminalRecordings = false,
   } = options;
   const upgrades = [];
   const vmQueries = [];
@@ -72,8 +73,9 @@ function startStubApi(port, options = {}) {
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
     const { pathname } = url;
     if (pathname === "/status") {
-      const credential = tokenExpiry || upgradeHistory || packageInventory || proxyInventory || containerAccounts || sharedMounts
+      const credential = tokenExpiry || upgradeHistory || packageInventory || proxyInventory || containerAccounts || sharedMounts || terminalRecordings
         ? {
+          can_read_terminal_recordings: terminalRecordings && req.headers["x-user-token"] === "test-session",
           type: "delegated", expires_at: "2099-01-01T00:00:00Z", can_list_tokens: tokenExpiry,
           can_read_upgrade_history: upgradeHistory && req.headers["x-user-token"] === "test-session",
           can_read_proxy_inventory: proxyInventory && req.headers["x-user-token"] === "test-session",
@@ -274,6 +276,22 @@ function startStubApi(port, options = {}) {
       } else {
         jsonResponse(res, { migrations: [] });
       }
+      return;
+    }
+    if (terminalRecordings && pathname === "/terminal/recordings") {
+      const entry = { container_name: null, os_user: "ops", started_at: "2026-12-30T10:00:00Z" };
+      jsonResponse(res, { total: 2, recordings: [
+        { ...entry, id: "a".repeat(32), actor: "<b>bob</b>", status: "complete", duration_seconds: 61.2, alerts: ["log_tampering"] },
+        { ...entry, id: "b".repeat(32), actor: "eve", status: "interrupted", duration_seconds: null, alerts: [] },
+      ] });
+      return;
+    }
+    if (terminalRecordings && pathname === `/terminal/recordings/${"a".repeat(32)}/cast`) {
+      res.setHeader("Content-Type", "application/x-asciicast");
+      res.end([
+        { version: 2, width: 90, height: 20 }, [0.1, "o", "$ echo first\r\nfirst\r\n"], [0.2, "r", "100x22"],
+        ...Array.from({ length: 30 }, (_, index) => [60 * (index + 1), "o", `later ${index}\r\n`]),
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n");
       return;
     }
     if (pathname === "/system/upgrade/history" && upgradeHistory) {
@@ -935,6 +953,59 @@ test("Settings loads upgrade history, refreshes outcomes, and respects delegated
     await limited.waitForSelector('[aria-label="API credentials"]');
     assert.equal(await limited.$(history), null);
     assert.equal(await limited.evaluate(async () => (await fetch("/api/system/upgrade/history")).status), 403);
+  } finally {
+    await browser?.close();
+    harness.proc.kill("SIGTERM");
+    harness.api.server.close();
+  }
+});
+
+test("Terminal recordings are listed, replayed, and hidden without the permission", async (t) => {
+  const puppeteer = await loadPuppeteer(t);
+  if (!puppeteer) return;
+  const harness = await launchHarness({ terminalRecordings: true });
+  let browser;
+  try {
+    browser = await puppeteer.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const open = async (context, token) => {
+      const page = await context.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      await page.goto(`http://127.0.0.1:${harness.uiPort}`, { waitUntil: "networkidle0" });
+      await login(page, token);
+      await page.locator('.app-card[data-node-id="terminal"] .card-icon-button').click();
+      await page.waitForSelector("#terminal-mount .xterm");
+      return page;
+    };
+    const page = await open(browser);
+    const section = '[aria-label="Terminal recordings"]';
+    await page.locator(`${section} [data-action-id="terminal-recordings"]`).click();
+    await page.waitForSelector(`${section} [data-recording-id]`);
+    const rows = await page.$$eval(`${section} [data-recording-id]`, (items) => items.map((item) => item.textContent));
+    assert.match(rows[0], /<b>bob<\/b> as ops on host[\s\S]*Complete[\s\S]*61\.2 s[\s\S]*log tampering/);
+    assert.match(rows[1], /Interrupted/);
+
+    const screenText = () => page.evaluate(() => {
+      const buffer = terminalRuntime.term.buffer.active;
+      return Array.from({ length: buffer.length }, (_, index) => buffer.getLine(index).translateToString(true)).join("\n");
+    });
+    const replay = `${section} [data-recording-id^="a"] [data-action-id="terminal-replay"]`;
+    await page.locator(replay).click();
+    await page.waitForFunction(() => terminalRuntime.term.cols === 100);
+    assert.match(await screenText(), /\$ echo first\nfirst/);
+    assert.doesNotMatch(await screenText(), /later 29/);
+    // Skipping shows the remaining 30 minutes at once.
+    await page.locator(`${section} [data-action-id="terminal-replay-skip"]`).click();
+    await page.waitForSelector(replay, { timeout: 5000 });
+    assert.match(await screenText(), /later 0\n[\s\S]*later 29\n[\s\S]*\[end of recording\]/);
+
+    // Leaving the app stops a replay.
+    await page.locator(replay).click();
+    await page.waitForSelector(`${section} [data-action-id="terminal-replay-skip"]`);
+    await page.evaluate(() => selectNode("settings"));
+    await page.waitForFunction(() => terminalRuntime.replay === null);
+
+    const limited = await open(await browser.createBrowserContext(), "limited-session");
+    assert.equal(await limited.$(section), null);
   } finally {
     await browser?.close();
     harness.proc.kill("SIGTERM");

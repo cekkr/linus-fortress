@@ -60,6 +60,8 @@ const state = {
     lastCols: null,
     lastRows: null,
     error: null,
+    recorded: false,
+    recordings: null,
   },
   systemUpgrade: {
     lastPreflight: null,
@@ -338,7 +340,9 @@ let terminalResizeTimer = null;
 let terminalResizeObserver = null;
 const terminalRuntime = {
   term: null,
+  replay: null,
 };
+const REPLAY_MAX_PAUSE_MS = 1000;
 const FAST_ACTION_OPTIONS = [
   {
     id: "refresh",
@@ -2565,6 +2569,7 @@ function renderAppHome(node) {
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderAlertDelivery(state.monitoring?.alert_webhook) : ""}
       ${node?.id === "monitoring" && !state.monitoringRequest ? renderMonitoringSignals(state.monitoring) : ""}
       ${node?.id === "settings" ? renderUpgradeHistory() : ""}
+      ${renderTerminalRecordings(node)}
       ${node?.id === "settings" ? renderImagePresetSettings() : ""}
       ${node?.id === "settings" ? renderTokenSettings() : ""}
       ${renderPackageInventory(node)}
@@ -6816,7 +6821,7 @@ function terminalSessionStatusLine(node) {
     return `Connecting to ${scope}...`;
   }
   if (state.terminal.connected && state.terminal.running) {
-    return `Connected to ${scope} • live`;
+    return `Connected to ${scope} • live${state.terminal.recorded ? " • recorded" : ""}`;
   }
   if (state.terminal.connected && !state.terminal.running) {
     const code = state.terminal.exitCode === null || state.terminal.exitCode === undefined ? "unknown" : state.terminal.exitCode;
@@ -6843,6 +6848,9 @@ function updateTerminalPreviewStatus(node) {
   const connectBtn = elements.preview.querySelector("[data-action-id='terminal-connect']");
   const disconnectBtn = elements.preview.querySelector("[data-action-id='terminal-disconnect']");
   const clearBtn = elements.preview.querySelector("[data-action-id='terminal-clear']");
+  for (const button of elements.grid.querySelectorAll("[data-action-id='terminal-replay']")) {
+    button.disabled = state.terminal.connecting || state.terminal.connected;
+  }
   if (connectBtn) {
     connectBtn.disabled = state.terminal.connecting || (state.terminal.connected && state.terminal.running);
   }
@@ -6867,7 +6875,7 @@ function scheduleTerminalResize() {
 async function terminalResizeSession() {
   const mount = document.getElementById("terminal-mount");
   const term = terminalRuntime.term;
-  if (!mount || !term) {
+  if (!mount || !term || terminalRuntime.replay) {
     return;
   }
   const size = estimateTerminalSize(mount);
@@ -6946,7 +6954,143 @@ async function flushTerminalInput() {
   }
 }
 
+function terminalRecordingScope(node) {
+  const target = terminalTargetForNode(node);
+  return target && state.auth.credential?.can_read_terminal_recordings ? target : null;
+}
+
+function renderTerminalRecordings(node) {
+  const target = terminalRecordingScope(node);
+  if (!target) return "";
+  const view = state.terminal.recordings?.nodeId === node.id ? state.terminal.recordings : null;
+  const busy = state.terminal.connecting || state.terminal.connected;
+  const statuses = { recording: ["Recording", "running"], complete: ["Complete", ""], interrupted: ["Interrupted", "danger"] };
+  const rows = view?.entries?.map((entry) => {
+    const [label, tone] = statuses[entry.status] || ["Unknown", ""];
+    const replaying = view.replaying === entry.id;
+    const place = entry.container_name ? `container ${entry.container_name}` : "host";
+    return `<div class="event-item" data-recording-id="${escapeHtml(entry.id)}">
+      <div><strong>${escapeHtml(entry.actor)}</strong> as ${escapeHtml(entry.os_user)} on ${escapeHtml(place)}
+        <time datetime="${escapeHtml(entry.started_at)}">${escapeHtml(new Date(entry.started_at).toLocaleString())}</time>
+      </div>
+      <div class="card-meta">
+        <span class="pill ${tone}">${label}</span>
+        ${entry.duration_seconds === null ? "" : `<span class="pill">${escapeHtml(entry.duration_seconds)} s</span>`}
+        ${(entry.alerts || []).map((rule) => `<span class="pill danger">${escapeHtml(rule.replaceAll("_", " "))}</span>`).join("")}
+      </div>
+      <div class="card-actions">
+        ${replaying
+          ? '<button type="button" class="action ghost mini" data-action-id="terminal-replay-skip">Skip to end</button>'
+          : `<button type="button" class="action ghost mini" data-action-id="terminal-replay" data-recording="${escapeHtml(entry.id)}" ${busy ? "disabled" : ""}>Replay</button>`}
+      </div>
+    </div>`;
+  }).join("");
+  return `<section class="app-home-section" aria-label="Terminal recordings">
+    <div class="app-home-section-title">Terminal recordings</div>
+    <div class="card-actions">
+      <button type="button" class="action ghost" data-action-id="terminal-recordings" ${view?.loading ? "disabled" : ""}>
+        ${view?.loading ? "Loading…" : view?.entries ? "Refresh recordings" : "Load recordings"}
+      </button>
+    </div>
+    ${view?.error ? `<div class="event-item error" role="alert">${escapeHtml(view.error)}</div>` : ""}
+    ${view?.entries ? rows || '<div class="app-home-empty">No terminal recordings.</div>' : ""}
+    ${view?.entries && view.total > view.entries.length ? `<div>Showing the latest ${view.entries.length} of ${escapeHtml(view.total)}.</div>` : ""}
+  </section>`;
+}
+
+async function loadTerminalRecordings(node) {
+  const target = terminalRecordingScope(node);
+  if (!target) return;
+  const view = { nodeId: node.id, loading: true, entries: null, total: 0, error: null, replaying: null };
+  state.terminal.recordings = view;
+  const render = () => {
+    if (state.terminal.recordings === view && state.selectedId === node.id) renderGrid();
+  };
+  render();
+  try {
+    const query = target.containerName ? `?${new URLSearchParams({ container_name: target.containerName })}` : "";
+    const payload = await apiRequest(`/api/terminal/recordings${query}`);
+    view.entries = payload.recordings;
+    view.total = payload.total;
+  } catch (err) {
+    view.error = err.message || "Terminal recordings are unavailable";
+  } finally {
+    view.loading = false;
+    render();
+  }
+}
+
+function clearTerminalRecordings() {
+  if (!state.terminal.recordings) return;
+  const nodeId = state.terminal.recordings.nodeId;
+  state.terminal.recordings = null;
+  if (terminalRuntime.replay) {
+    terminalRuntime.replay = null;
+    terminalRuntime.term?.reset();
+  }
+  if (state.selectedId === nodeId) renderGrid();
+}
+
+async function replayTerminalRecording(node, recordingId) {
+  const view = state.terminal.recordings;
+  const term = terminalRuntime.term;
+  if (!terminalRecordingScope(node) || view?.nodeId !== node.id || !term) return;
+  if (state.terminal.connecting || state.terminal.connected) {
+    throw new Error("Disconnect the terminal before you replay a recording.");
+  }
+  const run = { skip: false, wake: null };
+  terminalRuntime.replay = run;
+  const current = () => terminalRuntime.replay === run && terminalRuntime.term === term;
+  view.replaying = recordingId;
+  view.error = null;
+  renderGrid();
+  try {
+    const cast = await apiRequest(`/api/terminal/recordings/${encodeURIComponent(recordingId)}/cast`);
+    if (!current()) return;
+    // A recording without events is a single JSON line, which apiRequest has already parsed.
+    const lines = typeof cast === "string" ? cast.split("\n") : [JSON.stringify(cast)];
+    const header = JSON.parse(lines[0]);
+    term.reset();
+    term.resize(header.width, header.height);
+    let previous = 0;
+    let batch = "";
+    const flush = async () => {
+      const data = batch;
+      batch = "";
+      if (data) await new Promise((resolve) => term.write(data, resolve));
+    };
+    for (const line of lines.slice(1)) {
+      if (!line) continue;
+      const [time, kind, data] = JSON.parse(line);
+      const pause = Math.min(REPLAY_MAX_PAUSE_MS, (time - previous) * 1000);
+      previous = time;
+      if ((!run.skip && pause > 0) || batch.length > 65536 || kind === "r") await flush();
+      if (!run.skip && pause > 0) {
+        await new Promise((resolve) => {
+          const timer = window.setTimeout(resolve, pause);
+          run.wake = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+      if (!current()) return;
+      if (kind === "o") batch += data;
+      if (kind === "r") term.resize(...data.split("x").map(Number));
+    }
+    await flush();
+    if (current()) term.write("\x1b[0m\r\n[end of recording]\r\n");
+  } catch (err) {
+    if (current()) view.error = err.message || "The recording could not be replayed";
+  } finally {
+    if (terminalRuntime.replay === run) terminalRuntime.replay = null;
+    if (!terminalRuntime.replay) view.replaying = null;
+    if (state.terminal.recordings === view && state.selectedId === node.id) renderGrid();
+  }
+}
+
 function stopTerminalRuntime(options = {}) {
+  terminalRuntime.replay = null;
   stopTerminalPolling();
   stopTerminalInputFlush();
   disposeTerminalResizeObserver();
@@ -7091,6 +7235,7 @@ async function connectTerminalSession(node) {
 
   const shellValue = shellInput ? String(shellInput.value || "").trim() : state.terminal.shell || "/bin/bash";
   const requestedOsUser = osUserInput ? String(osUserInput.value || "").trim() : state.terminal.requestedOsUser || "";
+  terminalRuntime.replay = null;
   state.terminal.shell = shellValue || "/bin/bash";
   state.terminal.requestedOsUser = requestedOsUser;
 
@@ -7114,6 +7259,7 @@ async function connectTerminalSession(node) {
       throw new Error("Terminal session did not return an id");
     }
     state.terminal.sessionId = session.session_id;
+    state.terminal.recorded = Boolean(session.recording_id);
     state.terminal.connected = true;
     state.terminal.running = true;
     state.terminal.exitCode = null;
@@ -7737,6 +7883,7 @@ function setAdminState(payload) {
     closeAdminSecurity();
     closeAdminActivity();
     clearUpgradeHistory();
+    clearTerminalRecordings();
     clearPackageInventories();
     clearRecipeViews();
     clearContainerNetwork();
@@ -7802,6 +7949,7 @@ function showAdminOverlay(message) {
   closeAdminSecurity();
   closeAdminActivity();
   clearUpgradeHistory();
+  clearTerminalRecordings();
   clearPackageInventories();
   clearRecipeViews();
   clearContainerNetwork();
@@ -8097,6 +8245,7 @@ function setAuthState(payload) {
   reconcileAccountViews();
   if (!state.auth.active || state.auth.credential?.package_inventory !== previousInventoryAccess) clearPackageInventories();
   if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
+  if (!state.auth.credential?.can_read_terminal_recordings) clearTerminalRecordings();
   if (!state.auth.active) {
     clearSiteHealth();
     clearMonitoringSnapshot();
@@ -8139,6 +8288,7 @@ function showAuthOverlay(message) {
   state.auth.session = false;
   state.auth.credential = null;
   clearUpgradeHistory();
+  clearTerminalRecordings();
   clearPackageInventories();
   clearRecipeViews();
   clearContainerNetwork();
@@ -8332,6 +8482,7 @@ async function handleLogout() {
   closeAdminSecurity();
   closeAdminActivity();
   clearUpgradeHistory();
+  clearTerminalRecordings();
   clearPackageInventories();
   clearRecipeViews();
   clearContainerNetwork();
@@ -9637,6 +9788,24 @@ async function handleAction(actionId, node, params = {}) {
     const selected = getNode(state.selectedId || state.rootId);
     if (selected && isTerminalNode(selected)) {
       updateTerminalPreviewStatus(selected);
+    }
+    return;
+  }
+
+  if (actionId === "terminal-recordings") {
+    await loadTerminalRecordings(getNode(state.selectedId));
+    return;
+  }
+
+  if (actionId === "terminal-replay") {
+    await replayTerminalRecording(getNode(state.selectedId), params.recording);
+    return;
+  }
+
+  if (actionId === "terminal-replay-skip") {
+    if (terminalRuntime.replay) {
+      terminalRuntime.replay.skip = true;
+      terminalRuntime.replay.wake?.();
     }
     return;
   }
@@ -10976,6 +11145,7 @@ async function loadGraph(options = {}) {
     }
     if (!state.auth.credential?.can_list_tokens) state.tokenInventory = null;
     if (!state.auth.credential?.can_read_upgrade_history) clearUpgradeHistory();
+    if (!state.auth.credential?.can_read_terminal_recordings) clearTerminalRecordings();
   }
   syncFortressStatusDebug();
   buildNodeIndex(state.nodes);

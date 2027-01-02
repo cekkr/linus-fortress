@@ -102,7 +102,7 @@ paths:
                   credential:
                     type: object
                     description: Metadata for the credential used on this request.
-                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, can_read_proxy_inventory, can_read_shared_mounts, can_manage_shared_mounts, can_read_container_accounts, can_manage_container_accounts, package_inventory]
+                    required: [type, expires_at, can_list_tokens, can_read_upgrade_history, can_read_proxy_inventory, can_read_shared_mounts, can_manage_shared_mounts, can_read_container_accounts, can_manage_container_accounts, can_read_terminal_recordings, package_inventory]
                     properties:
                       type:
                         type: string
@@ -132,6 +132,9 @@ paths:
                       can_manage_container_accounts:
                         type: boolean
                         description: Whether the credential has user_management. Container scope still applies.
+                      can_read_terminal_recordings:
+                        type: boolean
+                        description: Whether the credential has terminal_recording_read. Container scope still applies.
                       package_inventory:
                         type: string
                         enum: [none, containers, host_and_containers]
@@ -2107,6 +2110,60 @@ paths:
                     type: string
                   session:
                     type: object
+  /terminal/recordings:
+    get:
+      summary: List terminal recordings, newest first
+      description: Requires terminal_recording_read. Scoped credentials see only recordings of their containers.
+      tags: [Terminal]
+      parameters:
+        - in: query
+          name: container_name
+          schema:
+            type: string
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+      responses:
+        "200":
+          description: Terminal recordings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recordings, total]
+                properties:
+                  recordings:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TerminalRecording"
+                  total:
+                    type: integer
+                    description: Number of matching recordings, which can exceed the number returned.
+  /terminal/recordings/{recording_id}/cast:
+    get:
+      summary: Download a terminal recording
+      description: Requires terminal_recording_read. Recordings of the host require unrestricted container scope.
+      tags: [Terminal]
+      parameters:
+        - in: path
+          name: recording_id
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
+      responses:
+        "200":
+          description: Redacted recording in asciicast v2 format
+          content:
+            application/x-asciicast:
+              schema:
+                type: string
+        "404":
+          description: Recording not found
   /firewall/open:
     post:
       summary: Open host firewall port
@@ -4215,6 +4272,10 @@ components:
             type: string
         default_shell:
           type: string
+        record_sessions:
+          type: boolean
+          default: false
+          description: Record the sessions that this token opens.
     TerminalSessionCreateRequest:
       type: object
       properties:
@@ -4286,6 +4347,59 @@ components:
           type: integer
         output_bytes:
           type: integer
+        recording_id:
+          type: string
+          nullable: true
+          description: Set if the session is recorded.
+    TerminalRecording:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum: [recording, complete, interrupted]
+        actor:
+          type: string
+        request_id:
+          type: string
+          nullable: true
+          description: Request that opened the session.
+        target:
+          type: string
+          enum: [host, container]
+        container_name:
+          type: string
+          nullable: true
+        os_user:
+          type: string
+        shell:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+          nullable: true
+        duration_seconds:
+          type: number
+          nullable: true
+        bytes:
+          type: integer
+        sha256:
+          type: string
+          nullable: true
+        redactions:
+          type: integer
+        alerts:
+          type: array
+          items:
+            type: string
+            enum: [reverse_shell, download_and_run, log_tampering, protection_disabled, account_change, credential_access]
+        end_reason:
+          type: string
+          nullable: true
     ExternalAccessRule:
       type: object
       required:

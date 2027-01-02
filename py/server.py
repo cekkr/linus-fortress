@@ -27,7 +27,7 @@ from typing import Optional, List, Dict, Literal, Set, Union, Any, Tuple
 import uvicorn
 from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Query, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from fortress import api_tokens
@@ -212,6 +212,7 @@ from fortress.hosts import (
     probe_host,
 )
 from fortress.terminal import TerminalSessionManager, normalize_unix_username
+from fortress.terminal_recording import Recording, RecordingStore
 
 
 def _parse_signing_key_list(value: Optional[str]) -> List[str]:
@@ -267,6 +268,7 @@ RECIPE_HEALTH_HISTORY_MAX = max(1, int(os.environ.get("FORTRESS_RECIPE_HEALTH_HI
 RECIPE_HEALTH_ALERT_FAILURE_STREAK = max(0, int(os.environ.get("FORTRESS_RECIPE_HEALTH_ALERT_FAILURE_STREAK", "0") or "0"))
 HOST_BACKUP_MAX_AGE_HOURS = max(0, int(os.environ.get("FORTRESS_HOST_BACKUP_MAX_AGE_HOURS", "0") or "0"))
 AUDIT_EXPORT_MAX_AGE_MINUTES = max(0, int(os.environ.get("FORTRESS_AUDIT_EXPORT_MAX_AGE_MINUTES", "0") or "0"))
+TERMINAL_RECORDING_ALL = os.environ.get("FORTRESS_TERMINAL_RECORDING", "0").strip().lower() in ("1", "true", "yes", "on")
 RECIPE_BUNDLE_SIGNING_KEY = os.environ.get("FORTRESS_RECIPE_BUNDLE_SIGNING_KEY")
 RECIPE_BUNDLE_SIGNING_KEYS = _parse_signing_key_list(os.environ.get("FORTRESS_RECIPE_BUNDLE_SIGNING_KEYS"))
 
@@ -300,6 +302,8 @@ async def _lifespan(_: FastAPI):
     if ALERT_WEBHOOK:
         alert_store.retry_in_background(ALERT_WEBHOOK, audit_delivery(command_logger, "alert_webhook_task"))
     yield
+    # Shells do not survive the API. Close them here so that their recordings are complete.
+    terminal_manager.shutdown()
 
 
 app = FastAPI(title="VPS Fortress Manager", lifespan=_lifespan)
@@ -307,6 +311,10 @@ REQUEST_CONTEXT = ContextVar("REQUEST_CONTEXT", default=None)
 command_logger = CommandLogger(COMMAND_LOG_DB)
 alert_store = AlertStore(ALERTS_DB)
 terminal_manager = TerminalSessionManager()
+terminal_recordings = RecordingStore(
+    retention_days=max(0, int(os.environ.get("FORTRESS_TERMINAL_RECORDING_RETENTION_DAYS", "30") or "30")),
+    max_bytes=max(65536, int(os.environ.get("FORTRESS_TERMINAL_RECORDING_MAX_BYTES", "0") or "0") or 64 * 1024 * 1024),
+)
 MIGRATION_ENGINE = MigrationEngine(
     SCHEMA_DIR,
     MIGRATIONS_DIR,
@@ -446,6 +454,7 @@ TERMINAL_HOST_PERMISSION = "terminal_host"
 TERMINAL_CONTAINER_PERMISSION = "terminal_container"
 TERMINAL_ROOT_PERMISSION = "terminal_root"
 TERMINAL_IMPERSONATE_PERMISSION = "terminal_impersonate"
+TERMINAL_RECORDING_PERMISSION = "terminal_recording_read"
 
 
 def _normalize_shell_allowlist(values: Any) -> Optional[List[str]]:
@@ -472,6 +481,7 @@ def _resolve_terminal_policy(auth_context: Dict[str, Any], target: str) -> Dict[
             "allow_root": True,
             "allowed_shells": None,
             "default_shell": "/bin/bash",
+            "record_sessions": False,
         }
     record = auth_context.get("user_record") if isinstance(auth_context.get("user_record"), dict) else {}
     key = "terminal_container" if target == "container" else "terminal_host"
@@ -486,6 +496,7 @@ def _resolve_terminal_policy(auth_context: Dict[str, Any], target: str) -> Dict[
         "allow_root": bool(raw.get("allow_root", False)),
         "allowed_shells": _normalize_shell_allowlist(raw.get("allowed_shells")),
         "default_shell": default_shell,
+        "record_sessions": bool(raw.get("record_sessions", False)),
     }
 
 
@@ -656,6 +667,7 @@ class TerminalAccessPolicy(BaseModel):
     allow_root: bool = False
     allowed_shells: Optional[List[str]] = None
     default_shell: Optional[str] = None
+    record_sessions: bool = False
 
 MAX_API_TOKEN_TTL_SECONDS = 10 * 365 * 24 * 3600
 
@@ -1043,6 +1055,7 @@ def system_status(x_api_key: Optional[str] = Header(default=None), x_user_token:
             and not auth_context.get("allowed_containers"),
             "can_read_container_accounts": has_permission(auth_context, "user_inventory_read"),
             "can_manage_container_accounts": has_permission(auth_context, "user_management"),
+            "can_read_terminal_recordings": has_permission(auth_context, TERMINAL_RECORDING_PERMISSION),
             "package_inventory": package_inventory,
         },
     }
@@ -1714,6 +1727,58 @@ def delete_api_user(token: str, x_api_key: Optional[str] = Header(default=None),
 
 # --- TERMINAL SESSION MANAGEMENT ---
 
+def _prune_terminal_recordings() -> None:
+    for item in terminal_recordings.prune(terminal_manager.active_recordings()):
+        command_logger.log(
+            "system", "terminal_recordings", "internal", "terminal_recording_expired",
+            item.get("container_name") or "host", {"recording_id": item["id"], "sha256": item.get("sha256")},
+        )
+
+
+def _start_terminal_recording(auth_context: Dict[str, Any], details: Dict[str, Any], cols: int, rows: int) -> Recording:
+    request_id = get_request_context().get("request_id")
+    actor = auth_context.get("actor", "unknown")
+    place = details["container_name"] or "host"
+
+    def on_alert(recording: Dict[str, Any], rule: str) -> None:
+        command_logger.log(
+            actor, "terminal_recording", "internal", "terminal_alert", place,
+            {"recording_id": recording["id"], "type": rule, "os_user": details["os_user"]}, "warning", request_id,
+        )
+        if ALERT_WEBHOOK is None:
+            return
+        event = {
+            "event": "terminal.suspicious_command", "scope": details["target"],
+            **({"container_name": details["container_name"]} if details["container_name"] else {}),
+            "type": rule, "recording_id": recording["id"], "actor": actor, "os_user": details["os_user"],
+            "occurred_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        try:
+            alert_store.enqueue(event, f"terminal:{recording['id']}:{rule}", actor, request_id)
+            # This runs while the session is locked, so leave the delivery to the background thread.
+            alert_store.retry_in_background(ALERT_WEBHOOK, audit_delivery(command_logger, "alert_webhook_task"))
+        except OSError as exc:
+            logging.error("Could not queue a terminal alert: %s", exc)
+
+    def on_close(recording: Dict[str, Any]) -> None:
+        # The register can leave the host, so the hash there shows whether the recording was changed later.
+        command_logger.log(
+            actor, "terminal_recording", "internal", "terminal_recording", place,
+            {"recording_id": recording["id"], "os_user": details["os_user"], "alerts": recording["alerts"],
+             **{key: recording[key] for key in ("sha256", "bytes", "duration_seconds", "redactions", "end_reason")}},
+            "error" if recording["end_reason"] == "recording_failed" else "success", request_id,
+        )
+
+    try:
+        _prune_terminal_recordings()
+        return terminal_recordings.start(
+            {"actor": actor, "request_id": request_id, **details}, cols, rows, on_alert=on_alert, on_close=on_close,
+        )
+    except OSError as exc:
+        logging.error("Could not start a terminal recording: %s", exc)
+        raise HTTPException(status_code=503, detail="This terminal session must be recorded, but recording is unavailable")
+
+
 @app.post("/terminal/sessions")
 def create_terminal_session(
     payload: TerminalSessionCreateRequest,
@@ -1735,42 +1800,40 @@ def create_terminal_session(
     shell = terminal_manager.validate_shell(requested_shell, policy.get("allowed_shells"))
     owner_id = _terminal_owner_id(auth_context)
 
-    if target == "host":
-        session = terminal_manager.create_host_session(
-            owner_id=owner_id,
-            actor=auth_context.get("actor", "unknown"),
-            os_user=os_user,
-            shell=shell,
-            cols=payload.cols,
-            rows=payload.rows,
-            cwd=payload.cwd,
-            policy_shells=policy.get("allowed_shells"),
+    if target == "container" and not container_name:
+        raise HTTPException(status_code=400, detail="container_name is required when target=container")
+    details = {"target": target, "os_user": os_user, "shell": shell, "cols": payload.cols, "rows": payload.rows}
+    options = {
+        "owner_id": owner_id, "actor": auth_context.get("actor", "unknown"), "os_user": os_user, "shell": shell,
+        "cols": payload.cols, "rows": payload.rows, "policy_shells": policy.get("allowed_shells"),
+    }
+    recording = None
+    try:
+        if TERMINAL_RECORDING_ALL or policy["record_sessions"]:
+            recording = _start_terminal_recording(
+                auth_context,
+                {"target": target, "container_name": container_name if target == "container" else None,
+                 "os_user": os_user, "shell": shell},
+                payload.cols, payload.rows,
+            )
+        if target == "host":
+            session = terminal_manager.create_host_session(**options, cwd=payload.cwd, recording=recording)
+        else:
+            session = terminal_manager.create_container_session(
+                **options, container_name=container_name, recording=recording,
+            )
+    except Exception as exc:
+        if recording:
+            recording.discard()
+        audit_api(
+            "terminal_session_create", target=container_name or "host",
+            details={**details, "status_code": getattr(exc, "status_code", 500)}, status="error",
         )
-    else:
-        if not container_name:
-            raise HTTPException(status_code=400, detail="container_name is required when target=container")
-        session = terminal_manager.create_container_session(
-            owner_id=owner_id,
-            actor=auth_context.get("actor", "unknown"),
-            container_name=container_name,
-            os_user=os_user,
-            shell=shell,
-            cols=payload.cols,
-            rows=payload.rows,
-            policy_shells=policy.get("allowed_shells"),
-        )
+        raise
+    if recording:
+        details["recording_id"] = session["recording_id"]
 
-    audit_api(
-        "terminal_session_create",
-        target=container_name or "host",
-        details={
-            "target": target,
-            "os_user": os_user,
-            "shell": shell,
-            "cols": payload.cols,
-            "rows": payload.rows,
-        },
-    )
+    audit_api("terminal_session_create", target=container_name or "host", details=details)
     return {"session": session}
 
 
@@ -1871,6 +1934,70 @@ def close_terminal_session(
         },
     )
     return {"message": "Terminal session closed", "session": result}
+
+
+@app.get("/terminal/recordings")
+def list_terminal_recordings(
+    container_name: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=500),
+    x_api_key: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    auth_context = authorize(
+        "terminal_recording_list", TERMINAL_RECORDING_PERMISSION, x_api_key, x_user_token, containers=container_name,
+    )
+    _prune_terminal_recordings()
+    allowed = auth_context.get("allowed_containers")
+    recordings = [
+        item for item in terminal_recordings.list(terminal_manager.active_recordings())
+        if (not container_name or item.get("container_name") == container_name)
+        and (not allowed or item.get("container_name") in allowed)
+    ]
+    audit_api("terminal_recording_list", target=container_name, details={"count": len(recordings)})
+    return {"recordings": recordings[:limit], "total": len(recordings)}
+
+
+@app.get("/terminal/recordings/{recording_id}/cast")
+def read_terminal_recording(
+    recording_id: str,
+    x_api_key: Optional[str] = Header(default=None),
+    x_user_token: Optional[str] = Header(default=None),
+):
+    auth_context = authorize("terminal_recording_read", TERMINAL_RECORDING_PERMISSION, x_api_key, x_user_token)
+    details: Dict[str, Any] = {}
+    try:
+        recording = terminal_recordings.get(recording_id, terminal_manager.active_recordings())
+        if recording is None:
+            raise HTTPException(status_code=404, detail="Terminal recording not found")
+        details = {"recording_id": recording["id"], "actor": recording.get("actor")}
+        if recording.get("container_name"):
+            enforce_container_scope(auth_context, recording["container_name"])
+        elif auth_context.get("allowed_containers"):
+            raise HTTPException(status_code=403, detail="Host recordings require unrestricted container scope")
+        try:
+            source = terminal_recordings.cast_path(recording["id"]).open("rb")
+        except OSError:
+            raise HTTPException(status_code=404, detail="Terminal recording not found")
+    except HTTPException as exc:
+        audit_api("terminal_recording_read", details={**details, "status_code": exc.status_code}, status="error")
+        raise
+    audit_api("terminal_recording_read", target=recording.get("container_name") or "host", details=details)
+    # A live recording keeps growing. Send what it holds now.
+    size = os.fstat(source.fileno()).st_size
+
+    def chunks():
+        remaining = size
+        with source:
+            while remaining:
+                data = source.read(min(65536, remaining))
+                if not data:
+                    return
+                remaining -= len(data)
+                yield data
+
+    return StreamingResponse(chunks(), media_type="application/x-asciicast", headers={
+        "Content-Disposition": f'attachment; filename="{recording["id"]}.cast"', "X-Content-Type-Options": "nosniff",
+    })
 
 # --- FIREWALL MANAGEMENT ---
 

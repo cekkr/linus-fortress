@@ -100,6 +100,8 @@ test("proxied path params are URI-encoded before reaching the Fortress API", asy
       ["DELETE", "/api/routing/%2A.example.com%23frag", "/routing/*.example.com%23frag"],
       ["GET", "/api/vms/vm%2F..%2Fadmin", "/vms/vm%2F..%2Fadmin"],
       ["GET", "/api/backup/list?container=web%20one", "/backup/list?container=web%20one"],
+      ["GET", "/api/terminal/recordings/a%2F..%2Fb/cast", "/terminal/recordings/a%2F..%2Fb/cast"],
+      ["GET", "/api/terminal/recordings?container_name=web%26x", "/terminal/recordings?container_name=web%26x"],
       ["POST", "/api/backup/restore/web%2Fbackup", "/backup/restore/web%2Fbackup"],
     ];
     for (const [method, uiPath, expected] of cases) {

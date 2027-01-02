@@ -17,6 +17,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import sys
 import tempfile
 import textwrap
@@ -33,6 +34,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 sys.path.insert(0, str(Path(__file__).resolve().parent / "py"))
 from fortress import cli_credentials
 from fortress.backups import InvalidBackup, backup_output, decrypt_backup
+from fortress.terminal_recording import render_line
 
 
 CONFIG_DIR = Path(os.environ.get("FORTRESS_HOME", Path.home() / ".fortress-cli"))
@@ -358,8 +360,8 @@ class FortressClient:
         except ValueError:
             return {"raw": response.text}
 
-    def stream_download(self, endpoint: str, destination: Path) -> Path:
-        headers = self._resolve_auth()
+    def stream_download(self, endpoint: str, destination: Path, auth_override: Optional[str] = None) -> Path:
+        headers = self._resolve_auth(auth_override)
         url = self.base_url.rstrip("/") + "/" + endpoint.lstrip("/")
         with requests.get(url, headers=headers, verify=self.verify_tls, timeout=self.timeout, stream=True) as resp:
             if resp.status_code >= 400:
@@ -1392,6 +1394,25 @@ def hosts_command(args: argparse.Namespace) -> None:
     raise FortressCLIError("Unsupported hosts subcommand")
 
 
+def print_recording(cast: Path) -> None:
+    """Print a recording as plain text. Its control codes could otherwise manipulate the reader's terminal."""
+    line, started = "", 0.0
+    with cast.open(encoding="utf-8") as fh:
+        next(fh, None)
+        for row in fh:
+            at, kind, data = json.loads(row)
+            if kind != "o":
+                continue
+            for part in re.findall(r"[^\n]*\n|[^\n]+", data):
+                started = started if line else at
+                line += part
+                if part.endswith("\n"):
+                    print(f"{started:10.3f}  {render_line(line)}")
+                    line = ""
+    if line:
+        print(f"{started:10.3f}  {render_line(line)}")
+
+
 def terminal_command(args: argparse.Namespace) -> None:
     config = load_config()
     client = FortressClient(config, passphrase=args.passphrase)
@@ -1480,6 +1501,23 @@ def terminal_command(args: argparse.Namespace) -> None:
     if args.subcommand == "close":
         result = client.request("DELETE", f"/terminal/sessions/{args.session_id}", auth_override=auth_override)
         print(json.dumps(result, indent=2))
+        return
+    if args.subcommand == "recordings":
+        params = {"limit": args.limit, **({"container_name": args.container} if args.container else {})}
+        result = client.request("GET", "/terminal/recordings", params=params, auth_override=auth_override)
+        print(json.dumps(result, indent=2))
+        return
+    if args.subcommand == "recording":
+        endpoint = f"/terminal/recordings/{quote(args.recording_id, safe='')}/cast"
+        if args.output:
+            destination = Path(args.output)
+            os.close(os.open(destination, os.O_CREAT | os.O_WRONLY, 0o600))
+            client.stream_download(endpoint, destination, auth_override)
+            print(f"Saved to {destination}")
+            return
+        with tempfile.TemporaryDirectory() as directory:
+            cast = client.stream_download(endpoint, Path(directory) / "recording.cast", auth_override)
+            print_recording(cast)
         return
     raise FortressCLIError("Unsupported terminal subcommand")
 
@@ -1926,6 +1964,14 @@ def build_parser() -> argparse.ArgumentParser:
     terminal_resize.add_argument("--json", help="Inline JSON payload")
     terminal_resize.add_argument("--json-file", help="Path to JSON file used as payload")
     terminal_resize.set_defaults(func=terminal_command)
+    terminal_recordings = terminal_sub.add_parser("recordings", help="List terminal recordings, newest first")
+    terminal_recordings.add_argument("--container", help="Show only recordings of this container")
+    terminal_recordings.add_argument("--limit", type=int, default=50, help="Number of recordings to show (1-500)")
+    terminal_recordings.set_defaults(func=terminal_command)
+    terminal_recording = terminal_sub.add_parser("recording", help="Print a terminal recording as plain text or save it")
+    terminal_recording.add_argument("recording_id")
+    terminal_recording.add_argument("--output", help="Save the asciicast file here instead, for example for asciinema play")
+    terminal_recording.set_defaults(func=terminal_command)
     terminal_close = terminal_sub.add_parser("close", help="Close a terminal session")
     terminal_close.add_argument("session_id")
     terminal_close.set_defaults(func=terminal_command)

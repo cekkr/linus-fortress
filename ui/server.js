@@ -960,6 +960,7 @@ function readCredential(payload) {
     can_manage_shared_mounts: credential.can_manage_shared_mounts === true,
     can_read_container_accounts: credential.can_read_container_accounts === true,
     can_manage_container_accounts: credential.can_manage_container_accounts === true,
+    can_read_terminal_recordings: credential.can_read_terminal_recordings === true,
     package_inventory: ["containers", "host_and_containers"].includes(credential.package_inventory)
       ? credential.package_inventory : "none",
   };
@@ -1938,6 +1939,34 @@ app.delete(
       `/terminal/sessions/${encodeURIComponent(req.params.sessionId)}`
     );
     res.json(payload);
+  })
+);
+
+app.get(
+  "/api/terminal/recordings",
+  asyncHandler(async (req, res) => {
+    const query = new URLSearchParams();
+    for (const name of ["container_name", "limit"]) {
+      if (typeof req.query[name] === "string") query.set(name, req.query[name]);
+    }
+    res.json(await fortressRequestFor(
+      req, "GET", `/terminal/recordings${query.size ? `?${query}` : ""}`, null, { clientResponse: res }
+    ));
+  })
+);
+
+app.get(
+  "/api/terminal/recordings/:recordingId/cast",
+  asyncHandler(async (req, res) => {
+    const controller = new AbortController();
+    res.once("close", () => controller.abort());
+    const upstream = await fortressRequestFor(
+      req, "GET", `/terminal/recordings/${encodeURIComponent(req.params.recordingId)}/cast`, null,
+      { download: true, signal: controller.signal, clientResponse: res }
+    );
+    res.attachment(`${req.params.recordingId}.cast`);
+    res.set({ "Content-Type": "application/x-asciicast", "X-Content-Type-Options": "nosniff" });
+    await pipeline(Readable.fromWeb(upstream.body), res);
   })
 );
 

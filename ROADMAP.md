@@ -125,7 +125,8 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Add read-only, on-demand site health receipts in Sites Home and the site inspector, with per-check outcomes and request IDs.
 - Done: Preview site rollback impact in the CLI and Lizard before replacing live files. Bind the reviewed target, archive revision and restart options to the restore; return to review if anything changed.
 - Done: Add xterm.js Terminal app (host + recursive container sub-app) backed by server-side `/terminal/sessions*` APIs with delegated-token scope checks and OS-user mapping policies.
-- Next: Add terminal session recording/replay controls (opt-in, redacted) and alert hooks for suspicious shell activity patterns.
+- Done: Record terminal sessions on request, per token or for the whole host. Recordings are redacted, limited in size and age, readable with `terminal_recording_read`, and their hashes are kept in the audit register. Replay them in the Terminal apps or the CLI. Suspicious commands raise audited alerts and webhook events. Checked on AlmaLinux 10.2 with SELinux enforcing.
+- Next: Test recording in a shell inside a real LXD container. The AlmaLinux check used a stand-in for `lxc`.
 - Next: Add optional WebSocket transport for terminal streams to reduce polling overhead on high-latency links.
 
 ## Path 9: Bootstrap and run tooling (short term)

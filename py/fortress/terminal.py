@@ -8,14 +8,16 @@ import subprocess
 import termios
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, FrozenSet, List, Optional, Set
 
 from fastapi import HTTPException
 
 from fortress.system import run_command
+from fortress.terminal_recording import Recording, RecordingStopped
 
+RECORD_INTERVAL_SECONDS = 0.5
 DEFAULT_ALLOWED_SHELLS = (
     "/bin/bash",
     "/bin/sh",
@@ -97,6 +99,8 @@ class TerminalSession:
     container_name: Optional[str] = None
     input_bytes: int = 0
     output_bytes: int = 0
+    recording: Optional[Recording] = None
+    pending: bytearray = field(default_factory=bytearray)
 
 
 class TerminalSessionManager:
@@ -109,6 +113,7 @@ class TerminalSessionManager:
         self._allowed_shells = _parse_shell_list_env("FORTRESS_TERMINAL_ALLOWED_SHELLS", list(DEFAULT_ALLOWED_SHELLS))
         self._sessions: Dict[str, TerminalSession] = {}
         self._lock = threading.RLock()
+        self._recorder: Optional[threading.Thread] = None
 
     def list_allowed_shells(self) -> List[str]:
         return list(self._allowed_shells)
@@ -209,6 +214,8 @@ class TerminalSessionManager:
         if exit_code is None:
             self._terminate_process(session.process)
             exit_code = session.process.poll()
+        if session.recording:
+            reason = self._finish_recording(session, reason or "closed")
         try:
             os.close(session.master_fd)
         except OSError:
@@ -226,6 +233,72 @@ class TerminalSessionManager:
             "closed_reason": reason or "closed",
             "closed_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    def _finish_recording(self, session: TerminalSession, reason: str) -> str:
+        """Record what the shell printed last, even if no client read it."""
+        try:
+            # A process that outlives the shell could print forever.
+            end = session.output_bytes + self.read_limit_bytes
+            while session.output_bytes < end and self._receive(session, self.read_chunk_bytes):
+                pass
+        except RecordingStopped as stopped:
+            reason = stopped.reason
+        except OSError:
+            pass
+        session.recording.close(reason)
+        return reason
+
+    def _receive(self, session: TerminalSession, limit: int) -> bytes:
+        """Read from the PTY once. Returns nothing if no output is waiting."""
+        try:
+            chunk = os.read(session.master_fd, limit)
+        except BlockingIOError:
+            return b""
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                return b""
+            raise
+        session.output_bytes += len(chunk)
+        if session.recording and chunk:
+            session.recording.output(chunk)
+        return chunk
+
+    def _drain_locked(self, session: TerminalSession) -> None:
+        """Move waiting output to the buffer for the next read. A full buffer makes the shell wait."""
+        while len(session.pending) < self.read_limit_bytes:
+            chunk = self._receive(session, min(self.read_chunk_bytes, self.read_limit_bytes - len(session.pending)))
+            if not chunk:
+                return
+            session.pending += chunk
+
+    def _stop_unrecorded_locked(self, session: TerminalSession, stopped: RecordingStopped) -> HTTPException:
+        self._close_locked(session.session_id, reason=stopped.reason)
+        return HTTPException(status_code=409, detail="The terminal session was closed because recording stopped")
+
+    def _record_loop(self) -> None:
+        """Keep recordings complete and expire idle sessions while no client is asking for output."""
+        while True:
+            time.sleep(RECORD_INTERVAL_SECONDS)
+            with self._lock:
+                self._sweep_locked()
+                sessions = [session for session in self._sessions.values() if session.recording]
+                if not sessions:
+                    self._recorder = None
+                    return
+                for session in sessions:
+                    try:
+                        self._drain_locked(session)
+                    except RecordingStopped as stopped:
+                        self._close_locked(session.session_id, reason=stopped.reason)
+                    except OSError:
+                        # The next read reports it to the client.
+                        pass
+
+    def active_recordings(self) -> FrozenSet[str]:
+        with self._lock:
+            return frozenset(
+                session.recording.details["id"] for session in self._sessions.values() if session.recording
+            )
 
     def _sweep_locked(self) -> None:
         now = self._now()
@@ -256,6 +329,7 @@ class TerminalSessionManager:
         process: subprocess.Popen,
         master_fd: int,
         container_name: Optional[str],
+        recording: Optional[Recording],
     ) -> Dict[str, Any]:
         session_id = os.urandom(18).hex()
         now = self._now()
@@ -271,8 +345,12 @@ class TerminalSessionManager:
             created_at=now,
             last_activity=now,
             container_name=container_name,
+            recording=recording,
         )
         self._sessions[session_id] = session
+        if recording and not (self._recorder and self._recorder.is_alive()):
+            self._recorder = threading.Thread(target=self._record_loop, name="terminal-recorder", daemon=True)
+            self._recorder.start()
         return self.describe(session_id, owner_id, allow_any=True)
 
     def create_host_session(
@@ -286,6 +364,7 @@ class TerminalSessionManager:
         rows: int,
         cwd: Optional[str] = None,
         policy_shells: Optional[List[str]] = None,
+        recording: Optional[Recording] = None,
     ) -> Dict[str, Any]:
         resolved_cols, resolved_rows = self._normalize_dimensions(cols, rows)
         shell = self.validate_shell(shell, policy_shells)
@@ -362,6 +441,7 @@ class TerminalSessionManager:
                 process=process,
                 master_fd=master_fd,
                 container_name=None,
+                recording=recording,
             )
 
     def create_container_session(
@@ -375,6 +455,7 @@ class TerminalSessionManager:
         cols: int,
         rows: int,
         policy_shells: Optional[List[str]] = None,
+        recording: Optional[Recording] = None,
     ) -> Dict[str, Any]:
         resolved_cols, resolved_rows = self._normalize_dimensions(cols, rows)
         shell = self.validate_shell(shell, policy_shells)
@@ -424,6 +505,7 @@ class TerminalSessionManager:
                 process=process,
                 master_fd=master_fd,
                 container_name=container_name,
+                recording=recording,
             )
 
     def describe(self, session_id: str, owner_id: str, *, allow_any: bool = False) -> Dict[str, Any]:
@@ -449,6 +531,7 @@ class TerminalSessionManager:
                 "last_activity_at": last_activity_at,
                 "input_bytes": session.input_bytes,
                 "output_bytes": session.output_bytes,
+                "recording_id": session.recording.details["id"] if session.recording else None,
             }
 
     def read(self, session_id: str, owner_id: str, *, allow_any: bool = False) -> Dict[str, Any]:
@@ -459,23 +542,15 @@ class TerminalSessionManager:
                 raise HTTPException(status_code=404, detail="Terminal session not found")
             self._assert_owner_locked(session, owner_id, allow_any)
 
-            output = bytearray()
-            while len(output) < self.read_limit_bytes:
-                want = min(self.read_chunk_bytes, self.read_limit_bytes - len(output))
-                try:
-                    chunk = os.read(session.master_fd, want)
-                except BlockingIOError:
-                    break
-                except OSError as exc:
-                    if exc.errno in (errno.EIO, errno.EBADF):
-                        break
-                    raise HTTPException(status_code=500, detail=f"Terminal read failed: {exc}")
-                if not chunk:
-                    break
-                output.extend(chunk)
+            try:
+                self._drain_locked(session)
+            except RecordingStopped as stopped:
+                raise self._stop_unrecorded_locked(session, stopped)
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Terminal read failed: {exc}")
+            output, session.pending = session.pending, bytearray()
 
             if output:
-                session.output_bytes += len(output)
                 session.last_activity = self._now()
             exit_code = session.process.poll()
             return {
@@ -499,11 +574,21 @@ class TerminalSessionManager:
             self._assert_owner_locked(session, owner_id, allow_any)
             if session.process.poll() is not None:
                 raise HTTPException(status_code=409, detail="Terminal session is no longer running")
+            if session.recording:
+                try:
+                    # Finish the lines printed so far, so that only what follows counts as the entered command.
+                    self._drain_locked(session)
+                except RecordingStopped as stopped:
+                    raise self._stop_unrecorded_locked(session, stopped)
+                except OSError:
+                    pass
             try:
                 written = os.write(session.master_fd, data)
             except OSError as exc:
                 raise HTTPException(status_code=500, detail=f"Terminal write failed: {exc}")
             session.input_bytes += written
+            if session.recording:
+                session.recording.entered(data[:written])
             session.last_activity = self._now()
             return {"session_id": session.session_id, "written": written}
 
@@ -519,6 +604,11 @@ class TerminalSessionManager:
                 self._set_winsize(session.master_fd, resolved_cols, resolved_rows)
             except OSError as exc:
                 raise HTTPException(status_code=500, detail=f"Failed to resize terminal: {exc}")
+            if session.recording:
+                try:
+                    session.recording.resize(resolved_cols, resolved_rows)
+                except RecordingStopped as stopped:
+                    raise self._stop_unrecorded_locked(session, stopped)
             session.last_activity = self._now()
             return {"session_id": session.session_id, "cols": resolved_cols, "rows": resolved_rows}
 
