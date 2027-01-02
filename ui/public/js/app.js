@@ -6407,6 +6407,9 @@ function renderWizard() {
     .join("");
   const progressPercent = steps.length ? Math.round(((wizard.step + 1) / steps.length) * 100) : 0;
   const trackClass = directionClass ? `wizard-track ${directionClass}` : "wizard-track";
+  // A background refresh can redraw the wizard while someone is typing. Keep their place.
+  const focused = elements.wizard.contains(document.activeElement) ? document.activeElement : null;
+  const { id: focusedId, selectionStart, selectionEnd } = focused || {};
   elements.wizard.innerHTML = `
     <div class="wizard-shell">
       <div class="wizard-header">
@@ -6431,6 +6434,12 @@ function renderWizard() {
   `;
   const accountPassword = elements.wizard.querySelector("#wiz-account-password");
   if (accountPassword) accountPassword.value = wizard.accounts.password;
+  const refocused = focusedId && document.getElementById(focusedId);
+  if (refocused && elements.wizard.contains(refocused)) {
+    refocused.focus({ preventScroll: true });
+    // Fields such as checkboxes and lists have no text position.
+    if (typeof selectionStart === "number") refocused.setSelectionRange(selectionStart, selectionEnd);
+  }
   renderBreadcrumb(steps);
   wizard.prevStep = wizard.step;
   renderOperationPanel();

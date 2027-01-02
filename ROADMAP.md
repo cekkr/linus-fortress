@@ -118,6 +118,7 @@ Security posture: assume capable attackers and prioritize least privilege, audit
 - Done: Fix phone-width horizontal overflow (single grid column is now `minmax(0, 1fr)`) and inactive sites being counted/rendered as active.
 - Done: Capture the README views with offline fonts in CI, flag missing images, dimension changes, and large visual diffs, and upload fresh images on failure. Clear open dialogs between captures and refresh stale README images.
 - Done: Escape wizard input values, option labels, textarea contents, and summary text. Puppeteer verifies quoted names and literal markup, and recipe parameter blocks are excluded from saved progress.
+- Done: Keep the focus and text position in a wizard field when a background refresh redraws the wizard.
 - Done: Check app-card bridge and tab alignment with Puppeteer at desktop, tablet, and phone widths.
 - Done: Add per-VM status checks, disk and ISO boot choices, and confirmed stops to VM Labs. Show request IDs, hide write controls from viewers and clear VM data on sign-out. Verify the controls and cancellation in Chromium at phone width.
 - Next: Continue expanding route and site quick controls, container sub-app homes, and visual regression coverage for stage rendering.

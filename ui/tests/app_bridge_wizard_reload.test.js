@@ -495,13 +495,18 @@ test("create-container wizard blocks invalid steps and submits only valid payloa
       return Boolean(stage && !stage.hidden);
     });
 
-    await page.click('#wizard [data-wizard-action="next"]');
+    await page.locator('#wizard [data-wizard-action="next"]').click();
     await page.waitForFunction(() => {
       const el = document.querySelector("#wizard .event-item.error");
       return Boolean(el && (el.textContent || "").includes("Container name is required"));
     });
 
-    await page.type("#wiz-name", "web-01");
+    // A redraw by a background refresh keeps the focus and the text position.
+    await page.type("#wiz-name", "we-01");
+    for (let index = 0; index < 3; index += 1) await page.keyboard.press("ArrowLeft");
+    await page.evaluate(() => renderWizard());
+    await page.keyboard.type("b");
+    assert.equal(await page.$eval("#wiz-name", (el) => el.value), "web-01");
     await page.evaluate(() => {
       const select = document.querySelector("#wiz-distro");
       if (!select) {
@@ -510,7 +515,7 @@ test("create-container wizard blocks invalid steps and submits only valid payloa
       select.value = "images:broken/9/cloud";
       select.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await page.click('#wizard [data-wizard-action="next"]');
+    await page.locator('#wizard [data-wizard-action="next"]').click();
     const unavailableError = await page.$eval("#wizard .event-item.error", (el) => el.textContent || "");
     assert.match(unavailableError, /(unavailable|not configured)/i);
     assert.ok(await page.$("#wiz-name"), "wizard should remain on identity step after invalid image");
@@ -518,14 +523,14 @@ test("create-container wizard blocks invalid steps and submits only valid payloa
     assert.match(wizardText, /LXD remote 'images' is not configured/i);
 
     await page.select("#wiz-distro", "ubuntu:lts");
-    await page.click('#wizard [data-wizard-action="next"]');
+    await page.locator('#wizard [data-wizard-action="next"]').click();
     await page.waitForSelector("#wiz-cpu", { visible: true });
 
     await page.$eval("#wiz-cpu", (el) => {
       el.value = "";
       el.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await page.click('#wizard [data-wizard-action="next"]');
+    await page.locator('#wizard [data-wizard-action="next"]').click();
     const resourceError = await page.$eval("#wizard .event-item.error", (el) => el.textContent || "");
     assert.match(resourceError, /CPU, RAM, and disk limits are required/i);
 
@@ -541,13 +546,13 @@ test("create-container wizard blocks invalid steps and submits only valid payloa
       el.value = "20GB";
       el.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await page.click('#wizard [data-wizard-action="next"]');
+    await page.locator('#wizard [data-wizard-action="next"]').click();
     await page.waitForFunction(() => {
       const wizard = document.getElementById("wizard");
       return Boolean(wizard && (wizard.textContent || "").includes("Confirm the container launch profile."));
     });
 
-    await page.click('#wizard [data-wizard-action="next"]');
+    await page.locator('#wizard [data-wizard-action="next"]').click();
     await page.waitForFunction(() => {
       const stage = document.getElementById("wizard-stage");
       return Boolean(stage && stage.hidden);
